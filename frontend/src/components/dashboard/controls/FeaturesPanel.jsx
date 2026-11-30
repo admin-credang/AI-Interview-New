@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import api from "../../../services/api";
+import { playUiSound } from "../../../services/uiSounds";
 import { Toggle } from "../hiring";
 import { EMAIL_RE } from "./shared";
 
@@ -23,6 +24,7 @@ function ModuleList({ catalog, groups, state, busyKey, onToggle, extras }) {
             label={m.label}
             checked={st.on && parentActive}
             disabled={busyKey === m.key || !parentActive}
+            soundOnSuccess
             onChange={(v) => onToggle(m.key, v)}
           />
         </div>
@@ -66,6 +68,7 @@ function ModuleList({ catalog, groups, state, busyKey, onToggle, extras }) {
                           label={m.label}
                           checked={st.on}
                           disabled={busyKey === m.key}
+                          soundOnSuccess
                           onChange={(v) => onToggle(m.key, v)}
                         />
                       </div>
@@ -126,6 +129,7 @@ function InterviewerBox({ item, t, onSaved }) {
           ? "Saved. Candidate mails are sent from your connected Gmail."
           : "Interviewer saved successfully."
       );
+      playUiSound("success-tap");
       onSaved?.();
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not save the interviewer.");
@@ -176,6 +180,7 @@ function InterviewerBox({ item, t, onSaved }) {
       <button
         type="button"
         onClick={() => save()}
+        data-ui-sound="success"
         disabled={busy}
         className="bg-white mt-4 w-full py-2.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50"
       >
@@ -245,6 +250,7 @@ function CompulsoryBox({ item, t }) {
           ? `${saved.length} compulsory question${saved.length > 1 ? "s" : ""} saved. They apply to candidates who have not started yet.`
           : "No compulsory questions."
       );
+      playUiSound("success-tap");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not save the questions.");
     } finally {
@@ -293,6 +299,7 @@ function CompulsoryBox({ item, t }) {
       <button
         type="button"
         onClick={save}
+        data-ui-sound="success"
         disabled={busy}
         className="bg-white w-full py-2.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50"
       >
@@ -363,6 +370,7 @@ export default function FeaturesPanel({
         features: { [key]: value },
       });
       onFeatureState(res.data.features);
+      playUiSound("toggle-snap");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not change this module.");
     } finally {
@@ -378,6 +386,7 @@ export default function FeaturesPanel({
         follow_ups: { enabled: true, count },
       });
       onFollowCount(count);
+      playUiSound("selection-tick");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not change the follow-up count.");
     } finally {
@@ -392,6 +401,7 @@ export default function FeaturesPanel({
         <select
           value={followCount}
           disabled={busy === "follow_count"}
+          data-no-ui-sound
           onChange={(e) => saveFollowCount(Number(e.target.value))}
           className={`px-3 py-1.5 rounded-lg border ${t.input} text-xs outline-none focus:ring-2 focus:ring-slate-400 bg-white text-slate-900`}
         >

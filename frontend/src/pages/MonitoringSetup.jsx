@@ -70,6 +70,7 @@ export default function MonitoringSetup() {
               initialFollowUps={item.follow_ups}
               initialResumeQuestions={item.resume_questions_enabled}
               initialJob={item.job}
+              hideJobDetails
               saveLabel="Save monitoring setup"
               onSaved={() => setSaved(true)}
             />

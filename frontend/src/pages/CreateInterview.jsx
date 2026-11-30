@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import api from "../services/api";
 import WizardHeader from "../components/WizardHeader";
 import { FlowSteps } from "../components/dashboard/hiring";
+import { playUiSound } from "../services/uiSounds";
 
 function CreateInterview() {
   const navigate = useNavigate();
@@ -12,7 +13,12 @@ function CreateInterview() {
   const location = useLocation();
   const [form, setForm] = useState({
     title: location.state?.title || "",
+    role: location.state?.title || "",
     description: "",
+    location: "",
+    experience: "",
+    skillsText: "",
+    responsibilities: "",
     duration: 30,
   });
 
@@ -92,6 +98,23 @@ function CreateInterview() {
 
         return;
       }
+
+      await api.put(
+        `/hiring/interviews/${interview.id}/settings`,
+        {
+          job: {
+            role: form.role.trim(),
+            location: form.location.trim(),
+            experience: form.experience.trim(),
+            responsibilities: form.responsibilities.trim(),
+            skills: form.skillsText
+              .split(",")
+              .map((skill) => skill.trim())
+              .filter(Boolean),
+          },
+        },
+      );
+      playUiSound("success-tap");
 
       /* -----------------------------------------
          Go directly to configuration
@@ -189,6 +212,26 @@ function CreateInterview() {
 
             </div>
 
+            {/* Job role */}
+            <div>
+              <label
+                htmlFor="role"
+                className="mb-2 block text-sm font-medium text-slate-600"
+              >
+                Job Role
+              </label>
+              <input
+                id="role"
+                name="role"
+                type="text"
+                value={form.role}
+                onChange={handleChange}
+                placeholder="Example: Full Stack Developer"
+                disabled={loading}
+                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
             {/* -----------------------------------------
                 Description
             ----------------------------------------- */}
@@ -213,6 +256,86 @@ function CreateInterview() {
                 className="w-full resize-none rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
               />
 
+            </div>
+
+            {/* Location */}
+            <div>
+              <label
+                htmlFor="location"
+                className="mb-2 block text-sm font-medium text-slate-600"
+              >
+                Location
+              </label>
+              <input
+                id="location"
+                name="location"
+                type="text"
+                value={form.location}
+                onChange={handleChange}
+                placeholder="Example: Remote, Chennai"
+                disabled={loading}
+                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
+            {/* Experience level */}
+            <div>
+              <label
+                htmlFor="experience"
+                className="mb-2 block text-sm font-medium text-slate-600"
+              >
+                Experience Level
+              </label>
+              <input
+                id="experience"
+                name="experience"
+                type="text"
+                value={form.experience}
+                onChange={handleChange}
+                placeholder="Example: 0-2 years"
+                disabled={loading}
+                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
+            {/* Required skills */}
+            <div>
+              <label
+                htmlFor="skillsText"
+                className="mb-2 block text-sm font-medium text-slate-600"
+              >
+                Required Skills
+              </label>
+              <input
+                id="skillsText"
+                name="skillsText"
+                type="text"
+                value={form.skillsText}
+                onChange={handleChange}
+                placeholder="Skills, comma separated"
+                disabled={loading}
+                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
+            {/* Responsibilities */}
+            <div>
+              <label
+                htmlFor="responsibilities"
+                className="mb-2 block text-sm font-medium text-slate-600"
+              >
+                Responsibilities
+              </label>
+              <textarea
+                id="responsibilities"
+                name="responsibilities"
+                value={form.responsibilities}
+                onChange={handleChange}
+                rows={4}
+                placeholder="Responsibilities / what the candidate will do"
+                disabled={loading}
+                className="w-full resize-none rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+              />
             </div>
 
             {/* -----------------------------------------
@@ -261,6 +384,7 @@ function CreateInterview() {
 
             <button
               type="submit"
+              data-ui-sound="success"
               disabled={loading}
               className="w-full rounded-xl bg-brand-600 hover:bg-brand-700 px-5 py-3 font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >

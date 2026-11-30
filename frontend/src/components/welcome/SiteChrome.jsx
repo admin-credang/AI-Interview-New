@@ -122,7 +122,7 @@ export function WelcomeHeader({ signedIn, name }) {
       {/* mobile menu (portal: the blurred header would trap a fixed panel) */}
       {createPortal(
       <div className={`fixed inset-0 z-[60] lg:hidden ${open ? "" : "pointer-events-none"}`} aria-hidden={!open}>
-        <div onClick={() => setOpen(false)} className={`absolute inset-0 bg-navy-950/30 backdrop-blur-sm transition-opacity ${open ? "opacity-100" : "opacity-0"}`} />
+        <div data-ui-sound="soft-pop" onClick={() => setOpen(false)} className={`absolute inset-0 bg-navy-950/30 backdrop-blur-sm transition-opacity ${open ? "opacity-100" : "opacity-0"}`} />
         <div className={`absolute inset-y-0 right-0 flex w-80 max-w-[85%] flex-col bg-white p-6 shadow-2xl transition-transform duration-300 ${open ? "translate-x-0" : "translate-x-full"}`}>
           <div className="flex items-center justify-between">
             <BrandMark dark={false} />

@@ -50,6 +50,7 @@ _TTS_NOTICE_SHOWN = False
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=3000)
+    voice_name: str | None = None
 
 
 def get_google_tts_client():
@@ -166,7 +167,11 @@ def generate_interview_speech(
         )
 
     extra = configuration.extra_config or {}
-    voice_name = extra.get("voice_name", DEFAULT_VOICE)
+    voice_name = (
+        request.voice_name
+        if isinstance(request.voice_name, str)
+        else extra.get("voice_name", DEFAULT_VOICE)
+    )
 
     if (
         not isinstance(voice_name, str)

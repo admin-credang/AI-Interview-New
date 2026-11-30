@@ -18,9 +18,9 @@ const PREF_KEY = "dashboard_preferences";
 
 const loadPrefs = () => {
   try {
-    return { reduceMotion: false, ...(JSON.parse(localStorage.getItem(PREF_KEY)) || {}) };
+    return { reduceMotion: false, uiSounds: true, ...(JSON.parse(localStorage.getItem(PREF_KEY)) || {}) };
   } catch {
-    return { reduceMotion: false };
+    return { reduceMotion: false, uiSounds: true };
   }
 };
 
@@ -78,6 +78,9 @@ export default function Configuration() {
             <div className="divide-y divide-slate-100">
               <Row title="Reduce card animations" desc="Turns off the 3D tilt and floating effects on cards.">
                 <Toggle label="Reduce card animations" checked={!!prefs.reduceMotion} onChange={() => toggle("reduceMotion")} />
+              </Row>
+              <Row title="Interface sounds" desc="Plays subtle sounds for buttons, tabs, selections and toggles.">
+                <Toggle label="Interface sounds" checked={prefs.uiSounds !== false} onChange={() => toggle("uiSounds")} />
               </Row>
             </div>
           </Card>

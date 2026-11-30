@@ -266,6 +266,7 @@ export default function CandidatesTable({
                         {rv && (
                           <button
                             type="button"
+                            data-ui-sound="swipe-pop"
                             onClick={() => review.openCandidate(rv.session_id)}
                             className="bg-white px-3 h-8 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition whitespace-nowrap"
                           >
@@ -275,6 +276,7 @@ export default function CandidatesTable({
                         {emailOn && (
                           <button
                             type="button"
+                            data-ui-sound="success"
                             disabled={sending}
                             onClick={() => onResend(inv)}
                             className="bg-white px-3 h-8 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50 whitespace-nowrap"
@@ -292,6 +294,7 @@ export default function CandidatesTable({
                         {inv.link && (
                           <button data-plain
                             type="button"
+                            data-ui-sound="delete-success"
                             onClick={() => copy(inv.link, `${inv.email}:link`)}
                             className={iconBtn}
                             title="Copy interview link"
@@ -321,6 +324,7 @@ export default function CandidatesTable({
 
                         <button data-plain
                           type="button"
+                          data-ui-sound="delete-success"
                           disabled={working}
                           onClick={() => onDelete(inv)}
                           className={`${iconBtn} hover:border-rose-500/40 hover:bg-rose-500/10`}

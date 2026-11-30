@@ -1,8 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import api from "../services/api";
 import WizardHeader from "../components/WizardHeader";
 import { FlowSteps } from "../components/dashboard/hiring";
+import { playUiSound, setUiSoundsSuppressed } from "../services/uiSounds";
+
+const VOICE_GREETINGS = {
+  "en-IN-Chirp3-HD-Leda": "Welcome to the AI interview, I am Leda.",
+  "en-IN-Chirp3-HD-Orus": "Welcome to the AI interview, I am Orus.",
+  "en-IN-Chirp3-HD-Kore": "Welcome to the AI interview, I am Kore.",
+  "en-IN-Chirp3-HD-Puck": "Welcome to the AI interview, I am Puck.",
+  "en-IN-Chirp3-HD-Charon": "Welcome to the AI interview, I am Charon.",
+  "en-US-Chirp3-HD-Aoede": "Welcome to the AI interview, I am Aoede.",
+  "en-US-Chirp3-HD-Achird": "Welcome to the AI interview, I am Achird.",
+};
 
 function InterviewConfiguration() {
   const { interviewId } = useParams();
@@ -20,6 +31,10 @@ function InterviewConfiguration() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [configuration, setConfiguration] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const previewAudioRef = useRef(null);
+  const previewUrlRef = useRef(null);
+  const previewRequestRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,8 +82,119 @@ function InterviewConfiguration() {
 
     return () => {
       cancelled = true;
+      previewRequestRef.current += 1;
+      setUiSoundsSuppressed(false);
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
     };
   }, [interviewId]);
+
+  const handleVoicePreview = async () => {
+    const requestId = ++previewRequestRef.current;
+    if (previewAudioRef.current) {
+      previewAudioRef.current.onended = null;
+      previewAudioRef.current.onerror = null;
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+
+    setError("");
+    setUiSoundsSuppressed(true);
+    setPreviewLoading(true);
+    const greeting = VOICE_GREETINGS[form.voice_name];
+    let cleanupAudio = null;
+
+    try {
+      if (!greeting) {
+        throw new Error("The selected voice does not have a preview greeting.");
+      }
+
+      const response = await api.post(
+        `/interviews/${interviewId}/speech`,
+        {
+          text: greeting,
+          voice_name: form.voice_name,
+        },
+        { responseType: "blob" },
+      );
+
+      if (requestId !== previewRequestRef.current) {
+        return;
+      }
+      if (response.status === 204 || !response.data?.size) {
+        throw new Error("Text-to-speech is not configured for voice previews.");
+      }
+
+      const audioUrl = URL.createObjectURL(response.data);
+      previewUrlRef.current = audioUrl;
+      const audio = new Audio(audioUrl);
+      previewAudioRef.current = audio;
+
+      cleanupAudio = () => {
+        audio.onended = null;
+        audio.onerror = null;
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+        }
+        if (previewUrlRef.current === audioUrl) {
+          URL.revokeObjectURL(audioUrl);
+          previewUrlRef.current = null;
+        }
+      };
+
+      audio.onended = () => {
+        cleanupAudio();
+        if (requestId === previewRequestRef.current) {
+          setUiSoundsSuppressed(false);
+        }
+      };
+      audio.onerror = () => {
+        cleanupAudio();
+        if (requestId === previewRequestRef.current) {
+          setError("Unable to play the selected voice preview.");
+          setUiSoundsSuppressed(false);
+        }
+      };
+
+      await audio.play();
+      if (requestId !== previewRequestRef.current) {
+        audio.pause();
+        cleanupAudio();
+      }
+    } catch (err) {
+      if (requestId === previewRequestRef.current) {
+        if (cleanupAudio) {
+          cleanupAudio();
+        }
+        let detail = err?.response?.data?.detail;
+        if (err?.response?.data instanceof Blob) {
+          try {
+            detail = JSON.parse(await err.response.data.text()).detail;
+          } catch {
+            detail = undefined;
+          }
+        }
+        setError(
+          detail || err.message || "Unable to preview the selected voice.",
+        );
+        setUiSoundsSuppressed(false);
+      }
+    } finally {
+      if (requestId === previewRequestRef.current) {
+        setPreviewLoading(false);
+      }
+    }
+  };
 
   const handleChange = (event) => {
     const { name, value } = event.target;
@@ -153,6 +279,7 @@ function InterviewConfiguration() {
 
       setConfiguration(response.data);
       setSuccess("Configuration saved. Next: monitoring setup.");
+      playUiSound("success-tap");
 
       setTimeout(() => {
         navigate(`/interviews/${interviewId}/monitoring`);
@@ -211,9 +338,9 @@ function InterviewConfiguration() {
                 disabled={loading}
                 className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-300"
               >
-                <option value="easy">Easy</option>
-                <option value="medium">Medium</option>
-                <option value="hard">Hard</option>
+                <option value="easy">Junior</option>
+                <option value="medium">Intermediate</option>
+                <option value="hard">Senior</option>
               </select>
             </div>
 
@@ -311,14 +438,15 @@ function InterviewConfiguration() {
                 Interviewer Voice
               </label>
 
-              <select
-                id="voice_name"
-                name="voice_name"
-                value={form.voice_name}
-                onChange={handleChange}
-                disabled={loading}
-                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-300"
-              >
+              <div className="flex gap-2">
+                <select
+                  id="voice_name"
+                  name="voice_name"
+                  value={form.voice_name}
+                  onChange={handleChange}
+                  disabled={loading}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-300"
+                >
                 <optgroup label="Indian English">
                   <option value="en-IN-Chirp3-HD-Kore">
                     Kore — Female (India)
@@ -344,7 +472,17 @@ function InterviewConfiguration() {
                     Achird — Male (US)
                   </option>
                 </optgroup>
-              </select>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleVoicePreview}
+                  data-no-ui-sound
+                  disabled={loading || previewLoading || !interviewId}
+                  className="shrink-0 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {previewLoading ? "Loading..." : "Preview"}
+                </button>
+              </div>
 
               <p className="mt-2 text-xs text-slate-500">
                 Select the AI voice candidates will hear during the interview.
@@ -375,6 +513,7 @@ function InterviewConfiguration() {
             {/* Submit */}
             <button
               type="submit"
+              data-ui-sound="success"
               disabled={loading}
               className="w-full rounded-xl bg-brand-600 hover:bg-brand-700 px-5 py-3 font-semibold transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >

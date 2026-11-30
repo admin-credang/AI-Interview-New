@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import api from "../../services/api";
+import { playUiSound } from "../../services/uiSounds";
 import { Toggle } from "./hiring";
 import CompanyIntroEditor from "./CompanyIntroEditor";
 import { IconShield } from "./icons";
@@ -24,6 +25,7 @@ export default function InterviewSettingsForm({
   t = DEFAULT_T,
   saveLabel = "Save settings",
   onSaved,
+  hideJobDetails = false,
   // true = only job details + company intro (monitoring, follow-ups and
   // resume questions are switched in Interview Controls > Features)
   jobOnly = false,
@@ -103,6 +105,7 @@ export default function InterviewSettingsForm({
       });
 
       setMessage("Saved.");
+      playUiSound("success-tap");
       onSaved?.({
         resumeQuestions,
         followUps: {
@@ -273,7 +276,7 @@ export default function InterviewSettingsForm({
       )}
 
       {/* JOB DETAILS */}
-      <div className="space-y-4">
+      {!hideJobDetails && <div className="space-y-4">
         <div>
           <h3 className="font-bold">Job details</h3>
           <p className="text-xs opacity-60">
@@ -297,7 +300,7 @@ export default function InterviewSettingsForm({
           value={job.responsibilities}
           onChange={setField("responsibilities")}
         />
-      </div>
+      </div>}
 
       {/* COMPANY INTRODUCTION (own approve/save buttons) */}
       <CompanyIntroEditor
@@ -327,6 +330,7 @@ export default function InterviewSettingsForm({
 
       <button
         onClick={save}
+        data-ui-sound="success"
         disabled={saving}
  className="px-8 py-3.5 bg-brand-600 hover:bg-brand-700 text-white rounded-2xl font-bold shadow-lg active:scale-95 transition disabled:opacity-50"
       >

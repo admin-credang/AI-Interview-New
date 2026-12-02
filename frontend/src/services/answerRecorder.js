@@ -4,6 +4,7 @@
  * only used for the on-screen preview; the saved answer comes from here.
  */
 import api from "../api";
+import { voiceStats } from "./voiceAnalyzer";
 
 const MIME_CANDIDATES = [
   "audio/webm;codecs=opus",
@@ -44,6 +45,7 @@ export function createAnswerRecorder() {
   let activityTimer = null;
 
   const releaseStream = () => {
+    voiceStats.detach();
     if (activityTimer) {
       clearInterval(activityTimer);
       activityTimer = null;
@@ -171,6 +173,9 @@ export function createAnswerRecorder() {
 
         startVoiceActivityDetection(onVoiceActivity);
 
+        // Human or AI flag: measure the voice (totals only, no audio kept)
+        voiceStats.attach(stream);
+
         // 1 s slices: nothing is lost if the tab closes mid-answer
         recorder.start(1000);
         return true;
@@ -257,6 +262,32 @@ export function createAnswerRecorder() {
 }
 
 /** Sends one recorded answer to the server; returns the transcript. */
+/**
+ * Human / AI flag: the FINAL answer recording is also checked on the
+ * server for a read-out voice (flat pitch, even rhythm, no um / uh).
+ * Fire and forget - never blocks the interview.
+ */
+export function analyseAnswerVoice(sessionId, blob, question, text) {
+  if (!sessionId || !blob || blob.size < 4000 || !question) {
+    return;
+  }
+  const extension = blob.type.includes("ogg")
+    ? "ogg"
+    : blob.type.includes("mp4")
+    ? "mp4"
+    : "webm";
+  const form = new FormData();
+  form.append("audio", blob, `answer.${extension}`);
+  form.append("question", String(question));
+  form.append("text", String(text || "").slice(0, 19000));
+  api
+    .post(`/hiring/sessions/${sessionId}/voice-check`, form, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    })
+    .catch(() => {});
+}
+
 export async function transcribeAnswer(interviewId, blob) {
   if (!blob || blob.size < 1200) {
     return "";

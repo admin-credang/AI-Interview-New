@@ -28,29 +28,29 @@ export const GAZE_CONFIG = {
 
   // ---- how far from normal counts as "off screen" ----
   // (ratios from face landmarks; make the number SMALLER = more sensitive)
-  yawDev: 0.08, // head turned left / right (a clear turn, not a small nod or shift)
-  pitchDownDev: 0.06, // head tilted down (phone on the desk)
+  yawDev: 0.055, // v63: more sensitive (was 0.08) - // head turned left / right (a clear turn, not a small nod or shift)
+  pitchDownDev: 0.045, // v63 (was 0.06) - // head tilted down (phone on the desk)
   pitchUpDev: 0.14, // head tilted up (thinking, so less strict)
-  eyeDownDev: 0.2, // eyeballs pointing down (0..1 blendshape)
-  irisDev: 0.15, // eyeballs pointing far left / right
+  eyeDownDev: 0.15, // v63 (was 0.2) - // eyeballs pointing down (0..1 blendshape)
+  irisDev: 0.1, // v63 (was 0.15) - // eyeballs pointing far left / right
 
   smooth: 0.5, // 0..1, higher = follows the face faster, more jitter
 
   // ---- glances and warnings ----
   glanceMinMs: 500,
-  sideGlanceMinMs: 300, // v31: a look to the side (phone / notes beside the screen) is kept with its direction when it lasted this long (after offConfirmMs) // a look away this long = one glance
+  sideGlanceMinMs: 200, // v63 (was 300) // v31: a look to the side (phone / notes beside the screen) is kept with its direction when it lasted this long (after offConfirmMs) // a look away this long = one glance
   listenMinFrames: 15, // frames of 'listening to the interviewer' needed to learn the real looking-at-the-screen pose
   listenMaxFrames: 150, // ... and how many recent ones are remembered
   yawAbs: 0.07, // the learned head turn can never be further than this from straight ahead (0.5)
   irisAbs: 0.1, // ... and the learned eye position never further than this from the middle (0.5)
-  offConfirmMs: 450, // a look away must last this long before it counts as OFF screen (ignores quick movements / jitter)
+  offConfirmMs: 300, // v63 (was 450) // a look away must last this long before it counts as OFF screen (ignores quick movements / jitter)
   warnAfterMs: 2000, // candidate sees "look at the screen" after this
 
   // ---- reading sweep: slow drift one way, then a quick snap back ----
-  downGlanceMinMs: 400, // v38: a look DOWN this long = one down-glance (a glance at a phone in the lap / below the camera)
-  longOffMs: 2500, // v38: one look away / down this long while answering = a long stare (reading, or thinking; the speech decides which)
-  sweepMinRise: 0.028, // iris travel of the slow part (0..1 of eye width)
-  sweepZigzag: 0.018, // a turning point needs a move this big (ignores camera jitter)
+  downGlanceMinMs: 300, // v63 (was 400) // v38: a look DOWN this long = one down-glance (a glance at a phone in the lap / below the camera)
+  longOffMs: 2000, // v63 (was 2500) // v38: one look away / down this long while answering = a long stare (reading, or thinking; the speech decides which)
+  sweepMinRise: 0.022, // v63 (was 0.028) // iris travel of the slow part (0..1 of eye width)
+  sweepZigzag: 0.014, // v63 (was 0.018) // a turning point needs a move this big (ignores camera jitter)
   sweepSmooth: 0.6, // 0..1 smoothing of the iris signal before analysis
   sweepMinMs: 400, // slow part, at least
   sweepMaxMs: 4500, // slow part, at most
@@ -64,9 +64,9 @@ export const GAZE_CONFIG = {
   // ---- 9-number gaze map (screen-edge calibration) ----
   // The screen is 0..1 in both directions (0 = left / top edge, 1 = right / bottom edge, as the candidate sees it).
   // Looking further than this OUTSIDE the screen edge counts as 'off screen' in that direction.
-  mapMarginX: 0.30, // left / right: 0.30 = one third of a screen width beyond the edge
+  mapMarginX: 0.18, // v63 (was 0.30): a phone just beside the screen edge // left / right: 0.30 = one third of a screen width beyond the edge
   mapMarginUp: 0.35, // above the screen
-  mapMarginDown: 0.30, // below the screen (lap / desk / phone)
+  mapMarginDown: 0.2, // v63 (was 0.30) // below the screen (lap / desk / phone)
 
   // ---- v29: face-not-visible handling ----
   // A face that is missing for a SHORT time right after it was visible = head turned far away (counts as looking away).
@@ -253,6 +253,8 @@ function emptyQuestion(question) {
     glances: 0,
     sweep: createSweepDetector(),
     msweep: createSweepDetector({ minRise: 0.016, zigzag: 0.01 }), // v38: small (phone-size) reading sweeps, fed only while off-screen / down
+    ssweep: createSweepDetector({ minRise: 0.014, zigzag: 0.009 }), // v62: small reading sweeps while the eyes are ON the screen (phone held in front of the screen)
+    hand_ms: 0, handDown_ms: 0,
     downGl: 0, dcur: null, longOff: 0, longCounted: false, maxOffMs: 0,
     offSince: null,
     glanceCounted: false,
@@ -689,7 +691,7 @@ export function createGazeTracker() {
         q.lastT = null;
         q.offSince = null;
         q.glanceCounted = false;
-        q.sweep.reset(); q.msweep.reset(); q.dcur = null; q.longCounted = false;
+        q.sweep.reset(); q.msweep.reset(); q.ssweep.reset(); q.dcur = null; q.longCounted = false;
         return null;
       }
 
@@ -779,6 +781,8 @@ export function createGazeTracker() {
         if (!q.longCounted && offFor >= C.longOffMs) { q.longOff += 1; q.longCounted = true; }
       } else q.longCounted = false;
       if (!noFace && !frame.closed && typeof frame.irisX === "number") { if (decision.off || decision.down) q.msweep.push(frame.irisX, t); else q.msweep.reset(); }
+      if (!noFace && !frame.closed && typeof frame.irisX === "number") { if (!decision.off && !decision.down) q.ssweep.push(frame.irisX, t); else q.ssweep.reset(); } // v62
+      if (frame.handFront) { q.hand_ms += dt; if (decision.down || decision.off) q.handDown_ms += dt; } // v62: hand raised in front (MediaPipe Hands)
 
       // ---- reading sweeps (eye moving along a line of text) ----
       if (
@@ -836,6 +840,8 @@ export function createGazeTracker() {
         longOff: q.longOff,
         maxOffMs: Math.round(q.maxOffMs),
         msweeps: q.msweep.count,
+        ssweeps: q.ssweep.count,
+        hand_ms: Math.round(q.hand_ms), handDown_ms: Math.round(q.handDown_ms),
       };
     },
 

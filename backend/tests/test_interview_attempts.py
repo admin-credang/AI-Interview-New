@@ -59,6 +59,9 @@ class InterviewAttemptTests(unittest.TestCase):
             difficulty="medium",
             knowledge_expectation="intermediate",
             extra_config={
+                # these tests are about invitation attempts, not the
+                # lobby ID card check (covered in test_identity_and_human_ai)
+                "features": {"id_verification": False},
                 "invitations": {
                     "candidate@example.com": {
                         "email": "candidate@example.com",
@@ -117,6 +120,22 @@ class InterviewAttemptTests(unittest.TestCase):
                 self.db,
                 self.candidate,
             )
+
+    def test_interview_starts_when_openai_fails(self):
+        request = SessionCreate(
+            interview_id=self.interview.id,
+            candidate_id=self.candidate.id,
+            invitation_code="INV-JKLM-NPQR",
+        )
+        quota = RuntimeError("Failed to generate interview questions using AI.")
+        with (
+            patch("app.api.interviews.resume_text_for", return_value=""),
+            patch("app.api.interviews.generate_questions", side_effect=quota),
+            patch("app.api.interviews.append_compulsory_questions"),
+        ):
+            session = create_session(self.interview.id, request, self.db, self.candidate)
+        saved = self.db.query(Question).filter(Question.session_id == session.id).count()
+        self.assertEqual(saved, 5)
 
     def test_each_invitation_code_has_an_isolated_resumable_attempt(self):
         first = self.start_attempt("INV-JKLM-NPQR")

@@ -45,6 +45,7 @@
       body: [
         ["Candidate", safe(d.candidate || "-")],
         ["Email", safe(d.email || "-")],
+        ["Role", safe(d.role || "-")],
         ["Level", safe(d.levelEval ? `${d.levelEval.levelName} (${d.levelEval.years})` : "-")],
         ["Started", safe(d.started)],
         ["Duration", safe(d.duration)],
@@ -166,7 +167,7 @@
     const eye = d.eye;
     ensure(130);
     doc.setFillColor(...PINK); doc.rect(M, y, W, 22, "F");
-    font(11, "bold", [255, 255, 255]); doc.text("Eye Movement Detection (AI-Assisted Answer Check)", M + 10, y + 15); y += 22;
+    font(11, "bold", [255, 255, 255]); doc.text("Eye Movement Detection + AI Answer Check (is the candidate reading?)", M + 10, y + 15); y += 22;
     const cw = W / 5, cells = [
       ["Gaze on screen", eye.gazePct == null ? "n/a" : eye.gazePct + "%", eye.gazePct == null ? GREY : eye.gazePct >= 70 ? GREEN : RED, "Of answer time"],
       ["Off-screen glances", String(eye.glances), BLUE, "Total, all questions"],
@@ -183,54 +184,39 @@
     });
     y += 68;
 
+    // v55: ONE table - eye movement + the full AI answer check (verdict, one-line observation, wording, eyes / voice / phone details)
+    const aiBy = new Map((d.aiRows || []).map((r) => [String(r[0]), r]));
+    const nHi = (d.aiRows || []).filter((r) => /^HIGH/.test(r[4])).length, nMid = (d.aiRows || []).filter((r) => /^MEDIUM/.test(r[4])).length;
+    y += 6;
+    if (d.aiRows && d.aiRows.length) {
+      const head = nHi ? `${nHi} answer(s) rated HIGH (likely reading)${nMid ? `, ${nMid} more need a review` : ""}.` : nMid ? `${nMid} answer(s) need a review: possible reading / prepared answer.` : "No answer looked like a read-out answer.";
+      bullets([head], { color: nHi ? RED : nMid ? AMBER : GREEN, size: 9.5 });
+      if (d.aiFlagLines && d.aiFlagLines.length) bullets(d.aiFlagLines, { color: nHi ? RED : AMBER, size: 9 });
+      if (d.aiJumps && d.aiJumps.length) bullets(d.aiJumps, { color: AMBER, size: 9 });
+      if (d.structureSummary) bullets([d.structureSummary], { color: INK, size: 9 });
+    }
+    const rows = d.eyeRows.map((e) => {
+      const a = aiBy.get(String(e[0]));
+      const obs = String(e[4] || "") + (a && a[6] ? `\n\nAnswer structure: ${a[6]}` : "") + (a ? `\n\nWording: ${a[2]}\n\nEyes / voice / phone: ${a[3]}` : "");
+      return [e[0], e[1], e[2], e[3], a && a[5] ? a[5] : "-", obs, a && a[4] ? a[4] : e[5]].map((c) => safe(c));
+    });
     doc.autoTable({
       startY: y, margin: { left: M, right: M }, tableWidth: W, theme: "plain",
-      head: [["#", "Gaze on\nscreen", "Off-screen\nglances", "Reading\npattern", "Observation", "AI risk"]],
-      body: d.eyeRows.length ? d.eyeRows : [["-", "-", "-", "-", "No answer-time gaze measurements were available.", "-"]],
-      styles: { font: "helvetica", fontSize: 8, cellPadding: 5, textColor: INK, lineColor: LINE, lineWidth: 0.5, valign: "middle" },
+      head: [["#", "Gaze on\nscreen", "Glances\naway", "Reading\npattern", "Answer\nstructure", "Observation", "AI risk"]],
+      body: rows.length ? rows : [["-", "-", "-", "-", "-", "No answer-time gaze measurements were available.", "-"]],
+      styles: { font: "helvetica", fontSize: 7.5, cellPadding: 4, textColor: INK, lineColor: LINE, lineWidth: 0.5, valign: "middle", overflow: "linebreak" },
       headStyles: { fillColor: PINK, textColor: 255, fontStyle: "bold" },
-      columnStyles: { 0: { cellWidth: 34, fontStyle: "bold" }, 1: { cellWidth: 48 }, 2: { cellWidth: 56 }, 3: { cellWidth: 50 }, 5: { cellWidth: 52, halign: "center", fontStyle: "bold" } },
+      columnStyles: { 0: { cellWidth: 24, fontStyle: "bold" }, 1: { cellWidth: 36 }, 2: { cellWidth: 44 }, 3: { cellWidth: 40 }, 4: { cellWidth: 64, fontStyle: "bold" }, 6: { cellWidth: 48, halign: "center", fontStyle: "bold" } },
       didParseCell: (h) => {
-        if (h.section === "body" && h.column.index === 5) {
-          const v = String(h.cell.raw);
-          const col = v.startsWith("HIGH") ? RED : v.startsWith("MEDIUM") ? AMBER : v.startsWith("LOW") ? GREEN : null;
-          if (col) { h.cell.styles.fillColor = col; h.cell.styles.textColor = 255; }
-        }
+        if (h.section !== "body") return; const v = String(h.cell.raw);
+        if (h.column.index === 4) { const col = /^STRUCTURED/.test(v) ? AMBER : /^NATURAL/.test(v) ? GREEN : /^PARTLY/.test(v) ? [253, 224, 171] : null; if (col) { h.cell.styles.fillColor = col; h.cell.styles.textColor = /^PARTLY/.test(v) ? INK : 255; } }
+        if (h.column.index === 6) { const col = v.startsWith("HIGH") ? RED : v.startsWith("MEDIUM") ? AMBER : v.startsWith("LOW") ? GREEN : null; if (col) { h.cell.styles.fillColor = col; h.cell.styles.textColor = 255; } }
       }
     });
     afterTable();
     font(8, "normal", GREY);
-    const note = doc.splitTextToSize("Indicators from the webcam, not proof. Lighting, glasses and camera position affect them. Review the answers before deciding. For the interviewer only.", W);
+    const note = doc.splitTextToSize("First line of each observation = the short summary. Below it: the wording check (ChatGPT / textbook phrases, lists, even sentences, no personal experience) and the eyes / voice / phone details. Indicators from the webcam and the voice, not proof: lighting, glasses and camera position affect them. Ask a follow-up (\"give an example from your own project\") before deciding. For the interviewer only.", W);
     ensure(note.length * 11); doc.text(note, M, y); y += note.length * 11 + 6;
-
-
-    // ---- v51: is the candidate reading an AI / ChatGPT answer? ONE row per question: combined verdict + wording + the full eye / voice / phone observation
-    if (d.aiRows && d.aiRows.length) {
-      ensure(120);
-      heading("AI answer check (is the candidate reading ChatGPT / an AI answer?)");
-      const nHi = d.aiRows.filter((r) => /^HIGH/.test(r[4])).length, nMid = d.aiRows.filter((r) => /^MEDIUM/.test(r[4])).length;
-      const head = nHi ? `${nHi} answer(s) rated HIGH (likely reading an AI / written answer)${nMid ? `, ${nMid} more need a review` : ""}.` : nMid ? `${nMid} answer(s) need a review for AI / prepared wording or reading.` : "No answer looked like a read-out AI / written answer.";
-      bullets([head], { color: nHi ? RED : nMid ? AMBER : GREEN, size: 9.5 });
-      if (d.aiFlagLines && d.aiFlagLines.length) bullets(d.aiFlagLines, { color: nHi ? RED : AMBER, size: 9 });
-      if (d.aiJumps && d.aiJumps.length) bullets(d.aiJumps, { color: AMBER, size: 9 });
-      doc.autoTable({
-        startY: y, margin: { left: M, right: M }, tableWidth: W, theme: "plain",
-        head: [["#", "Verdict", "Wording & structure", "Observation (eyes, voice, phone)", "AI risk"]],
-        body: d.aiRows.map((r) => r.map((c) => safe(c))),
-        styles: { font: "helvetica", fontSize: 7.5, cellPadding: 4, textColor: INK, lineColor: LINE, lineWidth: 0.5, valign: "middle", overflow: "linebreak" },
-        headStyles: { fillColor: PINK, textColor: 255, fontStyle: "bold" },
-        columnStyles: { 0: { cellWidth: 32, fontStyle: "bold" }, 1: { cellWidth: 78, fontStyle: "bold" }, 2: { cellWidth: 150 }, 4: { cellWidth: 48, halign: "center", fontStyle: "bold" } },
-        didParseCell: (h) => {
-          if (h.section !== "body") return; const v = String(h.cell.raw);
-          if (h.column.index === 1) { const col = /^LIKELY/.test(v) ? RED : /^POSSIBLE/.test(v) ? AMBER : /^Natural/.test(v) ? GREEN : null; if (col) { h.cell.styles.fillColor = col; h.cell.styles.textColor = 255; } }
-          if (h.column.index === 4) { const col = v.startsWith("HIGH") ? RED : v.startsWith("MEDIUM") ? AMBER : v.startsWith("LOW") ? GREEN : null; if (col) { h.cell.styles.fillColor = col; h.cell.styles.textColor = 255; } }
-        }
-      });
-      afterTable();
-      font(8, "normal", GREY);
-      const n2 = doc.splitTextToSize("One verdict per question, built from BOTH the wording (stock ChatGPT phrases, textbook definitions, lists, even sentences, no personal experience) AND how it was delivered (fluent vs hesitant speech, flat voice, silence before the answer, eyes looking down / away while still talking, phone-use events, typing, another voice). The AI-risk score is the same as in the eye-movement table. Textbook words spoken hesitantly look like a definition learned by heart, not read. An indicator, not proof: ask a follow-up (\"give an example from your own project\") to confirm.", W);
-      ensure(n2.length * 11); doc.text(n2, M, y); y += n2.length * 11 + 6;
-    }
 
     // ---- v32 pattern analysis: phone beside laptop / second monitor / thinking vs reading
     if (d.insights) {

@@ -202,6 +202,7 @@ export default function DashboardLayout() {
     loading,
     error,
     reload,
+    dashboard,
     searchQuery,
     setSearchQuery,
     notifications,
@@ -261,7 +262,9 @@ export default function DashboardLayout() {
     }
   };
 
-  if (loading) {
+  // v65: the full-screen loader / error page only before the FIRST load. Later reloads (or an expired session) must
+  // never replace the page - that unmounted the Live Interview Guard frame and closed a running interview.
+  if (loading && !dashboard) {
     return (
       <div className="min-h-screen bg-[#f5f7fa] flex flex-col items-center justify-center gap-5">
         <div className="relative h-14 w-14">
@@ -277,7 +280,7 @@ export default function DashboardLayout() {
     );
   }
 
-  if (error) {
+  if (error && !dashboard) {
     return (
       <div className="min-h-screen bg-[#f5f7fa] flex items-center justify-center p-6">
         <div className="ui-card max-w-md w-full p-8 text-center">
@@ -495,6 +498,14 @@ export default function DashboardLayout() {
 
         {/* ================= PAGE CONTENT ================= */}
         <main className="mx-auto w-full max-w-[90rem] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+          {error && (
+            <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              <span>{error} The page stays open - a running Live Guard interview is not affected.</span>
+              <button data-plain type="button" onClick={reload} className="ui-btn-ghost rounded-lg px-3 py-1.5 text-xs font-semibold">
+                Retry
+              </button>
+            </div>
+          )}
           {/* Suspense here: opening a page that is still loading only
               shows a small loader inside the content area, the sidebar
               and header stay on screen. */}

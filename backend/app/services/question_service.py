@@ -1110,3 +1110,73 @@ def generate_and_save_questions(
     )
 
     return saved_questions
+
+
+# =========================================================
+# BACKUP QUESTIONS (OpenAI not available)
+# =========================================================
+#
+# When OpenAI cannot generate the questions (no credits, wrong key,
+# network down, bad JSON) the interview must still start. These
+# role-based questions are used instead; the interviewer's
+# compulsory questions are still added after them.
+# =========================================================
+
+def fallback_questions(
+    interview_title: str | None,
+    difficulty: str | None,
+    candidate_resume: str | None = None,
+) -> list[dict[str, Any]]:
+    role = (interview_title or "this role").strip() or "this role"
+    level = normalize_difficulty(difficulty or "intermediate")
+    main = [
+        {
+            "question": "Could you start by briefly introducing yourself - your background, "
+                        "your experience and what you are working on now?",
+            "category": "communication",
+            "type": "behavioral",
+        },
+        {
+            "question": f"Which skills, tools and technologies matter most for a {role} position, "
+                        "and how have you used them in your own work?",
+            "category": "technical",
+            "type": "technical",
+        },
+        {
+            "question": f"Pick one core concept you use often as a {role} and explain it as if you "
+                        "were teaching it to a new team member, with a small example.",
+            "category": "technical",
+            "type": "technical",
+        },
+        {
+            "question": f"Walk me through a recent project related to {role}. What was your part, "
+                        "which problems did you solve and what was the result?",
+            "category": "problem_solving",
+            "type": "situational",
+        },
+        {
+            "question": "Describe a difficult bug or problem you faced. How did you find the cause, "
+                        "how did you fix it and what did you learn?",
+            "category": "problem_solving",
+            "type": "behavioral",
+        },
+    ]
+    extra = [
+        {
+            "question": "Looking at your resume, which project are you most proud of? Explain the "
+                        "main technical decisions you made in it and why.",
+            "category": "resume",
+            "type": "behavioral",
+        },
+        {
+            "question": "Your resume lists several skills. Which one is your strongest, and give a "
+                        "concrete example where you used it to solve a real problem?",
+            "category": "resume",
+            "type": "technical",
+        },
+    ]
+    total = expected_question_count(candidate_resume)
+    out = (main + extra)[:total]
+    for q in out:
+        q["difficulty"] = level
+    return out

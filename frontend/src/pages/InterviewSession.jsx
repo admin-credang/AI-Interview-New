@@ -6,12 +6,15 @@ import {
   createAnswerRecorder,
   pickBestTranscript,
   transcribeAnswer,
+  analyseAnswerVoice,
 } from "../services/answerRecorder";
 import {
   createGazeTracker,
   computeHeadPose,
   GAZE_CONFIG,
 } from "../services/gazeTracker";
+import { createLivenessTracker } from "../services/livenessTracker";
+import { voiceStats } from "../services/voiceAnalyzer";
 
 
 /*
@@ -991,6 +994,80 @@ export default function InterviewSession() {
           { type }
         )
         .catch(() => {});
+
+      // snapshot evidence for the interviewer (like the Live Interview
+      // Guard): a small photo when a phone / second person is seen
+      if (
+        type === "phone_detected" ||
+        type === "multiple_faces" ||
+        type === "looking_down" ||
+        type === "repeated_looking_down"
+      ) {
+        captureEvidenceRef.current?.(type);
+      }
+    };
+
+  const evidenceRef =
+    useRef({ count: 0, last: {} });
+
+  const captureEvidenceRef =
+    useRef(null);
+
+  // reading sweeps already photographed in the current question
+  const lastSweepsRef =
+    useRef(0);
+
+  captureEvidenceRef.current =
+    (type) => {
+      const state =
+        evidenceRef.current;
+      const now = Date.now();
+      const video =
+        videoRef.current;
+
+      // proof photos: at most 20 per interview, one per kind every 30 s
+      if (
+        !sessionId ||
+        state.count >= 20 ||
+        now - (state.last[type] || 0) < 30000 ||
+        !video ||
+        !video.videoWidth
+      ) {
+        return;
+      }
+
+      try {
+        const width = 360;
+        const height = Math.round(
+          (video.videoHeight / video.videoWidth) * width
+        );
+        const canvas =
+          document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        canvas
+          .getContext("2d")
+          .drawImage(video, 0, 0, width, height);
+        const image =
+          canvas.toDataURL("image/jpeg", 0.7);
+
+        state.count += 1;
+        state.last[type] = now;
+
+        api
+          .post(
+            `/hiring/sessions/${sessionId}/evidence`,
+            {
+              type,
+              image,
+              question:
+                gazeTrackerRef.current?.currentQuestion || null,
+            }
+          )
+          .catch(() => {});
+      } catch {
+        /* camera frame not readable */
+      }
     };
 
   /*
@@ -1155,6 +1232,60 @@ export default function InterviewSession() {
       createGazeTracker();
   }
 
+  // Human or AI check (interviewer only): blink / movement totals
+  const livenessRef =
+    useRef(null);
+
+  // typing sounds while answering -> timeline event for the interviewer
+  useEffect(() => {
+    voiceStats.setTypingListener(() => {
+      logMonitoringEventRef.current?.("typing_sounds");
+    });
+    return () => voiceStats.setTypingListener(null);
+  }, []);
+
+  if (livenessRef.current === null) {
+    livenessRef.current =
+      createLivenessTracker({
+        isSpeaking: () =>
+          voiceStats.isSpeaking(),
+        isRecording: () =>
+          voiceStats.isRecording(),
+        level: () =>
+          voiceStats.level(),
+      });
+  }
+
+  const flushLivenessRef =
+    useRef(null);
+
+  flushLivenessRef.current =
+    () => {
+      const snap =
+        livenessRef.current?.snapshot() || {
+          observed_ms: 0,
+        };
+
+      // voice check (human voice or AI voice) goes in the same flag
+      const voice =
+        voiceStats.snapshot();
+
+      if (
+        !sessionId ||
+        (snap.observed_ms <= 0 &&
+          voice.speech_ms <= 0)
+      ) {
+        return;
+      }
+
+      api
+        .post(
+          `/hiring/sessions/${sessionId}/liveness`,
+          { ...snap, voice }
+        )
+        .catch(() => {});
+    };
+
   const gazeAnsweringRef =
     useRef(false);
 
@@ -1235,11 +1366,14 @@ export default function InterviewSession() {
           tracker.currentQuestion
         );
       }
+
+      flushLivenessRef.current?.();
     }, 20000);
 
     return () => {
       clearInterval(timer);
       flushGazeRef.current?.();
+      flushLivenessRef.current?.();
     };
   }, []);
 
@@ -2537,6 +2671,7 @@ recognitionRef.current.stop();
       [speakQuestion]
     );
 
+
   /*
    * ============================================================
    * COMPLETE INTERVIEW
@@ -2559,6 +2694,8 @@ recognitionRef.current.stop();
         false;
 
       flushGazeRef.current?.();
+
+      flushLivenessRef.current?.();
 
       stopMedia();
 
@@ -3558,6 +3695,20 @@ recognitionRef.current.stop();
                 transcribeError
               );
             }
+
+            // Human / AI flag: read-out voice check of the final
+            // recording (runs on the server in the background)
+            analyseAnswerVoice(
+              sessionId,
+              blob,
+              Number(
+                currentQuestionRef.current
+                  ?.question_number
+              ) ||
+                Number(questionNumber) ||
+                0,
+              finalText
+            );
           }
 
           if (mountedRef.current) {
@@ -3658,20 +3809,41 @@ recognitionRef.current.stop();
             payload
           );
 
-          const response =
-            await api.post(
-              "/dialogflow/chat",
-              {
-                session_id:
-                  sessionId,
-
-                text:
-                  cleanAnswer,
-
-                parameters:
-                  payload,
+          // A short server / AI hiccup must not stop the interview:
+          // retry 5xx and network errors twice before showing an error.
+          // (The server never saves the same answer twice.)
+          let response = null;
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              response = await api.post(
+                "/dialogflow/chat",
+                {
+                  session_id: sessionId,
+                  text: cleanAnswer,
+                  parameters: payload,
+                },
+                { timeout: 120000 }
+              );
+              break;
+            } catch (submitErr) {
+              const code = submitErr?.response?.status;
+              const retryable = !code || code >= 500;
+              if (
+                !retryable ||
+                attempt >= 2 ||
+                !mountedRef.current ||
+                terminatedRef.current
+              ) {
+                throw submitErr;
               }
-            );
+              console.warn(
+                `Answer submit failed (${code || "network"}), retrying...`
+              );
+              await new Promise((r) =>
+                setTimeout(r, 2000 * (attempt + 1))
+              );
+            }
+          }
 
           if (
             !mountedRef.current ||
@@ -5182,6 +5354,36 @@ recognitionRef.current?.stop();
         const started =
           await startCamera();
 
+        // Human or AI check: which camera is used (OBS / ManyCam /
+        // deepfake camera apps are flagged for the interviewer)
+        if (started) {
+          const videoTrack =
+            streamRef.current
+              ?.getVideoTracks?.()[0];
+
+          const cameraLabel =
+            videoTrack?.label || "";
+
+          livenessRef.current?.setCamera(
+            cameraLabel
+          );
+
+          if (
+            livenessRef.current?.snapshot()
+              .virtual_camera
+          ) {
+            api
+              .post(
+                `/hiring/sessions/${sessionId}/monitoring-event`,
+                {
+                  type: "virtual_camera",
+                  detail: cameraLabel.slice(0, 200),
+                }
+              )
+              .catch(() => {});
+          }
+        }
+
         if (!started) {
           setCameraBlocked(true);
 
@@ -5567,6 +5769,12 @@ recognitionRef.current?.stop();
           const faces =
             result?.faceLandmarks ||
             [];
+
+          // Human or AI check: blinks, head movement, face time
+          livenessRef.current?.sample(
+            now,
+            faces
+          );
 
           // filled below, then handed to the gaze report
           const pose =
@@ -6047,6 +6255,23 @@ recognitionRef.current?.stop();
                 "Learning your normal: look at the screen (not the camera)"
               );
             }
+
+            // PROOF SNAPSHOTS while answering (interviewer only):
+            // a long look away (phone / notes / ChatGPT on another screen)
+            if (gz && gz.off && gz.offFor >= 4000) {
+              captureEvidenceRef.current?.("looking_off");
+            }
+
+            // reading-like eye sweeps (reading text somewhere)
+            const sweeps =
+              gazeTrackerRef.current?.currentSweeps || 0;
+            if (
+              gazeAnsweringRef.current &&
+              sweeps > (lastSweepsRef.current || 0)
+            ) {
+              captureEvidenceRef.current?.("reading");
+            }
+            lastSweepsRef.current = sweeps;
 
             // tell the candidate when they keep looking away while answering
             if (gz && gz.off && gz.offFor >= GAZE_CONFIG.warnAfterMs) {
@@ -6735,13 +6960,10 @@ recognitionRef.current?.stop();
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => navigate("/dashboard")}
- className="w-full py-3 rounded-2xl font-bold text-white bg-brand-600 hover:bg-brand-700 hover:opacity-90 transition"
-          >
-            Back to dashboard
-          </button>
+          {/* no way back into the app after the interview */}
+          <p className="text-sm font-semibold text-slate-700">
+            You can close this window now.
+          </p>
         </div>
       </div>
     );
@@ -7095,6 +7317,15 @@ recognitionRef.current?.stop();
                     userEditedRef.current = true;
                     latestSpeechRef.current = event.target.value;
                     setAnswer(event.target.value);
+                  }}
+                  onPaste={(event) => {
+                    // Human or AI check: pasted text is flagged for the
+                    // interviewer (short pastes like a word are ignored)
+                    const pasted =
+                      event.clipboardData?.getData("text") || "";
+                    if (pasted.trim().split(/\s+/).length >= 8) {
+                      logMonitoringEventRef.current?.("answer_pasted");
+                    }
                   }}
                   disabled={processing || transcribing}
                   rows={4}

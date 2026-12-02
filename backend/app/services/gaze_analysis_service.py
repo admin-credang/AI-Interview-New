@@ -76,6 +76,9 @@ def analyse_question(raw: dict) -> dict:
     side_ms = _clamp(_int(raw.get("side_ms")), 0, answer_ms)
     down_ms = _clamp(_int(raw.get("down_ms")), 0, answer_ms)
     phone_ms = _clamp(_int(raw.get("phone_ms")), 0, answer_ms)
+    left_ms = _clamp(_int(raw.get("left_ms")), 0, answer_ms)
+    right_ms = _clamp(_int(raw.get("right_ms")), 0, answer_ms)
+    longest_off_ms = _clamp(_int(raw.get("longest_off_ms")), 0, answer_ms)
     glances = max(0, _int(raw.get("glances")))
     sweeps = max(0, _int(raw.get("sweeps")))
 
@@ -184,6 +187,13 @@ def analyse_question(raw: dict) -> dict:
     return {
         **base,
         "assessed": True,
+        # details for the interviewer report (eyes / phone / side)
+        "side_pct": round(side_ratio * 100),
+        "down_pct": round(down_ratio * 100),
+        "phone_s": round(phone_ms / 1000),
+        "left_s": round(left_ms / 1000, 1),
+        "right_s": round(right_ms / 1000, 1),
+        "longest_off_s": round(longest_off_ms / 1000),
         "gaze_pct": round(gaze_ratio * 100),
         "reading": reading,
         "reading_score": round(reading_score, 2),

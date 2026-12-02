@@ -120,6 +120,9 @@ export const MONITOR_LABELS = {
   multiple_faces_detected: "More than one person in view",
   tab_left: "Left the interview page",
   candidate_left_interview_page: "Left the interview page",
+  virtual_camera: "Virtual camera app used (possible fake video)",
+  answer_pasted: "Text pasted into the answer box",
+  typing_sounds: "Keyboard-like typing sounds while answering",
 };
 
 export const prettyReason = (reason) =>

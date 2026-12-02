@@ -48,7 +48,7 @@ const clampBox = (b, W, H) => { const x = Math.max(0, Math.min(b.x, W - 2)), y =
 const mouthLog = [], candChunks = [], micLoudLog = [];
 let voiceTimer = null, lastMismatchAt = 0, lipChecked = 0, lipStill = 0;
 function noteCandChunk(rms, f0, t) {
-  candChunks.push({ t: (t || Date.now()) - 128, rms, f0 }); if (candChunks.length > 800) candChunks.shift();
+  candChunks.push({ t: (t || Date.now()) - 128, rms, f0 }); if (candChunks.length > 8000) candChunks.shift(); /* v58: keep ~34 min (was 800 = 3.4 min: early answers lost their pitch data) */
 }
 function setPill(id, text, cls) { const el = $(id); if (el) { el.textContent = text; el.className = "pill " + (cls || ""); } }
 
@@ -80,7 +80,8 @@ function voiceTick() {
   const now = Date.now();
   let known = 0, still = 0;
   for (const c of candChunks.filter((x) => now - x.t < 6000)) {
-    if (micLoudLog.some((t) => Math.abs(t - c.t) < 1500)) continue; // the interviewer was talking: could be an echo, do not judge
+    // v58: the interviewer's own voice can come back on the candidate's audio 1-3 s LATER (candidate's speakers -> their mic -> network), so skip up to 3.5 s after the interviewer spoke
+    if (micLoudLog.some((t) => c.t - t > -800 && c.t - t < 3500) || (typeof interviewerUntil === "number" && c.t < interviewerUntil)) continue; // the interviewer was talking: could be an echo, do not judge
     const fr = mouthLog.filter((f) => Math.abs(f.t - c.t) <= 700), withFace = fr.filter((f) => f.v !== null);
     if (fr.length < 2 || withFace.length < fr.length * 0.8) continue; // no face / no data = unknown, never a flag
     known++; const vs = withFace.map((f) => f.v), mx = Math.max(...vs), mn = Math.min(...vs);
@@ -494,7 +495,7 @@ window.addEventListener("message", (e) => {
   }
   if (m.type === "ready") {
     ready = true;
-    $("modelStatus").textContent = m.phone ? "Loaded · face / eyes / phone" : "Loaded · phone model off";
+    $("modelStatus").textContent = (m.phone ? "Loaded · face / eyes / phone" : "Loaded · phone model off") + (m.hands ? " / hands" : " (hands off)"); // v62: MediaPipe Hands
     $("modelStatus").className = "pill good";
     $("start").disabled = !stream?.active || running;
     $("videoStatus").textContent = "Webcam models ready. Press Start - the candidate's face is found automatically.";
@@ -512,7 +513,8 @@ window.addEventListener("message", (e) => {
     if (lastTick && now - lastTick < 1500) analysed += now - lastTick;
     lastTick = now;
     $("videoStatus").innerHTML = `<span class="pill ${m.faces !== 1 ? "bad" : "good"}">${esc(m.faceStatus)}</span><span class="pill">${esc(m.eyeStatus)}</span><span class="pill ${m.phone ? "bad" : "good"}">Phone: ${m.phone ? "YES" : "no"} (${lastBest}%)</span><span class="pill">Calibration ${m.calibration}%</span>${m.unavail ? '<span class="pill bad">Candidate video hidden by share layout: searching for the face…</span>' : ''}`;
-    mouthLog.push({ t: now, v: m.faces === 1 && typeof m.mouth === "number" ? m.mouth : null }); while (mouthLog.length > 160) mouthLog.shift();
+    // v66: with the head / eyes DOWN or AWAY the mouth landmarks are unreliable (lips look still while talking): unknown, never "lips still"
+    mouthLog.push({ t: now, v: m.faces === 1 && typeof m.mouth === "number" && !m.downNow && !m.off ? m.mouth : null }); while (mouthLog.length > 160) mouthLog.shift();
     calFeed(m); selfCalFeed(m); chalFeed(m, now);
     const inCh = chal.on && now >= chal.T0 - 1500 && now <= chalEnd() + 1500;
     lastFaces = m.faces; if (m.faces === 1) lastFaceAt = now;
@@ -1105,7 +1107,7 @@ $("start").onclick = async () => {
   try { navigator.wakeLock?.request("screen").then((w) => { wakeLock = w; }).catch(() => {}); } catch {}
   det.contentWindow.postMessage({ __aiProctor: true, type: "recalibrate" }, "*");
   // 1) VIDEO DETECTION STARTS FIRST - it never depends on audio / speech permissions.
-  running = true;
+  running = true; window.__lgRunning = true; // v65: the dashboard page asks before a reload / close while an interview runs
   $("start").disabled = true; $("end").disabled = false;
   worker = new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(1),250)"])));
   worker.onmessage = tick;
@@ -1184,8 +1186,19 @@ function speechFlow(seq) { // v51: seq can also be an ARRAY (a question that was
     const f0s = candChunks.filter((c) => c.f0 > 60 && c.f0 < 400 && c.t >= ansStart - 500 && c.t <= ansEnd + 500).map((c) => Math.log(c.f0));
     let f0sd = null;
     if (f0s.length >= 20) { const m = f0s.reduce((a, b) => a + b, 0) / f0s.length; f0sd = Math.sqrt(f0s.reduce((a, b) => a + (b - m) * (b - m), 0) / f0s.length); }
+    // v58: voice RHYTHM (librosa-style prosody, done in the browser): lengths of the voiced stretches between short pauses.
+    // Reading aloud comes in even phrases; speaking your own answer is bursty (long run, short run, stop, restart).
+    let rhythm = null;
+    const ch = candChunks.filter((c) => c.t >= ansStart - 300 && c.t <= ansEnd + 300);
+    if (ch.length >= 40) {
+      const rs = ch.map((c) => c.rms || 0).sort((a, b) => a - b), thr = Math.max(1e-4, rs[Math.floor(rs.length * 0.9)] * 0.3);
+      const runs = []; let n = 0;
+      for (const c of ch) { if ((c.rms || 0) > thr) n++; else { if (n >= 2) runs.push(n); n = 0; } }
+      if (n >= 2) runs.push(n);
+      if (runs.length >= 6) { const m = runs.reduce((a, b) => a + b, 0) / runs.length, sd = Math.sqrt(runs.reduce((a, b) => a + (b - m) * (b - m), 0) / runs.length); rhythm = { runs: runs.length, cv: Math.round(sd / m * 100) / 100, avgS: Math.round(m * 0.256 * 10) / 10 }; }
+    }
     const aiText = window.AiAnswer ? AiAnswer.analyse(text, { words, hes, fluent, thinkMs, f0sd }) : null; // v50: ChatGPT-style wording
-    return { words, hes, fluent, pauseRatio, maxPauseMs, thinkMs, typing, voice2, bookish, f0sd, aiText, phoneEv, phoneEvAt, ansStartS: Math.round((ansStart - t0) / 1000) };
+    return { ansStartAt: ansStart, ansEndAt: ansEnd, words, hes, fluent, pauseRatio, maxPauseMs, thinkMs, typing, voice2, bookish, f0sd, rhythm, aiText, phoneEv, phoneEvAt, ansStartS: Math.round((ansStart - t0) / 1000) };
   } catch (e) { console.warn("speechFlow", e); return FLOW_DEFAULT(); }
 }
 const fmtDT = (d) => { const p = (n) => String(n).padStart(2, "0"); const M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; return `${p(d.getDate())} ${M[d.getMonth()]} ${d.getFullYear()}, ${p(d.getHours())}:${p(d.getMinutes())}`; };
@@ -1223,7 +1236,7 @@ async function finish() {
 async function finishInner() {
   if (!running && !reportFailed) return;
   reportFailed = false;
-  running = false; clearInterval(voiceTimer); voiceTimer = null;
+  running = false; window.__lgRunning = false; clearInterval(voiceTimer); voiceTimer = null;
   screenBox = null; pickMode = "face"; scr.prev = null; scr.ref = null; scr.changes = 0; setPill("screenStatus", "Off", "");
   if ($("pickScreen")) $("pickScreen").disabled = true;
   if ($("clearScreen")) { $("clearScreen").disabled = true; $("clearScreen").style.display = "none"; }
@@ -1283,7 +1296,7 @@ async function finishInner() {
   // question (a repeated / garbled question), the report used to show the same label twice ("Q2", "Q2") or a bare "Q". Windows of the same question are added up.
   const ownerOf = (seq) => items.find((i) => i.seq === seq) || items.find((i) => (i.mergedSeqs || []).includes(seq)) || null;
   const firstSeq = items.length ? Math.min(...items.map((i) => i.seq)) : Infinity;
-  const SUMK = ["answer_ms", "lost_ms", "tracked_ms", "on_screen_ms", "side_ms", "down_ms", "left_ms", "right_ms", "up_ms", "phone_ms", "glances", "sweeps", "sweeps_single", "sideL", "sideR", "sideDown", "downGl", "longOff", "msweeps"];
+  const SUMK = ["answer_ms", "lost_ms", "tracked_ms", "on_screen_ms", "side_ms", "down_ms", "left_ms", "right_ms", "up_ms", "phone_ms", "glances", "sweeps", "sweeps_single", "sideL", "sideR", "sideDown", "downGl", "longOff", "msweeps", "ssweeps", "hand_ms", "handDown_ms"];
   const gGroups = new Map();
   for (const r of (raw || []).filter((x) => x.question !== WHOLE_CALL)) {
     const o = ownerOf(r.question), key = o ? "q" + o.seq : "x" + r.question, g = gGroups.get(key);
@@ -1291,14 +1304,33 @@ async function finishInner() {
     else { SUMK.forEach((k) => { g[k] = (g[k] || 0) + (r[k] || 0); }); g.maxOffMs = Math.max(g.maxOffMs || 0, r.maxOffMs || 0); g.mapped = g.mapped || r.mapped; g.seqs.push(r.question); }
   }
   const flowSeqs = (g) => g.unassigned ? g.seqs : [...new Set([g.question, ...((ownerOf(g.question) || {}).mergedSeqs || []), ...g.seqs])];
-  const gazeRows = [...gGroups.values()].sort((a, b) => a.question - b.question).map((r) => { const fl = speechFlow(flowSeqs(r)); return { ...r, fl, a: analyseQ(r, fl) }; });
+  const gazePre = [...gGroups.values()].sort((a, b) => a.question - b.question).map((r) => ({ ...r, fl: speechFlow(flowSeqs(r)) }));
+  // v54: a phone-like object seen in MOST answers (3+ answers and 60%+ of them) is treated as an object on the desk: it only counts where the eyes went down to it
+  const phAns = gazePre.filter((r) => (r.answer_ms || 0) >= 3000), phHit = phAns.filter((r) => (r.phone_ms || 0) >= 1000 || (r.fl.phoneEv || 0) > 0).length;
+  const phoneConstant = phAns.length >= 3 && phHit >= 3 && phHit / phAns.length >= 0.6;
+  const gazeRows = gazePre.map((r) => { const fl = { ...r.fl, phoneConstant }; return { ...r, fl, a: analyseQ(r, fl) }; });
   const usable = gazeRows.filter((r) => r.a.assessed), sum = (k) => usable.reduce((s, r) => s + (r[k] || 0), 0);
+  // v61 (Janani 31): a phone held IN FRONT of the screen (or text on the screen) keeps the eyes "on the screen" the whole time, so the
+  // usual look-down / look-away clues never fire. People answering from memory glance away now and then while thinking.
+  // When MOST answers (3+ and 60%+) had the eyes fixed on the screen with no glance away, each of those answers is a review.
+  const fgs = RiskModel.fixedGazeSession(usable.map((r) => ({ gaze: r.a.gaze, glances: r.glances, words: r.fl.words, lost_ms: r.lost_ms, answer_ms: r.answer_ms })));
+  const fixedRows = fgs.idx.map((i) => usable[i]), fixedGaze = fgs.on;
+  if (fixedGaze) for (const r of fixedRows) {
+    if (r.a.risk !== "LOW") continue;
+    r.a = { ...r.a, risk: "MEDIUM", reading: true, points: Math.max(r.a.points || 0, 35), fixedGaze: true,
+      line: `Possible reading: eyes fixed on the screen (${r.a.gaze}%) with no glance away, as in ${fixedRows.length} of ${usable.length} answers (phone held in front of the screen / text on the screen?).`,
+      obs: `Eyes stayed fixed on the screen for the whole answer, in ${fixedRows.length} of ${usable.length} answers. Someone answering from memory normally glances away now and then; reading from a phone held in front of the screen, or from text on the screen, keeps the eyes still. Ask the candidate to show both hands and the desk. ` + (r.a.obs || "") };
+  }
+  // v66/v67 (Janani 34): every answer was read from a mobile - looking down (Q2, Q3, Q5, Q6) and with the phone held up in front of the screen (Q4, Q7)
+  // SCREEN READING (phone held in front of the screen / ChatGPT on it): eyes on the screen for the whole answer, hardly a glance away, a long answer with no hesitation at all.
+  for (const r of usable) { const o = RiskModel.talkCheck(r, r.a, r.fl, (ownerOf(r.question) || {}).answer || ""); if (o) r.a = o; }
+  RiskModel.sessionBoost(usable.map((r) => r.a)); // v67: reading in most answers -> each of them weighs more
   const ansMs = sum("answer_ms");
   const labelOf = (seq) => { const o = ownerOf(seq); return o ? shortLabel(o.label) : seq < firstSeq ? "Intro" : "Extra"; }; // v46: a repeated / merged question keeps its owner's label; v51: speech outside any question = "Intro" / "Extra", never a bare "Q"
   const high = usable.filter((r) => r.a.risk === "HIGH").length, flaggedRows = usable.filter((r) => r.a.risk !== "LOW");
   const secondScreen = usable.length ? Math.round(usable.reduce((s, r) => s + r.a.points, 0) / usable.length) : null;
   // ---- v32: pattern analysis (phone beside laptop / second monitor / thinking vs reading)
-  const insRows = gazeRows.map((g) => ({ seq: g.question, label: labelOf(g.question), startS: Math.max(0, g.fl.ansStartS || 0), r: g, fl: g.fl }));
+  const insRows = gazeRows.map((g) => ({ seq: g.question, label: labelOf(g.question), startS: Math.max(0, g.fl.ansStartS || 0), r: g.a.phoneIgnored ? { ...g, phone_ms: 0 } : g, fl: g.a.phoneIgnored ? { ...g.fl, phoneEv: 0 } : g.fl })); // v54: desk object not counted
   const ins = Insights.analyse(insRows, { calibrated: !!cal.fit, calQuality: cal.fit?.quality || null, share: $("shareKind")?.value || "unknown", screenChanges: counts.screen_change || 0 });
   ins.events.forEach((e) => { counts[e.type] = (counts[e.type] || 0) + 1; timeline.push({ s: e.s, type: e.type, detail: e.detail }); });
   // v50: ChatGPT / AI-style answers: one event per flagged answer (so it shows on the timeline, in the monitoring summary and in the review status)
@@ -1312,23 +1344,40 @@ async function finishInner() {
   // every question gets a row, also one without usable video (then only the wording can be judged)
   const aiBase = [...insRows.filter((x) => x.label === "Intro"), ...items.map((i) => insRows.find((x) => x.seq === i.seq) || { seq: i.seq, label: shortLabel(i.label), r: { a: {} }, fl: speechFlow([i.seq, ...(i.mergedSeqs || [])]) }), ...insRows.filter((x) => x.label === "Extra")];
   const aiCombined = aiBase.map((x) => {
-    const a = x.fl.aiText, ra = x.r.a || {}, assessed = !!ra.assessed, wl = a ? a.level : "LOW";
+    // v53: the answer text can come from another audio piece (merged / repeated question) - judge the wording of the FINAL answer when the flow has none
+    const itm = items.find((i) => i.seq === x.seq);
+    const a = x.fl.aiText || (itm && itm.answer && window.AiAnswer ? AiAnswer.analyse(itm.answer, { words: (itm.answer.match(/\S+/g) || []).length, hes: 0, fluent: x.fl.fluent ?? 0.5, thinkMs: 0, f0sd: null }) : null); // words counted by AiAnswer
+    const ra = x.r.a || {}, assessed = !!ra.assessed, wl = a ? a.level : "LOW";
     const short = !a || a.words < 20;
-    const level = assessed ? ra.risk : (wl === "HIGH" ? "MEDIUM" : wl); // without video the wording alone is never HIGH
-    const pts = assessed ? ra.points : a ? Math.min(a.points, 54) : 0;
+    let level = assessed ? ra.risk : (wl === "HIGH" ? "MEDIUM" : wl); // without video the wording alone is never HIGH
+    let pts = assessed ? ra.points : a ? Math.min(a.points, 54) : 0;
+    // v57: ANSWER STRUCTURE (answer text only): a perfectly structured answer looks read from ChatGPT / notes -> at least a review
+    const stText = itm && itm.answer;
+    // v68: the knowledge check tells whether the answer is the TEXTBOOK definition (key points covered) -> reading keeps that even when garbled
+    const kn = stText && window.Knowledge && itm.question ? (() => { try { return Knowledge.check(itm.question, stText); } catch { return null; } })() : null;
+    const st = stText && window.AiAnswer && AiAnswer.answerStructure ? AiAnswer.answerStructure(stText, { kn, garbled: (x.fl.words || 0) >= 15 && (x.fl.aiText?.speech?.slips || 0) >= 2 }) : null;
+    // v68: STRUCTURED answer = read from AI / notes: alone at least MEDIUM, together with an eye / phone clue HIGH
+    if (st && st.level === "STRUCTURED") {
+      if (level === "LOW") { level = "MEDIUM"; pts = Math.max(pts, 40); }
+      else if (level === "MEDIUM" && assessed) { pts = Math.max(pts + 15, RiskModel.RISK.high); level = RiskModel.riskOf(pts); }
+    } else if (st && st.level === "MIXED" && st.score >= 20 && level === "MEDIUM" && assessed) { pts = Math.min(100, pts + 8); level = RiskModel.riskOf(pts); }
     const tp = a ? (a.strong ? a.points : Math.min(a.points, 24)) : 0; // the part of the answer score that came from the wording
     const eyeClue = assessed && (ra.mobileClue || ra.agree || ra.external || (ra.reading && ra.points - tp >= 30));
     const wordClue = !!a && wl !== "LOW";
     let verdict;
     if (level === "HIGH") verdict = wordClue && (eyeClue || ra.agree || ra.phoneEv) ? "LIKELY READING AN AI ANSWER (wording + eyes)" : wordClue ? "LIKELY READ FROM AI / WRITTEN TEXT" : "LIKELY READING (phone / notes): review";
+    else if (level === "MEDIUM" && st && st.level === "STRUCTURED" && !wordClue && !eyeClue) verdict = "POSSIBLE READ (perfectly structured answer): review";
     else if (level === "MEDIUM") verdict = wordClue ? (eyeClue ? "POSSIBLE AI TEXT (wording + eyes): review" : "POSSIBLE AI / PREPARED TEXT: review") : "POSSIBLE READING (eyes / phone): review";
     else verdict = short && !assessed ? "Too short to judge" : a && a.recalled ? "Natural speech (textbook words, recalled)" : short ? "Natural speech (short answer)" : "Natural speech";
     const wording = short ? (a ? `Only ${a.words} word(s): too short to judge the wording.` : "No answer speech captured.") : AiAnswer.structureLine(a) + " " + (a.stock.length || a.textbook.length ? "Evidence: " + a.notes.join("; ") + "." : "No stock AI / textbook phrases.");
     const obs = assessed ? ra.obs : (ra.obs || "No usable video for this answer.");
-    const why = [wordClue ? `wording ${wl}` : "", (ra.agree ? "eyes + wording agree" : ""), ra.phoneEv ? `${ra.phoneEv} phone-use event(s)` : "", ra.mobileClue ? "long fluent look-down" : ""].filter(Boolean).join(", ");
-    return { label: x.label, level, pts, verdict, wording, obs, why, assessed };
+    const why = [st && st.level === "STRUCTURED" ? `perfectly structured answer (${st.score}/100)` : "", wordClue ? `wording ${wl}` : "", (ra.agree ? "eyes + wording agree" : ""), ra.phoneEv ? `${ra.phoneEv} phone-use event(s)` : "", ra.mobileClue ? "long fluent look-down" : ""].filter(Boolean).join(", ");
+    return { label: x.label, level, pts, verdict, wording, obs, why, assessed, st };
   });
-  const aiRows = window.AiAnswer ? aiCombined.map((c) => [c.label, c.verdict, c.wording, c.obs, c.level === "LOW" && !c.assessed && /Too short/.test(c.verdict) ? "-" : `${c.level} ${c.pts}/100`]) : [];
+  const stLabel = (st) => !st || st.level === "UNKNOWN" ? "Too short" : st.level === "STRUCTURED" ? "STRUCTURED\n(looks read)" : st.level === "NATURAL" ? "NATURAL\n(own words)" : "PARTLY\nstructured";
+  const aiRows = window.AiAnswer ? aiCombined.map((c) => [c.label, c.verdict, c.wording, c.obs, c.level === "LOW" && !c.assessed && /Too short/.test(c.verdict) ? "-" : `${c.level} ${c.pts}/100`, stLabel(c.st), c.st && c.st.line ? c.st.line : ""]) : [];
+  const grp = (lv) => aiCombined.filter((c) => c.st && c.st.level === lv).map((c) => c.label);
+  const structureSummary = window.AiAnswer && aiCombined.some((c) => c.st && c.st.level !== "UNKNOWN") ? `Answer structure check (answer text only): ${[grp("STRUCTURED").length ? grp("STRUCTURED").join(", ") + " perfectly structured - looks read from ChatGPT / notes" : "", grp("MIXED").length ? grp("MIXED").join(", ") + " partly structured" : "", grp("NATURAL").length ? grp("NATURAL").join(", ") + " natural, own words" : ""].filter(Boolean).join("; ")}.` : "";
   const aiFlagLines = aiCombined.filter((c) => c.level !== "LOW").map((c) => `${c.label}: ${c.level} (${c.pts}/100)${c.why ? " - " + c.why : ""}. Ask a follow-up on ${c.label} ("give an example from your own project").`);
   const sessionRiskRes = window.RiskModel.sessionRisk(usable.map((r) => r.a));
   const eye = {
@@ -1338,7 +1387,7 @@ async function finishInner() {
     aiScore: usable.length ? Math.max(...usable.map((r) => r.a.points)) : null,
     aiRisk: sessionRiskRes.risk, sessionWhy: sessionRiskRes.why, flagged: flaggedRows.map((r) => labelOf(r.question))
   };
-  const eyeRows = gazeRows.map((r) => [labelOf(r.question), r.a.assessed ? r.a.gaze + "%" : "-", String(r.glances || 0), r.a.assessed ? (r.a.reading ? "Yes" : "No") : "-", r.a.obs, r.a.assessed ? r.a.risk + " " + r.a.points + "/100" : "-"]);
+  const eyeRows = gazeRows.map((r) => [labelOf(r.question), r.a.assessed ? r.a.gaze + "%" : "-", String(r.glances || 0), r.a.assessed ? (r.a.reading ? "Yes" : "No") : "-", r.a.line || r.a.obs, r.a.assessed ? r.a.risk + " " + r.a.points + "/100" : "-"]);
   MON_LABEL.id_not_shown = "No ID proof was shown to the camera at the start"; MON_LABEL.ai_answer_text = "Answer worded like ChatGPT / an AI (answers)"; MON_LABEL.ai_style_jump = "Answer much more polished than the candidate's other answers";
   const order = ["ai_answer_text", "ai_style_jump", "id_not_shown", "face_not_found", "eyes_closed", "multiple_faces", "phone_detected", "phone_use", "voice_mismatch", "screen_change", "tracking_lost", "challenge_fail", "challenge_review", "second_voice", "typing_sound", "phone_beside_laptop", "second_monitor", "reading_pattern"];
   const monitoring = order.filter((k) => counts[k]).map((k) => `${MON_LABEL[k]}: ${counts[k]} time(s)`);
@@ -1369,7 +1418,8 @@ async function finishInner() {
   const reasons = [];
   if (high) reasons.push(`${high} answer(s) rated HIGH reading risk`);
   sessionRiskRes.why.forEach((w) => reasons.push(w));
-  if (counts.phone_use) reasons.push(`phone use suspected ${counts.phone_use} time(s)`);
+  if (phoneConstant) reasons.push(`a phone-like object was visible during most of the interview (${counts.phone_detected || 0} detections): probably an object on the desk; it was counted only in the ${usable.filter((r) => (r.a.phoneEv || 0) > 0 || (r.phone_ms || 0) >= 2000 && r.a.reading).length} answer(s) where the eyes went down to it`);
+  else if (counts.phone_use) reasons.push(`phone use suspected ${counts.phone_use} time(s)`);
   else if (counts.phone_detected) reasons.push(`phone-like object seen ${counts.phone_detected} time(s)`);
   if (nMulti) reasons.push(`more than one face in frame ${nMulti} time(s)`);
   if (usable.some((r) => r.a.reading)) reasons.push(`reading pattern in ${usable.filter((r) => r.a.reading).length} answer(s)`);
@@ -1380,6 +1430,7 @@ async function finishInner() {
   if (nPrio) reasons.push(`${nPrio} priority fusion alert(s): several signals agreed at the same time`);
   if (identity.status === "not_shown") reasons.push("no ID proof was shown to the camera at the start");
   const nVoice = counts.voice_mismatch || 0, nScr = counts.screen_change || 0;
+  if (fixedGaze) reasons.push(`eyes fixed on the screen with no glance away in ${fixedRows.length} of ${usable.length} answers (reading from a phone held in front of the screen, or from the screen?)`);
   if (nVoice) reasons.push(`sound without lip movement ${nVoice} time(s)`);
   if (nScr) reasons.push(`candidate screen changed ${nScr} time(s)`);
   const nV2 = counts.second_voice || 0, nTyp = counts.typing_sound || 0, sideRows = usable.filter((r) => Math.max(r.sideL || 0, r.sideR || 0) >= 3).length;
@@ -1391,7 +1442,7 @@ async function finishInner() {
   if (sideRows) reasons.push(`repeated looks to the same side in ${sideRows} answer(s) (phone beside the screen, or just thinking: review only)`);
   const nChalFail = chalRuns.filter((c) => c.level === "FAIL").length, nChalRev = chalRuns.filter((c) => c.level === "REVIEW").length;
   if (nChalFail) reasons.push(`random-number challenge failed ${nChalFail} time(s)`); else if (nChalRev) reasons.push(`random-number challenge needs review (${nChalRev})`);
-  const strongFlag = nAiT >= 2 || nChalFail > 0 || nV2 > 1 || (sideRows > 1 && nPhone > 0) || high > 0 || !!counts.phone_use || nMulti > 0 || nPhone > 1 || nVoice > 1 || nScr >= 3 || nPrio > 0 || ins.perAnswer.some((x) => x.p.level === "STRONG") || ins.secondMonitor.level === "STRONG";
+  const strongFlag = fixedGaze || nAiT >= 2 || nChalFail > 0 || nV2 > 1 || (sideRows > 1 && nPhone > 0) || high > 0 || (!phoneConstant && !!counts.phone_use) || nMulti > 0 || (!phoneConstant && nPhone > 1) || nVoice > 1 || nScr >= 3 || nPrio > 0 || ins.perAnswer.some((x) => x.p.level === "STRONG") || ins.secondMonitor.level === "STRONG";
   // A missing face is a tracking-quality problem, not a candidate-integrity signal.
   const weakFlag = nAiT > 0 || nAiJ > 0 || identity.status === "not_shown" || nChalRev > 0 || nV2 > 0 || nTyp > 1 || sideRows > 0 || flaggedRows.length > 0 || nPhone > 0 || nVoice > 0 || nScr > 0 || fusionSegs.length > 0 || ins.events.length > 0;
   const singleFaceRatio = qualityN ? Math.max(0, (qualityN - qualityBad) / qualityN) : 0;
@@ -1406,7 +1457,7 @@ async function finishInner() {
     timeline: timeline.map((t) => ({ clock: fmt(t.s), s: t.s, label: LABEL[t.type] || t.type, type: t.type, detail: t.detail })),
     level: lvKey, levelEval, identity,
     candidate: $("cname").value, email: $("cmail").value, role: $("crole").value, started: fmtDT(new Date(t0)), generated: fmtDT(new Date()),
-    duration: `${Math.floor(dur / 60)} min ${dur % 60} sec`, summary, rows, eye, eyeRows, aiRows, aiFlagLines, aiJumps: styleJumps.map((j) => j.why), monitoring, speakerNotes, scoringNote
+    duration: `${Math.floor(dur / 60)} min ${dur % 60} sec`, summary, rows, eye, eyeRows, aiRows, aiFlagLines, structureSummary, aiJumps: styleJumps.map((j) => j.why), monitoring, speakerNotes, scoringNote
   };
   const base = `Interview_Report_${($("cname").value || "Candidate").replace(/[^a-z0-9_-]+/gi, "_")}`;
   const audioBlob = await Promise.race([stopRecording(), new Promise((r) => setTimeout(() => r(null), 6000))]); // v38: a stuck recorder must never block the PDF

@@ -21,6 +21,9 @@ import { DashboardProvider } from "./context/DashboardContext";
 // Before, the whole app - including the heavy face / eye detection
 // library - was downloaded on the login page.
 const Welcome = lazy(() => import("./pages/Welcome"));
+const Contact = lazy(() => import("./pages/contact/Contact")); // Contact Us page
+const Pricing = lazy(() => import("./pages/pricing/Pricing")); // Pricing page
+const ContactChatbot = lazy(() => import("./components/chat/ContactChatbot")); // AI chat assistant (public pages)
 const DashboardLayout = lazy(() => import("./components/dashboard/DashboardLayout"));
 const Overview = lazy(() => import("./pages/dashboard/Overview"));
 const Assessments = lazy(() => import("./pages/dashboard/Assessments"));
@@ -143,6 +146,18 @@ function InterviewEnded() {
 // APP ROUTES
 // ============================================================
 
+// AI chat assistant "Ava" - only on the public pages (home, contact, pricing)
+const CHAT_PAGES = new Set(["/", "/welcome", "/contact", "/pricing"]);
+function PublicChat() {
+  const { pathname } = useLocation();
+  if (!CHAT_PAGES.has(pathname)) return null;
+  return (
+    <Suspense fallback={null}>
+      <ContactChatbot />
+    </Suspense>
+  );
+}
+
 function AppRoutes() {
   return (
     <Suspense fallback={<PageLoader />}>
@@ -156,6 +171,8 @@ function AppRoutes() {
           Dashboard & interview pages need a login first. */}
       <Route path="/" element={<Welcome />} />
       <Route path="/welcome" element={<Welcome />} />
+      <Route path="/contact" element={<Contact />} />
+      <Route path="/pricing" element={<Pricing />} />
 
       {/* ======================================================
           AUTHENTICATION
@@ -372,6 +389,7 @@ function App() {
     <BrowserRouter>
       <AuthProvider>
         <AppRoutes />
+        <PublicChat />
       </AuthProvider>
     </BrowserRouter>
   );

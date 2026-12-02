@@ -41,6 +41,25 @@ export default function LiveGuardPage() {
   const [key, setKey] = useState(0);
 
   // the tool is on the same site, so the frame can grow to the tool's full height
+
+  // v65: ask before a reload / tab close while an interview is running inside the frame
+  useEffect(() => {
+    const warn = (e) => {
+      let running = false;
+      try {
+        running = !!frameRef.current?.contentWindow?.__lgRunning;
+      } catch {
+        running = false;
+      }
+      if (!running) return undefined;
+      e.preventDefault();
+      e.returnValue = "";
+      return "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, []);
+
   const fit = useCallback(() => {
     try {
       const doc = frameRef.current?.contentDocument;

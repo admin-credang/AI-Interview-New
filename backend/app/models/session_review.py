@@ -95,6 +95,34 @@ class SessionReview(Base):
         nullable=True,
     )
 
+    # Live-person signals measured in the candidate's browser for the
+    # "Human or AI" check: {observed_ms, face_ms, blinks, motion,
+    # camera_label, virtual_camera}. Running totals, interviewer-only.
+    liveness: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    # snapshots taken when a phone / extra person was seen
+    # [{type, at, image (small JPEG data URL)}] - interviewer only
+    evidence: Mapped[list | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    # read-out voice analysis per main question (server side):
+    # {"3": {level, read_score, reasons, duration ...}}
+    voice_answers: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    # AI judge (OpenAI) result per answer text: {key: {ai, why}}
+    ai_text_check: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

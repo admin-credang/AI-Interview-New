@@ -5,6 +5,7 @@ import { useAuth } from "../context/AuthContext";
 import BrandMark from "../components/BrandMark";
 import api from "../services/api";
 import { processSteps } from "../components/dashboard/hiring";
+import IdVerificationStep from "../components/IdVerificationStep";
 
 function InterviewLobby() {
   const { interviewId } = useParams();
@@ -48,6 +49,7 @@ function InterviewLobby() {
   });
   const [showPopupModal, setShowPopupModal] = useState(false);
 
+
   const videoRef = useRef(null);
   const mediaStreamRef = useRef(null);
   const audioContextRef = useRef(null);
@@ -66,6 +68,16 @@ function InterviewLobby() {
 
   const completedCount = Object.values(checks).filter(Boolean).length;
   const allChecksPassed = completedCount === 4;
+  // the ID check (when switched on) runs by itself and never blocks the start
+  const canStart = allChecksPassed;
+
+  // ID card check (when switched on): passed or failed, the interview
+  // starts by itself as soon as the check is over and the ready checks
+  // are done. The result only goes to the interviewer's report.
+  const [idInfo, setIdInfo] = useState(null);
+  const [cameraStream, setCameraStream] = useState(null); // shared with the ID check
+  const [autoStartIn, setAutoStartIn] = useState(0);
+  const autoStartedRef = useRef(false);
 
   const getErrorMessage = (err) => {
     const detail = err?.response?.data?.detail;
@@ -104,8 +116,10 @@ function InterviewLobby() {
         return;
       }
       stopAllMediaStreams();
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const { __audioOnly, ...mediaConstraints } = constraints;
+      const stream = await navigator.mediaDevices.getUserMedia(mediaConstraints);
       mediaStreamRef.current = stream;
+      setCameraStream(stream);
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -143,6 +157,12 @@ function InterviewLobby() {
         setSelectedAudioDevice(stream.getAudioTracks()[0].getSettings()?.deviceId || "");
       }
     } catch (err) {
+      if (requiresCamera && !constraints.__audioOnly) {
+        // camera busy / missing: keep the microphone working
+        await initMediaStream({ video: false, audio: true, __audioOnly: true });
+        setCamStatus("warning");
+        return;
+      }
       setCamStatus(requiresCamera ? "warning" : "not required");
       setMicStatus("warning");
       setIsVideoMuted(true);
@@ -211,7 +231,9 @@ function InterviewLobby() {
         setInterview(interviewData);
         const requiresCamera = Boolean(interviewData.monitoring_required);
         setMonitoringRequired(requiresCamera);
-        void initMediaStream({ video: requiresCamera, audio: true });
+        // camera is always ON in the lobby (default camera), even when
+        // monitoring is off - the ID check and the candidate preview use it
+        void initMediaStream({ video: true, audio: true });
       } catch (err) {
         if (mounted) setError(getErrorMessage(err));
       } finally {
@@ -278,10 +300,10 @@ function InterviewLobby() {
         setIsAudioMuted(!t.enabled);
         if (!t.enabled) setAudioLevel(0);
       } else {
-        await initMediaStream({ video: monitoringRequired, audio: true });
+        await initMediaStream({ video: true, audio: true });
       }
     } else {
-      await initMediaStream({ video: monitoringRequired, audio: true });
+      await initMediaStream({ video: true, audio: true });
     }
   };
 
@@ -351,6 +373,35 @@ function InterviewLobby() {
       setStarting(false);
     }
   }
+
+  // ID check over (verified, failed, mismatch or skipped) + ready checks
+  // done -> start the interview automatically after a short countdown
+  const idFinished = Boolean(idInfo?.required && idInfo?.finished);
+  const cameraOk = !monitoringRequired || (camStatus === "success" && !isVideoMuted);
+  const autoReady = idFinished && allChecksPassed && cameraOk && !starting;
+
+  useEffect(() => {
+    if (!autoReady || autoStartedRef.current) return undefined;
+    let left = 3;
+    setAutoStartIn(left);
+    const timer = setInterval(() => {
+      left -= 1;
+      if (left > 0) {
+        setAutoStartIn(left);
+        return;
+      }
+      clearInterval(timer);
+      setAutoStartIn(0);
+      autoStartedRef.current = true;
+      setShowPopupModal(false);
+      startInterviewSession();
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      setAutoStartIn(0);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoReady]);
 
   if (loading) {
     return (
@@ -494,53 +545,7 @@ function InterviewLobby() {
 
               {/* Device Selectors & Real Audio Noise Indicator */}
               <div className="mt-5 space-y-3">
-                {monitoringRequired && videoDevices.length > 0 && (
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">Camera Input</label>
-                    <select
-                      value={selectedVideoDevice}
-                      onChange={(e) => {
-                        setSelectedVideoDevice(e.target.value);
-                        initMediaStream({
-                          video: { deviceId: { exact: e.target.value } },
-                          audio: selectedAudioDevice
-                            ? { deviceId: { exact: selectedAudioDevice } }
-                            : true,
-                        });
-                      }}
-                      className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-700 focus:outline-none focus:border-slate-300"
-                    >
-                      {videoDevices.map((d, i) => (
-                        <option key={d.deviceId || i} value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {audioDevices.length > 0 && (
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">Microphone Input</label>
-                    <select
-                      value={selectedAudioDevice}
-                      onChange={(e) => {
-                        setSelectedAudioDevice(e.target.value);
-                        initMediaStream({
-                          video: monitoringRequired
-                            ? selectedVideoDevice
-                              ? { deviceId: { exact: selectedVideoDevice } }
-                              : true
-                            : false,
-                          audio: { deviceId: { exact: e.target.value } },
-                        });
-                      }}
-                      className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-700 focus:outline-none focus:border-slate-300"
-                    >
-                      {audioDevices.map((d, i) => (
-                        <option key={d.deviceId || i} value={d.deviceId}>{d.label || `Mic ${i + 1}`}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                {/* default camera + default microphone only (no device lists) */}
 
                 {/* Mic Volume & Ambient Noise warning */}
                 <div className="pt-2">
@@ -660,6 +665,21 @@ function InterviewLobby() {
 
         </div>
 
+        {/* ID CARD VERIFICATION (only when the interviewer switched it on) */}
+        {interviewId ? (
+          <IdVerificationStep interviewId={interviewId} onChange={setIdInfo} stream={cameraStream} />
+        ) : null}
+
+        {autoStartIn > 0 ? (
+          <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-bold text-center">
+            ID check finished - your interview starts in {autoStartIn}…
+          </div>
+        ) : idFinished && !allChecksPassed ? (
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-slate-700 text-sm font-semibold text-center">
+            ID check finished. Complete the ready checks above - the interview then starts automatically.
+          </div>
+        ) : null}
+
         {/* BOTTOM DETAILS & LAUNCH SECTION */}
         <div className="grid gap-6 md:grid-cols-2">
           
@@ -699,9 +719,9 @@ function InterviewLobby() {
             <div className="pt-4">
               <button
                 onClick={startInterviewSession}
-                disabled={starting || !allChecksPassed}
+                disabled={starting || !canStart}
                 className={`w-full py-4 rounded-2xl font-bold text-xs uppercase tracking-wider transition-all duration-300 shadow-xl flex items-center justify-center gap-2 ${
-                  allChecksPassed
+                  canStart
  ? "bg-brand-600 hover:bg-brand-700 hover:opacity-95 text-white border border-slate-300 cursor-pointer hover:scale-[1.01]"
                     : "bg-slate-50 text-slate-500 border border-slate-200 opacity-40 cursor-not-allowed"
                 }`}

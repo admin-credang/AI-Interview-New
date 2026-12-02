@@ -115,7 +115,17 @@ def _best_transcript(path: str) -> str:
     for model, opts in attempts:
         try:
             text = _transcribe_with(model, path, **opts)
-        except Exception:
+        except Exception as exc:
+            # No credits / wrong key: every other model fails the same way,
+            # so stop at once (one short log line, no long traceback).
+            text_err = str(exc).lower()
+            if (
+                "insufficient_quota" in text_err
+                or "credit_balance_exhausted" in text_err
+                or type(exc).__name__ in {"AuthenticationError", "PermissionDeniedError"}
+            ):
+                logger.error("Transcription stopped - OpenAI account problem: %s", exc)
+                raise RuntimeError(f"OpenAI account problem: {exc}") from exc
             logger.exception("Transcription with %s %s failed", model, opts)
             continue
 

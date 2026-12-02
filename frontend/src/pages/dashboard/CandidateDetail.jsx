@@ -16,6 +16,8 @@ import {
 } from "../../components/dashboard/hiring";
 import { formatDate, useDashboard } from "../../context/DashboardContext";
 import GazeReport from "../../components/dashboard/GazeReport";
+import { IdentityBlock } from "../../components/dashboard/HumanAiReport";
+import IntegrityReview from "../../components/dashboard/IntegrityReview";
 
 const SKILL_LABELS = {
   relevance: "Relevance",
@@ -406,6 +408,17 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
             )}
           </Card>
 
+          {/* ID CARD VERIFICATION (separate) - interviewer only */}
+          {data.identity &&
+            !(data.identity.status === "missing" && !data.identity.required) && (
+              <Card t={t} title="ID card verification">
+                <p className="text-xs opacity-60 mb-4">
+                  1. Live photo of the candidate → 2. ID proof shown to the camera → both compared.
+                </p>
+                <IdentityBlock identity={data.identity} sessionId={session.id} />
+              </Card>
+            )}
+
           {/* MONITORING */}
           <Card t={t} title="Eye & face monitoring">
             {!monitoring.required ? (
@@ -445,6 +458,31 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
                   </div>
                 )}
 
+                {(monitoring.evidence || []).length > 0 && (
+                  <div>
+                    <p className="text-[11px] uppercase tracking-wider opacity-50 font-bold mb-2">
+                      Snapshot evidence
+                    </p>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                      {monitoring.evidence.map((e, i) => (
+                        <figure key={`${e.at}-${i}`} className="space-y-1">
+                          <img
+                            src={e.image}
+                            alt={prettyReason(e.type)}
+                            className="w-full rounded-xl border border-slate-200"
+                          />
+                          <figcaption className="text-[11px] opacity-70 leading-tight">
+                            {prettyReason(e.type)}
+                            {e.question ? ` · Q${e.question}` : ""}
+                            <br />
+                            {dateTime(e.at)}
+                          </figcaption>
+                        </figure>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {monitoring.events.length > 0 && (
                   <ul className="space-y-2">
                     {monitoring.events.map((e, i) => (
@@ -462,10 +500,21 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
             )}
           </Card>
 
-          {/* EYE MOVEMENT (AI-ASSISTED ANSWER CHECK) - interviewer only */}
-          {monitoring.required && monitoring.eye && (
+          {/* INTEGRITY REVIEW (final status, per question, fusion, timeline) */}
+          {data.integrity?.final && (
+            <Card t={t} title="Integrity review">
+              <IntegrityReview integrity={data.integrity} />
+            </Card>
+          )}
+
+          {/* EYE MOVEMENT (AI-ASSISTED ANSWER CHECK) + HUMAN / AI FLAG - interviewer only */}
+          {((monitoring.required && monitoring.eye) || data.human_ai) && (
             <Card t={t} title="Answer check">
-              <GazeReport gaze={monitoring.gaze} eyeRequired={monitoring.eye} />
+              <GazeReport
+                gaze={monitoring.gaze}
+                eyeRequired={monitoring.required && monitoring.eye}
+                humanAi={data.human_ai}
+              />
             </Card>
           )}
         </div>

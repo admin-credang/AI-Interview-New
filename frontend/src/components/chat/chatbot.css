@@ -1,0 +1,160 @@
+/* ============================================================
+   "Ava" AI chat widget - floating launcher + panel
+   ============================================================ */
+.cb-root { position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 60; display: flex; flex-direction: column; align-items: flex-end; gap: 0.75rem; font-family: var(--font-sans); }
+
+.cb-launch { display: grid; place-items: center; width: 3.6rem; height: 3.6rem; border-radius: 9999px; color: #fff; background: linear-gradient(135deg, #7c3aed, #c026d3); box-shadow: 0 16px 34px -12px rgba(124, 58, 237, 0.9); transition: transform .25s, box-shadow .25s; }
+.cb-launch:hover { transform: translateY(-2px) scale(1.04); }
+.cb-launch:not(.cb-launch-open)::after { content: ""; position: absolute; width: 3.6rem; height: 3.6rem; border-radius: 9999px; border: 2px solid rgba(167, 139, 250, 0.7); animation: cb-ping 2.6s ease-out infinite; pointer-events: none; }
+@keyframes cb-ping { 0% { transform: scale(1); opacity: 0.9; } 100% { transform: scale(1.55); opacity: 0; } }
+
+.cb-nudge { position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.7rem 2.2rem 0.7rem 1rem; border-radius: 1rem 1rem 0.3rem 1rem; font-size: 0.88rem; color: #334155; background: #fff; border: 1px solid #ece7fb; box-shadow: 0 16px 34px -18px rgba(76, 29, 149, 0.6); animation: cb-in .4s ease both; }
+.cb-nudge b { color: #6d28d9; }
+.cb-nudge-x { position: absolute; right: 0.55rem; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 9999px; font-size: 0.95rem; color: #94a3b8; }
+.cb-nudge-x:hover { background: #f1f5f9; color: #475569; }
+
+.cb-panel { display: flex; flex-direction: column; width: min(380px, calc(100vw - 2rem)); height: min(600px, calc(100vh - 7rem)); overflow: hidden; border-radius: 1.4rem; background: #fff; border: 1px solid #ece7fb; box-shadow: 0 40px 80px -30px rgba(46, 16, 101, 0.55); animation: cb-in .3s cubic-bezier(.2, .8, .2, 1) both; transform-origin: bottom right; }
+@keyframes cb-in { from { opacity: 0; transform: translateY(12px) scale(0.97); } to { opacity: 1; transform: none; } }
+
+.cb-head { display: flex; align-items: center; gap: 0.7rem; padding: 0.95rem 1rem; color: #fff; background: linear-gradient(135deg, #4c1d95, #7c3aed 55%, #c026d3); }
+.cb-ava { position: relative; display: grid; place-items: center; width: 2.6rem; height: 2.6rem; border-radius: 9999px; background: rgba(255, 255, 255, 0.16); }
+.cb-ava > div { transform: scale(0.85); }
+.cb-online { position: absolute; right: 0; bottom: 0; width: 0.7rem; height: 0.7rem; border-radius: 9999px; background: #34d399; border: 2px solid #6d28d9; }
+.cb-title { display: flex; align-items: center; gap: 0.4rem; font-weight: 800; font-size: 1rem; }
+.cb-ai { padding: 0.05rem 0.4rem; border-radius: 0.4rem; font-size: 0.62rem; font-weight: 800; letter-spacing: 0.06em; color: #4c1d95; background: #f5d0fe; }
+.cb-sub { font-size: 0.75rem; color: rgba(255, 255, 255, 0.8); }
+.cb-icon-btn { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 0.6rem; font-size: 1rem; color: #fff; background: rgba(255, 255, 255, 0.12); }
+.cb-icon-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
+.cb-body { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 0.7rem; padding: 1rem; background: linear-gradient(180deg, #faf8ff, #fff 40%); }
+.cb-msg { display: flex; align-items: flex-end; gap: 0.45rem; animation: cb-in .25s ease both; }
+.cb-me { justify-content: flex-end; }
+.cb-mini { display: grid; place-items: center; width: 1.7rem; height: 1.7rem; flex-shrink: 0; overflow: hidden; border-radius: 9999px; }
+.cb-mini > div { transform: scale(0.62); }
+.cb-bubble { max-width: 82%; padding: 0.65rem 0.85rem; border-radius: 1rem; font-size: 0.9rem; line-height: 1.5; }
+.cb-bubble p + p, .cb-bubble p + ul, .cb-bubble ul + p { margin-top: 0.35rem; }
+.cb-bubble ul { margin-top: 0.25rem; padding-left: 1rem; list-style: disc; }
+.cb-bubble li { margin-top: 0.15rem; }
+.cb-bot .cb-bubble { color: #1e293b; background: #fff; border: 1px solid #ece7fb; border-bottom-left-radius: 0.3rem; box-shadow: 0 6px 16px -12px rgba(76, 29, 149, 0.5); }
+.cb-me .cb-bubble { color: #fff; background: linear-gradient(135deg, #7c3aed, #9333ea); border-bottom-right-radius: 0.3rem; }
+.cb-link { overflow-wrap: anywhere; display: inline; padding: 0; font-weight: 600; color: #7c3aed; text-decoration: underline; text-underline-offset: 2px; background: none; }
+.cb-typing { display: inline-flex; gap: 0.3rem; padding: 0.8rem 0.9rem; }
+.cb-typing i { width: 0.45rem; height: 0.45rem; border-radius: 9999px; background: #a78bfa; animation: cb-dot 1.2s ease-in-out infinite; }
+.cb-typing i:nth-child(2) { animation-delay: .15s; }
+.cb-typing i:nth-child(3) { animation-delay: .3s; }
+@keyframes cb-dot { 0%, 60%, 100% { transform: translateY(0); opacity: 0.5; } 30% { transform: translateY(-4px); opacity: 1; } }
+
+.cb-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; padding: 0.6rem 1rem 0.2rem; border-top: 1px solid #f3f0fb; }
+.cb-chip { padding: 0.4rem 0.75rem; border-radius: 9999px; font-size: 0.78rem; font-weight: 600; color: #6d28d9; background: #f5f3ff; border: 1px solid #e4dcfd; transition: all .2s; }
+.cb-chip:hover { background: #ede9fe; border-color: #c4b5fd; }
+.cb-chip-hot { color: #fff; background: linear-gradient(135deg, #7c3aed, #c026d3); border-color: transparent; }
+
+.cb-input { display: flex; gap: 0.5rem; padding: 0.7rem 0.8rem 0.4rem; }
+.cb-input input { flex: 1; min-width: 0; padding: 0.7rem 0.95rem; border-radius: 0.9rem; font-size: 0.9rem; background: #f6f4fd; border: 1.5px solid transparent; transition: all .2s; }
+.cb-input input:focus { outline: none; background: #fff; border-color: #8b5cf6; box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.14); }
+.cb-send { display: grid; place-items: center; width: 2.6rem; height: 2.6rem; flex-shrink: 0; border-radius: 0.85rem; color: #fff; background: linear-gradient(135deg, #7c3aed, #c026d3); transition: opacity .2s, transform .2s; }
+.cb-send:disabled { opacity: 0.4; }
+.cb-send:not(:disabled):hover { transform: translateY(-1px); }
+.cb-foot { padding: 0.2rem 1rem 0.75rem; text-align: center; font-size: 0.7rem; color: #94a3b8; }
+
+.cb-lead { display: grid; gap: 0.5rem; padding: 0.9rem; border-radius: 1rem; background: #fff; border: 1.5px solid #c4b5fd; box-shadow: 0 12px 28px -18px rgba(124, 58, 237, 0.8); animation: cb-in .25s ease both; }
+.cb-lead-title { font-weight: 800; color: #0f172a; }
+.cb-lead-sub { margin-top: -0.3rem; font-size: 0.78rem; color: #64748b; }
+.cb-lead input { padding: 0.6rem 0.8rem; border-radius: 0.7rem; font-size: 0.88rem; background: #f8f7fd; border: 1px solid #e4dcfd; }
+.cb-lead input:focus { outline: none; border-color: #8b5cf6; background: #fff; }
+.cb-lead-err { font-size: 0.78rem; color: #be123c; }
+.cb-lead-cancel { flex: 1; padding: 0.55rem; border-radius: 0.7rem; font-size: 0.85rem; font-weight: 600; color: #64748b; background: #f1f5f9; }
+.cb-lead-send { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 0.3rem; padding: 0.55rem; border-radius: 0.7rem; font-size: 0.85rem; font-weight: 700; color: #fff; background: linear-gradient(135deg, #7c3aed, #c026d3); }
+
+@media (max-width: 480px) {
+  .cb-root { right: 0.75rem; bottom: 0.75rem; }
+  .cb-panel { height: calc(100vh - 6rem); }
+}
+@media (prefers-reduced-motion: reduce) { .cb-launch::after, .cb-panel, .cb-msg, .cb-typing i { animation: none !important; } }
+
+/* ============================================================
+   Robot launcher (replaces the round chat button)
+   ============================================================ */
+.cb-robot { position: relative; display: grid; place-items: end center; width: 92px; height: 112px; padding: 0; background: none; border: 0; cursor: pointer; filter: drop-shadow(0 14px 18px rgba(30, 27, 75, 0.28)); transition: transform .3s cubic-bezier(.2, .8, .2, 1); }
+.cb-robot:hover { transform: translateY(-4px) scale(1.05); }
+.cb-robot:focus-visible { outline: 3px solid #a78bfa; outline-offset: 4px; border-radius: 1rem; }
+.cb-robot-open { transform: scale(0.82); transform-origin: bottom right; }
+.cb-robot-open:hover { transform: scale(0.86); }
+.cb-robot-fig { position: relative; display: block; height: 112px; animation: rb-float 3.6s ease-in-out infinite; transform-origin: 50% 100%; }
+.cb-robot-img { display: block; height: 112px; width: auto; user-select: none; }
+.cb-robot:hover .cb-robot-fig { animation: rb-float 3.6s ease-in-out infinite, rb-hello .9s ease-in-out; }
+@keyframes rb-hello { 0%, 100% { rotate: 0deg; } 25% { rotate: -6deg; } 50% { rotate: 5deg; } 75% { rotate: -3deg; } }
+/* soft blue glow behind the eyes, like the robot's lights */
+.cb-robot::before { content: ""; position: absolute; left: 50%; top: 30px; width: 60px; height: 26px; transform: translateX(-50%); border-radius: 9999px; background: rgba(56, 189, 248, 0.45); filter: blur(14px); animation: rb-glow 2.4s ease-in-out infinite; pointer-events: none; }
+.cb-robot-halo { position: absolute; left: 50%; bottom: 8px; width: 84px; height: 84px; border-radius: 9999px; transform: translateX(-50%); background: radial-gradient(circle, rgba(56, 189, 248, 0.35), rgba(139, 92, 246, 0.18) 55%, transparent 70%); animation: rb-halo 3s ease-in-out infinite; }
+.cb-robot-x { position: absolute; right: 2px; top: 6px; display: grid; place-items: center; width: 1.6rem; height: 1.6rem; border-radius: 9999px; color: #fff; background: #7c3aed; box-shadow: 0 4px 10px -2px rgba(124, 58, 237, 0.8); }
+@keyframes rb-halo { 0%, 100% { opacity: 0.7; transform: translateX(-50%) scale(0.95); } 50% { opacity: 1; transform: translateX(-50%) scale(1.08); } }
+
+/* robot motion: float, blink, waving arm, glowing eyes / ears / chest */
+.rb { overflow: visible; }
+.rb-anim { animation: rb-float 3.6s ease-in-out infinite; }
+.rb-anim .rb-eyes { transform-box: fill-box; transform-origin: center; animation: rb-blink 5s infinite; }
+.rb-anim .rb-arm-l { transform-box: fill-box; transform-origin: 50% 8%; animation: rb-wave 5s ease-in-out infinite; }
+.rb-anim .rb-eye-glow, .rb-anim .rb-ear, .rb-anim .rb-chest { animation: rb-glow 2.4s ease-in-out infinite; }
+.rb-anim .rb-head { transform-box: fill-box; transform-origin: 50% 90%; animation: rb-tilt 7s ease-in-out infinite; }
+@keyframes rb-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+@keyframes rb-blink { 0%, 44%, 48%, 100% { transform: scaleY(1); } 46% { transform: scaleY(0.1); } }
+@keyframes rb-wave { 0%, 60%, 100% { transform: rotate(0deg); } 66% { transform: rotate(-38deg); } 72% { transform: rotate(-18deg); } 78% { transform: rotate(-38deg); } 84% { transform: rotate(0deg); } }
+@keyframes rb-glow { 0%, 100% { opacity: 0.75; } 50% { opacity: 1; } }
+@keyframes rb-tilt { 0%, 100% { transform: rotate(0deg); } 30% { transform: rotate(-4deg); } 60% { transform: rotate(3deg); } }
+
+.cb-ava { background: rgba(255, 255, 255, 0.92) !important; }
+.cb-mini { background: #eef2ff; border: 1px solid #e0e7ff; }
+.cb-nudge { margin-right: 0.5rem; }
+@media (prefers-reduced-motion: reduce) { .cb-robot::before, .cb-robot-halo { animation: none !important; } }
+
+/* ---------- blinking eyelids (positions match the robot picture) ---------- */
+.cb-lid { position: absolute; top: 20.3%; width: 25%; height: 17%; border-radius: 50%; transform: translateX(-50%) scaleY(0); transform-origin: 50% 0%;
+  background: linear-gradient(180deg, #f4f2f6 0%, #dcd8e0 70%, #b9b4c0 100%); box-shadow: inset 0 -2px 2px rgba(0, 0, 0, 0.18);
+  animation: rb-lid 4.6s infinite; pointer-events: none; }
+.cb-lid-l { left: 31.5%; }
+.cb-lid-r { left: 74.6%; }
+@keyframes rb-lid { 0%, 90%, 100% { transform: translateX(-50%) scaleY(0); } 93% { transform: translateX(-50%) scaleY(1); } 96% { transform: translateX(-50%) scaleY(0); } 97.5% { transform: translateX(-50%) scaleY(0.9); } 99% { transform: translateX(-50%) scaleY(0); } }
+
+/* ---------- greeting gestures ---------- */
+.cb-robot-hi .cb-robot-fig { animation: rb-hi 1.6s ease-in-out 1, rb-float 3.6s ease-in-out 1.6s infinite; }
+@keyframes rb-hi { 0% { transform: translateY(0) rotate(0); } 15% { transform: translateY(-14px) rotate(-8deg); } 30% { transform: translateY(0) rotate(7deg); } 45% { transform: translateY(-8px) rotate(-6deg); } 60% { transform: translateY(0) rotate(5deg); } 80% { transform: rotate(-3deg); } 100% { transform: translateY(0) rotate(0); } }
+.cb-robot-help .cb-robot-fig { animation: rb-float 3.6s ease-in-out infinite, rb-nod 2.4s ease-in-out infinite; }
+@keyframes rb-nod { 0%, 70%, 100% { rotate: 0deg; } 78% { rotate: -6deg; } 86% { rotate: 5deg; } 92% { rotate: -2deg; } }
+.cb-tap { position: absolute; left: 50%; bottom: 30px; width: 46px; height: 46px; border-radius: 9999px; transform: translateX(-50%); border: 2px solid rgba(124, 58, 237, 0.7); animation: rb-tap 1.6s ease-out infinite; pointer-events: none; }
+@keyframes rb-tap { 0% { transform: translateX(-50%) scale(0.6); opacity: 1; } 100% { transform: translateX(-50%) scale(2); opacity: 0; } }
+
+.cb-nudge { gap: 0.25rem; padding-right: 2.2rem; line-height: 1.35; text-align: left; }
+.cb-nudge::after { content: ""; position: absolute; right: 2.4rem; bottom: -7px; width: 14px; height: 14px; transform: rotate(45deg); background: #fff; border-right: 1px solid #ece7fb; border-bottom: 1px solid #ece7fb; }
+.cb-nudge-hi { font-size: 0.95rem; }
+.cb-wave-emoji { display: inline-block; transform-origin: 70% 80%; animation: rb-emoji-wave 1.1s ease-in-out 3; }
+@keyframes rb-emoji-wave { 0%, 100% { transform: rotate(0); } 20% { transform: rotate(18deg); } 40% { transform: rotate(-10deg); } 60% { transform: rotate(16deg); } 80% { transform: rotate(-6deg); } }
+.cb-point { display: inline-block; animation: rb-point 1s ease-in-out infinite; }
+@keyframes rb-point { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .cb-lid, .cb-tap, .cb-wave-emoji, .cb-point, .cb-robot-fig { animation: none !important; } }
+
+/* ---------- waving arm: lift the hand up and wave "hi" ---------- */
+.cb-robot-arm { position: absolute; inset: 0; height: 112px; width: auto; transform-origin: 84.3% 60%; pointer-events: none; user-select: none; }
+.cb-robot-hi .cb-robot-arm { animation: rb-arm-hi 3.8s ease-in-out 1 both; }
+.cb-robot:hover .cb-robot-arm { animation: rb-arm-hi 2.6s ease-in-out 1; }
+.cb-robot-help .cb-robot-arm { animation: rb-arm-idle 7s ease-in-out infinite; }
+@keyframes rb-arm-hi {
+  0% { transform: rotate(0deg); }
+  18% { transform: rotate(-150deg); }
+  28% { transform: rotate(-128deg); }
+  38% { transform: rotate(-160deg); }
+  48% { transform: rotate(-128deg); }
+  58% { transform: rotate(-160deg); }
+  68% { transform: rotate(-128deg); }
+  78% { transform: rotate(-150deg); }
+  100% { transform: rotate(0deg); }
+}
+@keyframes rb-arm-idle {
+  0%, 62%, 100% { transform: rotate(0deg); }
+  70% { transform: rotate(-150deg); }
+  75% { transform: rotate(-130deg); }
+  80% { transform: rotate(-158deg); }
+  85% { transform: rotate(-132deg); }
+  92% { transform: rotate(0deg); }
+}
+@media (prefers-reduced-motion: reduce) { .cb-robot-arm { animation: none !important; } }

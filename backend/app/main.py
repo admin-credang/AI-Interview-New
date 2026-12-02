@@ -62,6 +62,7 @@ from app.api.company_intro import router as company_intro_router
 from app.api.candidate_resume import router as candidate_resume_router
 
 from app.models.session_review import SessionReview
+from app.models.identity_verification import IdentityVerification
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -90,6 +91,38 @@ def initialize_database_compatibility():
             )
     except Exception as exc:
         print(f"gaze_metrics setup skipped: {exc}")
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE session_reviews "
+                    "ADD COLUMN IF NOT EXISTS liveness JSON"
+                )
+            )
+    except Exception as exc:
+        print(f"liveness setup skipped: {exc}")
+
+    for column in ("evidence", "voice_answers", "ai_text_check"):
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "ALTER TABLE session_reviews "
+                        f"ADD COLUMN IF NOT EXISTS {column} JSON"
+                    )
+                )
+        except Exception as exc:
+            print(f"{column} setup skipped: {exc}")
+
+    # ID card verification (new table, nothing existing is altered)
+    try:
+        IdentityVerification.__table__.create(
+            bind=engine,
+            checkfirst=True,
+        )
+    except Exception as exc:
+        print(f"IdentityVerification table setup skipped: {exc}")
 
     gmail_statements = [
         """
@@ -292,6 +325,10 @@ app.include_router(candidate_resume_router)
 # Live Interview Guard (separate feature: app/live_guard/)
 from app.live_guard import register_live_guard
 register_live_guard(app)
+
+# Contact Us (separate feature: app/contact/)
+from app.contact import register_contact
+register_contact(app)
 
 
 # =========================================================

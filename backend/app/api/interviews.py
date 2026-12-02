@@ -27,11 +27,13 @@ from app.schemas.session import (
     SessionResponse,
 )
 
+from app.services.question_service import fallback_questions
 from app.services.question_service import (
     append_compulsory_questions,
     generate_questions,
 )
 from app.services.resume_service import resume_text_for
+from app.services import identity_service
 from app.services.interview_policy import (
     NOT_INVITED_MESSAGE,
     candidate_can_access,
@@ -657,6 +659,20 @@ def create_session(
     # =====================================================
 
     if session is None:
+
+        # ID card verification (module ON): the lobby check is linked to
+        # the new session. It NEVER blocks the interview - a missing or
+        # failed check only shows in the interviewer's report.
+        identity = None
+        if features.is_on(configuration, "id_verification"):
+            try:
+                identity = identity_service.pending_for(
+                    db, interview_id, current_user.id
+                )
+            except Exception as exc:  # never block the start
+                print("ID check link skipped:", exc)
+                identity = None
+
         session = InterviewSession(
             interview_id=interview_id,
             candidate_id=current_user.id,
@@ -668,6 +684,8 @@ def create_session(
         try:
             db.add(session)
             db.flush()
+            if identity is not None:
+                identity.session_id = session.id
         except Exception as e:
             db.rollback()
             raise HTTPException(
@@ -720,14 +738,19 @@ def create_session(
 
     except Exception as e:
 
-        db.rollback()
+        # OpenAI not available (no credits, wrong key, network, bad JSON):
+        # the interview must still start - use the backup questions
+        print("=" * 70)
+        print("QUESTION GENERATION FAILED - using backup questions, interview starts")
+        print("Reason:", repr(e), "| cause:", repr(getattr(e, "__cause__", None)))
+        print("=" * 70)
+        generated_questions = fallback_questions(
+            interview.title, configuration.difficulty, candidate_resume
+        )
 
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=(
-                "Failed to generate interview questions: "
-                f"{str(e)}"
-            ),
+    if not generated_questions:
+        generated_questions = fallback_questions(
+            interview.title, configuration.difficulty, candidate_resume
         )
 
     # =====================================================

@@ -9,3 +9,4 @@ from app.models.score import Score
 from app.models.feedback import Feedback
 from app.models.report import Report
 from app.models.session_review import SessionReview
+from app.models.identity_verification import IdentityVerification

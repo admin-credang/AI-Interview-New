@@ -9,9 +9,9 @@
 //   - PHONE: more sensitive and more reliable (see the PHONE_* constants below).
 //   - GAZE is now kept PER QUESTION: the page tells us which question the candidate is
 //     answering ("q") and whether they are speaking ("answering") with every frame.
-import { FilesetResolver, FaceLandmarker, ObjectDetector } from "./vendor/vision_bundle.mjs";
-import { createGazeTracker, computeHeadPose, GAZE_CONFIG, fitGazeMap, fitGazeSeries, evalChallenge } from "./gazeTracker.js";
-import { createPhoneVoter, createEpisodeTimer, PHONE_CONFIG } from "./phoneLogic.js";
+import { FilesetResolver, FaceLandmarker, ObjectDetector, HandLandmarker } from "./vendor/vision_bundle.mjs";
+import { createGazeTracker, computeHeadPose, GAZE_CONFIG, fitGazeMap, fitGazeSeries, evalChallenge } from "./gazeTracker.js?v=63";
+import { createPhoneVoter, createEpisodeTimer, PHONE_CONFIG } from "./phoneLogic.js?v=63";
 
 const PARENT_ORIGIN = "*"; // Use source-window checks so local file:// pages also work.
 
@@ -68,6 +68,7 @@ function irisPosition(points, leftCorner, rightCorner) {
 let noFaceSince = null, multiSince = null, closedSince = null, downSince = null;
 let downCounted = false, frameNo = 0;
 let phonePass = 0;
+let hands = null, handPass = 0, lastHands = { n: 0, front: false, boxes: [] };
 let currentQ = null, manualQ = null; // manualQ: web page (app.html) sets the question itself
 const baseline = { startedAt: 0, samples: [], value: null };
 
@@ -101,10 +102,25 @@ async function init() {
     reply({ type: "warn", message: "Phone model could not start (" + (e?.message || e) + ") - phone detection is OFF." });
   }
 
+  // v62: MediaPipe HAND landmarker (optional model file): a hand raised in front of the body = maybe holding a phone,
+  // and the area around each hand is searched for a phone (a phone in the hand is small and half hidden by the fingers).
+  try {
+    // the model file is optional: check that it is really there (a missing file is answered with the web page)
+    const hr = await fetch(local("./models/hand_landmarker.task"), { method: "HEAD" });
+    if (!hr.ok || /text\/html/i.test(hr.headers.get("content-type") || "")) throw new Error("missing");
+    hands = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: local("./models/hand_landmarker.task"), delegate: "CPU" },
+      runningMode: "IMAGE", numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5,
+    });
+  } catch (e) {
+    hands = null;
+    reply({ type: "warn", message: "Hand detection is OFF (optional): put hand_landmarker.task in the live-guard/models folder to switch it on." });
+  }
+
   tracker = createGazeTracker();
   currentQ = WHOLE_CALL;
   tracker.setQuestion(WHOLE_CALL);
-  reply({ type: "ready", phone: !!phone });
+  reply({ type: "ready", phone: !!phone, hands: !!hands });
 }
 
 // best "cell phone" confidence in the picture (0 = none). Looks at the whole picture first
@@ -175,6 +191,11 @@ function analyse(result, phoneBest, answering, listening, unavail) {
       ? ((shapes0.find((x) => x.categoryName === "eyeBlinkLeft")?.score || 0) + (shapes0.find((x) => x.categoryName === "eyeBlinkRight")?.score || 0)) / 2
       : 1;
     frame.closed = ratio < 0.16 && blink0 >= 0.5;
+    // v66 (Janani 34): eyes looking DOWN at a phone / notes on the desk make the lids drop, and the camera saw "eyes closed" (counted as ON the
+    // screen!). Closed-looking eyes with a strong look-down blendshape are LOWERED eyes, not closed ones.
+    const lowDown = shapes0.length ? ((shapes0.find((x) => x.categoryName === "eyeLookDownLeft")?.score || 0) + (shapes0.find((x) => x.categoryName === "eyeLookDownRight")?.score || 0)) / 2 : 0;
+    frame.lowered = frame.closed && lowDown >= 0.3;
+    if (frame.lowered) frame.closed = false;
     if (frame.closed) {
       closedSince = closedSince || now;
       if (now - closedSince >= EYES_CLOSED_MS) events.push({ type: "eyes_closed", detail: "Eyes closed for a long time." });
@@ -201,13 +222,14 @@ function analyse(result, phoneBest, answering, listening, unavail) {
     }
     const threshold = Math.min(0.85, Math.max(LOOK_DOWN_SCORE, (baseline.value ?? 0) + LOOK_DOWN_MARGIN));
     const lookingDown = shapes.length > 0 && baseline.value !== null && downScore >= threshold && blink < 0.6;
-    frame.down = lookingDown;
+    frame.down = lookingDown || frame.lowered;
 
     eyeStatus = frame.closed ? "Eyes closed" : frame.down ? "Looking down" : frame.away ? "Looking away" : "Eyes focused";
   } else {
     downSince = null; downCounted = false; closedSince = null;
   }
 
+  frame.handFront = !!lastHands.front; // v62
   const gz = tracker.sample(performance.now(), answering, frame);
   // LOOKING DOWN = eyes pointing down OR head tilted down (a phone in the lap / on the desk is often below the camera)
   const headDown = faces.length === 1 && tracker.debug?.reason === "head down";
@@ -232,6 +254,7 @@ function analyse(result, phoneBest, answering, listening, unavail) {
     faceStatus: faces.length === 0 ? (unavail ? "Share layout: face hidden" : "No face") : faces.length > 1 ? "Multiple faces" : "Face OK",
     eyeStatus,
     phone: phoneNow,
+    hands: lastHands.n, handFront: !!lastHands.front,
     phoneScore: phoneBest === null ? null : Math.round(phoneBest * 100),
     calibration: Math.round((tracker.debug?.calibrationProgress || 0) * 100),
     g: faces.length === 1 && !frame.closed && typeof frame.yaw === "number" ? { yaw: frame.yaw, pitch: frame.pitch, irisX: frame.irisX, eyeV: frame.eyeV } : null,
@@ -327,7 +350,27 @@ window.addEventListener("message", async (event) => {
       const f = face.detectForVideo(bitmap, nextTs(ts));
       frameNo += 1;
       const wide = event.data.pbitmap || null;
-      const p = phone ? await detectPhone(wide || bitmap) : null;
+      let p = phone ? await detectPhone(wide || bitmap) : null;
+      const img = wide || bitmap;
+      if (hands && handPass++ % 2 === 0) { // every 2nd frame is enough
+        try {
+          const hr = hands.detect(img), boxes = [];
+          for (const lm of hr?.landmarks || []) {
+            let x0 = 1, y0 = 1, x1 = 0, y1 = 0; for (const q of lm) { if (q.x < x0) x0 = q.x; if (q.y < y0) y0 = q.y; if (q.x > x1) x1 = q.x; if (q.y > y1) y1 = q.y; }
+            boxes.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+          }
+          // a hand in FRONT: visible in the middle part of the picture (not just resting at the very bottom edge)
+          const front = boxes.some((b) => b.y + b.h / 2 < 0.92 && b.x + b.w / 2 > 0.1 && b.x + b.w / 2 < 0.9 && b.w > 0.04);
+          lastHands = { n: boxes.length, front, boxes };
+          if (phone && boxes.length) for (const b of boxes) { // search the area around the hand for a phone
+            const W = img.width, H = img.height, cx = (b.x + b.w / 2) * W, cy = (b.y + b.h / 2) * H, side = Math.max(b.w * W, b.h * H) * 2.4;
+            const x = Math.max(0, Math.round(cx - side / 2)), y = Math.max(0, Math.round(cy - side / 2)), w = Math.min(W - x, Math.round(side)), h = Math.min(H - y, Math.round(side));
+            if (w < 24 || h < 24) continue;
+            const crop = await createImageBitmap(img, x, y, w, h);
+            try { for (const d of phone.detect(crop).detections || []) { const sc = (d.categories?.[0]?.score ?? 0) - 0.03; if (sc > (p || 0)) p = sc; } } finally { crop.close?.(); }
+          }
+        } catch { /* hands are optional */ }
+      }
       reply({ type: "result", ...analyse(f, p, answering, event.data.listening === true, event.data.unavail === true) });
     } catch (e) {
       reply({ type: "error", message: String(e?.message || e) });

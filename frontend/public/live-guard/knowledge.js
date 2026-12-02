@@ -285,6 +285,34 @@
     return { hit, miss, coverage, wrong, notes, got, tot };
   }
   /** question + answer -> { topic, inferred, coverage, verdict, hit, miss, wrong, ref } or null when no topic is known */
+  // ------------------------------------------------------------------ v64 (Janani 33): specific topics that a GENERIC topic used to swallow
+  // ("What is lambda function?" was checked as 'function', "built-in data structures" as 'dictionary', "concurrency" as 'Python')
+  add("lambda", "lambda function", "\\blambda\\b", "\\blambda\\b",
+    [["a small anonymous function (no name)", "anonymous|no name|without (a )?name|nameless|unnamed", 3],
+     ["created with the lambda keyword", "lambda (keyword|key ?board|key word)|using (the )?lambda|with (the )?lambda|lambda x", 1.5],
+     ["only one expression (one line)", "single (line|expression|statement)|one (line|expression|statement)|in a line|one.?liner", 2],
+     ["used for short functions, e.g. with map / filter / sorted", "\\bmap\\b|filter|sort|reduce|key ?=|short|small|temporary|quick|once", 1]],
+    [["lambda\\w*.{0,40}(many|multiple) (statements|lines)", "A lambda can hold only ONE expression, not several statements."]],
+    "A lambda is a small anonymous function written in one line with the lambda keyword, e.g. lambda x: x * 2. It holds a single expression (its result is returned) and is used for short functions, often with map, filter or sorted(key=...).");
+  add("builtin_ds", "Python built-in data structures", "(built.?in|in.?built|inbuilt|python\\w*).{0,40}data ?structures?|data ?structures?.{0,40}(python|built.?in)", "",
+    [["list: ordered, changeable, allows duplicates", "list.{0,80}(order|mutable|chang|index|duplicate)", 1.5],
+     ["tuple: ordered, cannot be changed", "tupl\\w*.{0,80}(immutable|cannot (be )?chang|fixed|constant|not (be )?chang)|(remain|stay)\\w* (un\\w+|the same|constant|fixed)", 1.5],
+     ["set: unique items, removes duplicates", "\\bsets?\\b.{0,80}(unique|duplicate)|unique.{0,40}\\bsets?\\b|remov\\w* duplicates?", 1.5],
+     ["dictionary: key-value pairs", "dict\\w*.{0,60}key|key.{0,12}value", 1.5],
+     ["when to use each (example)", "(use|using) (it|them|a|an|the|your)?\\s?\\w* (when|for|to)|such as|for example|e\\.?g\\.?|to store", 1]],
+    [],
+    "Python's built-in data structures: list (ordered, mutable, duplicates allowed - e.g. a list of names), tuple (ordered, immutable - fixed data such as coordinates), set (unordered, unique items - remove duplicates / membership tests) and dictionary (key-value pairs, fast lookup by key - e.g. student records).");
+  add("concurrency", "concurrency and parallelism", "concurren|parallel|multi.?thread|multi.?process|\\basyncio\\b|\\bgil\\b|global interpreter lock", "concurren|parallel|thread|multiprocess",
+    [["threads for I/O-bound work (network, files, database)", "thread\\w*.{0,120}(i ?/ ?o|input|network|file|request|database|wait)|(i ?/ ?o|network|file|request).{0,120}thread", 2],
+     ["processes (multiprocessing) for CPU-bound work", "(multi.?process\\w*|process\\w*).{0,120}(cpu|compute|calculation|heavy|image)|(cpu|calculation).{0,120}process", 2],
+     ["asyncio / async-await for many I/O tasks without blocking", "async|asyncio|await|event loop|non.?blocking|without blocking", 1.5],
+     ["concurrency = tasks make progress together; parallelism = really at the same time", "(at the )?same time|simultaneous|parallel execution|make progress|multiple (cores|cpus|processors|tasks)", 1],
+     ["the GIL lets only one thread run Python code at a time", "\\bgil\\b|global interpreter lock|one thread at a time", 1]],
+    [["thread\\w*.{0,40}(best|good|faster) for cpu", "Because of the GIL, threads do not speed up CPU-bound Python code: use multiprocessing."]],
+    "Concurrency = several tasks making progress together; parallelism = running at the same time on several cores. In Python: threading or asyncio for I/O-bound work (network, files, DB), multiprocessing (or concurrent.futures.ProcessPoolExecutor) for CPU-bound work, because the GIL lets only one thread run Python code at a time.");
+  // the specific topics are tried BEFORE the generic ones ('function', 'Python', 'dictionary')
+  for (const id of ["concurrency", "builtin_ds", "lambda"]) { const i = T.findIndex((t) => t.id === id); if (i > 0) T.unshift(T.splice(i, 1)[0]); }
+
   function check(question, answer) {
     const ans = norm(answer), q = norm(question);
     if (!ans.trim()) return null;
@@ -294,7 +322,7 @@
     else if (!cueOnly(q) && !/^\(question not captured/.test(q)) topic = T.find((t) => t.q.test(q)) || null;
     if (!topic) { // question text cut / not captured / not in the bank: find the topic the ANSWER is about (needs 2 clear hits)
       let best = null, bs = 0;
-      for (const t of T) { const hits = t.concepts.filter(([, re]) => re.test(ans)).length + (t.a && t.a.test(ans) ? 2 : 0); if (hits > bs) { bs = hits; best = t; } }
+      for (const t of T) { const c = t.concepts.filter(([, re]) => re.test(ans)).length; if (!c) continue; const hits = c + (t.a && t.a.test(ans) ? 2 : 0) + (t.q.test(ans) ? 2 : -1); if (hits > bs) { bs = hits; best = t; } } // v53: the topic the answer names wins
       if (best && bs >= 3) { topic = best; inferred = true; }
     }
     if (!topic) return null;

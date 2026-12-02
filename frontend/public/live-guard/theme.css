@@ -44,3 +44,7 @@ button.secondary {
 .live-panel { border-radius: 16px; border-color: var(--line); }
 #wrap canvas { border-radius: 16px; box-shadow: 0 20px 40px -24px rgba(15, 23, 42, 0.7); }
 footer { opacity: 0.8; }
+/* v55: labelled candidate fields */
+.lg-field { display: block; min-width: 0; }
+.lg-field > span { display: block; margin: 0 0 6px 2px; font-size: 12.5px; font-weight: 700; color: #4c1d95; }
+.lg-field > input { width: 100%; box-sizing: border-box; }

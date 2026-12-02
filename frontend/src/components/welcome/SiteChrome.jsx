@@ -15,6 +15,7 @@ const PUBLIC_LINKS = [
   ["Live Guard", "#live-guard"],
   ["How it works", "#how"],
   ["FAQ", "#faq"],
+  ["Pricing", "/pricing"],
 ];
 
 const APP_LINKS = [
@@ -172,11 +173,11 @@ export function WelcomeFooter({ signedIn, name, roleLabel, onSignOut }) {
     ? [
         ["Workspace", [["Dashboard", "/dashboard"], ["Interview Scheduling", "/dashboard/scheduling"], ["Interview Controls", "/dashboard/controls"], ["Assessments", "/dashboard/assessments"]]],
         ["Insights", [["Answers & Transcripts", "/dashboard/transcripts"], ["Reports", "/dashboard/reports"], ["Analytics", "/dashboard/analytics"]]],
-        ["Account", [["Settings", "/dashboard/configuration"], ["Profile", "/dashboard/profile"], ["FAQ", "/dashboard/help"]]],
+        ["Account", [["Settings", "/dashboard/configuration"], ["Profile", "/dashboard/profile"], ["FAQ", "/dashboard/help"], ["Pricing", "/pricing"]]],
       ]
     : [
         ["Product", [["Features", "#features"], ["AI Interviewer", "#ai"], ["Live Interview Guard", "#live-guard"], ["How it works", "#how"]]],
-        ["Get started", [["Register", "/register"], ["Log in", "/login"], ["FAQ", "#faq"]]],
+        ["Get started", [["Register", "/register"], ["Log in", "/login"], ["Pricing", "/pricing"], ["FAQ", "#faq"]]],
         ["Candidates", [["Join with your Interview ID", "/login"]]],
       ];
 

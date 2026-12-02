@@ -4,6 +4,8 @@
  *
  * `gaze` comes from GET /hiring/candidates/{id} -> monitoring.gaze
  */
+import HumanAiFlag, { WhoChip } from "./HumanAiReport";
+
 
 const LEVEL_STYLE = {
   HIGH: { bar: "#dc2626", text: "#ef4444", chip: "bg-red-600 text-white" },
@@ -29,10 +31,15 @@ function Stat({ label, value, note, color }) {
   );
 }
 
-export default function GazeReport({ gaze, eyeRequired }) {
-  if (!eyeRequired) {
+export default function GazeReport({ gaze, eyeRequired, humanAi }) {
+  if (!eyeRequired && !humanAi) {
     return null;
   }
+
+  // Human / AI per question (same numbering as the table)
+  const who = Object.fromEntries(
+    (humanAi?.question_flags || []).map((f) => [f.question, f])
+  );
 
   const header = (
     <div
@@ -46,10 +53,27 @@ export default function GazeReport({ gaze, eyeRequired }) {
     return (
       <div>
         {header}
-        <p className="text-sm opacity-70">
+        <HumanAiFlag flag={humanAi} />
+        <p className="text-sm opacity-70 mb-4">
           No eye-movement data was recorded for this interview (the camera
           may have been off, or the answers were not spoken).
         </p>
+        {(humanAi?.question_flags || []).length > 0 && (
+          <ul className="space-y-2">
+            {humanAi.question_flags.map((f) => (
+              <li
+                key={f.question}
+                className="flex items-center justify-between gap-4 text-sm px-4 py-2.5 rounded-xl bg-slate-100"
+              >
+                <span>
+                  <b style={{ color: "#7c3aed" }}>Q{f.question}</b>
+                  {f.why ? <span className="opacity-70"> — {f.why}</span> : null}
+                </span>
+                <WhoChip item={f} />
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     );
   }
@@ -59,6 +83,8 @@ export default function GazeReport({ gaze, eyeRequired }) {
   return (
     <div>
       {header}
+
+      <HumanAiFlag flag={humanAi} />
 
       {!s ? (
         <p className="text-sm opacity-70">
@@ -101,7 +127,7 @@ export default function GazeReport({ gaze, eyeRequired }) {
           </div>
 
           <div className="overflow-x-auto rounded-xl">
-            <table className="w-full text-sm min-w-[640px]">
+            <table className="w-full text-sm min-w-[720px]">
               <thead>
                 <tr
                   className="text-left text-[11px] uppercase tracking-wider text-slate-500 bg-slate-50 border-b border-slate-200"
@@ -112,6 +138,9 @@ export default function GazeReport({ gaze, eyeRequired }) {
                   <th className="px-4 py-3 font-bold">Reading pattern</th>
                   <th className="px-4 py-3 font-bold">Observation</th>
                   <th className="px-4 py-3 font-bold text-center">AI risk</th>
+                  {humanAi && (
+                    <th className="px-4 py-3 font-bold text-center">Human / AI</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -142,6 +171,11 @@ export default function GazeReport({ gaze, eyeRequired }) {
                         "—"
                       )}
                     </td>
+                    {humanAi && (
+                      <td className="px-4 py-3 text-center">
+                        <WhoChip item={who[q.question]} />
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

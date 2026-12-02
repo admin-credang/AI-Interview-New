@@ -18,6 +18,12 @@ Candidate side (own session only, never sees scores)
     GET  /hiring/sessions/{session_id}/status     under review / selected / not selected
     POST /hiring/sessions/{session_id}/monitoring-event
     POST /hiring/sessions/{session_id}/gaze-summary   (write only, interviewer reads it)
+    POST /hiring/sessions/{session_id}/liveness       (write only, Human / AI check)
+    GET  /hiring/interviews/{id}/identity             own ID check status (lobby)
+    POST /hiring/interviews/{id}/identity             ID card + live photo check
+
+Interviewer
+    GET  /hiring/candidates/{session_id}/identity/{id|selfie}   ID photos
 """
 
 import re
@@ -30,9 +36,12 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
+    File,
+    Form,
     HTTPException,
     Query,
     Response,
+    UploadFile,
     status,
 )
 from pydantic import BaseModel, Field
@@ -42,6 +51,16 @@ from sqlalchemy.orm import Session
 
 from app.api.auth.auth import create_access_token, get_current_user
 from app.services.gaze_analysis_service import build_gaze_report
+from app.services import identity_service
+from app.services import voice_readout_service
+from app.services import ai_answer_judge
+from app.services.transcription_service import MAX_AUDIO_BYTES, audio_suffix
+from app.services.integrity_report_service import build_integrity
+from app.services.human_ai_service import (
+    answers_by_main_question,
+    question_flags,
+    build_human_ai_report,
+)
 from app.database import SessionLocal, get_db
 from app.models.answer import Answer
 from app.models.feedback import Feedback
@@ -54,6 +73,7 @@ from app.models.report import Report
 from app.models.score import Score
 from app.models.session import InterviewSession
 from app.models.session_review import SessionReview
+from app.models.identity_verification import IdentityVerification
 from app.models.user import User
 from app.config import settings
 from app import features
@@ -76,6 +96,8 @@ from app.services.url_config import (
     frontend_base_url,
 )
 from app.services.interview_policy import (
+    NOT_INVITED_MESSAGE,
+    candidate_can_access,
     follow_up_policy,
     format_code,
     invitation_by_code,
@@ -639,6 +661,10 @@ class MonitoringEventRequest(BaseModel):
         "phone_detected",
         "eyes_closed",
         "tab_left",
+        # Human / AI check
+        "virtual_camera",
+        "answer_pasted",
+        "typing_sounds",
     ]
     detail: str | None = Field(None, max_length=200)
 
@@ -2417,6 +2443,7 @@ def get_candidate_detail(
                     else None
                 ),
                 "feedback": f.feedback_text if f else None,
+                "answered_at": _iso(a.answered_at) if a else None,
             }
         )
 
@@ -2495,7 +2522,94 @@ def get_candidate_detail(
 
     policy = _policy(configuration)
 
+    # -----------------------------------------------------
+    # ID CHECK + HUMAN / AI FLAG (interviewer-only)
+    # -----------------------------------------------------
+
+    gaze_report = (
+        build_gaze_report(review.gaze_metrics)
+        if review and policy["eye"]
+        else None
+    )
+
+    identity = identity_service.summary_for_interviewer(
+        identity_service.for_session(db, session),
+        features.is_on(configuration, "id_verification"),
+    )
+
+    answer_items = answers_by_main_question(mains, children, answer_by_question)
+
+    # AI judge (OpenAI): reads all answers together; cached per answer
+    try:
+        judge = ai_answer_judge.for_review(db, review, answer_items)
+    except Exception:
+        judge = None
+
+    human_ai = build_human_ai_report(
+        identity=identity,
+        events=(review.proctoring_events or []) if review else [],
+        gaze=gaze_report,
+        liveness=(review.liveness if review else None),
+        answers=answer_items,
+        camera_required=policy["enabled"],
+        voice_answers=(getattr(review, "voice_answers", None) if review else None),
+        evidence=(getattr(review, "evidence", None) if review else None),
+        judge=judge,
+    )
+    human_ai["question_flags"] = question_flags(human_ai, gaze_report)
+
+    # Live-Guard style integrity review (final status, per question
+    # structure / thinking vs reading, timeline, fusion alerts)
+    integrity = build_integrity(
+        qa=[
+            {**x, "overall": (x.get("scores") or {}).get("overall")}
+            for x in qa
+        ],
+        gaze=gaze_report,
+        flag=human_ai,
+        events=(review.proctoring_events or []) if review else [],
+        evidence=(getattr(review, "evidence", None) if review else None),
+        voice_answers=(getattr(review, "voice_answers", None) if review else None),
+        liveness=(review.liveness if review else None),
+        identity=identity,
+        started_at=session.started_at,
+        level=getattr(configuration, "knowledge_expectation", None),
+        overall_score=(_num(report.overall_score) if report else None),
+    )
+    # one Human / AI answer per question, the same as the PDF
+    human_ai["question_flags"] = [
+        {"question": r["q"], "label": r["who"], "why": r["who_why"]}
+        for r in integrity["questions"]
+    ] or human_ai["question_flags"]
+
     return {
+        "identity": identity,
+        "human_ai": human_ai,
+        "integrity": {
+            "final": integrity["final"],
+            "face_line": integrity["face_line"],
+            "review_qs": integrity["review_qs"],
+            "structure_line": integrity["structure_line"],
+            "questions": [
+                {
+                    "label": r["label"],
+                    "mode": r["mode"],
+                    "risk": r["risk"],
+                    "risk_level": r["risk_level"],
+                    "structure": r["structure"]["title"],
+                    "summary": r["summary"],
+                    "who": r["who"],
+                    "who_why": r["who_why"],
+                    "answer_check": r["answer_check"],
+                    "structure_word": r["structure_word"],
+                }
+                for r in integrity["questions"]
+            ],
+            "timeline": integrity["timeline"],
+            "fusion": integrity["fusion"],
+            "categories": integrity["categories"],
+            "level": integrity["level"],
+        },
         "session": {
             "id": str(session.id),
             "status": session.status,
@@ -2560,11 +2674,18 @@ def get_candidate_detail(
                 (review.proctoring_events or []) if review else []
             ),
             # interviewer-only; None when nothing was measured
-            "gaze": (
-                build_gaze_report(review.gaze_metrics)
-                if review and policy["eye"]
-                else None
-            ),
+            "gaze": gaze_report,
+            # snapshots taken when a phone / extra person was seen
+            "evidence": [
+                {
+                    "type": e.get("type"),
+                    "question": e.get("question"),
+                    "at": e.get("at"),
+                    "image": e.get("image"),
+                }
+                for e in ((getattr(review, "evidence", None) or []) if review else [])
+                if isinstance(e, dict)
+            ],
         },
         "review": {
             "decision": review.decision if review else "pending",
@@ -2931,3 +3052,351 @@ def gaze_summary(
     db.commit()
 
     return {"success": True}
+
+# =========================================================
+# CANDIDATE: ID CARD VERIFICATION (lobby, before the session)
+# =========================================================
+
+class IdentityCheckRequest(BaseModel):
+    # data:image/jpeg;base64,... from the lobby camera / file picker
+    id_image: str = Field(..., min_length=100, max_length=6_000_000)
+    selfie_image: str = Field(..., min_length=100, max_length=6_000_000)
+
+
+def _candidate_interview(db: Session, user: User, interview_id: UUID):
+    if user.role != "candidate":
+        raise HTTPException(
+            status_code=403,
+            detail="Only candidates verify their ID",
+        )
+
+    interview = (
+        db.query(Interview)
+        .filter(Interview.id == interview_id)
+        .first()
+    )
+
+    if interview is None:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    configuration = _get_configuration(db, interview.id)
+
+    if not candidate_can_access(db, interview.id, user, configuration):
+        raise HTTPException(status_code=403, detail=NOT_INVITED_MESSAGE)
+
+    return interview, configuration
+
+
+@router.get("/interviews/{interview_id}/identity")
+def my_identity_status(
+    interview_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Lobby: is the ID check needed, and did this candidate do it?"""
+
+    interview, configuration = _candidate_interview(
+        db, current_user, interview_id
+    )
+
+    row = identity_service.pending_for(db, interview.id, current_user.id)
+
+    return {
+        "required": features.is_on(configuration, "id_verification"),
+        "verification": identity_service.public_for_candidate(row),
+    }
+
+
+@router.post("/interviews/{interview_id}/identity")
+def verify_my_identity(
+    interview_id: UUID,
+    body: IdentityCheckRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Lobby: ID card photo + live face photo -> automatic check.
+    The candidate may retry up to MAX_ATTEMPTS times; the photos of the
+    LAST attempt are kept for the interviewer.
+    """
+
+    interview, configuration = _candidate_interview(
+        db, current_user, interview_id
+    )
+
+    row = identity_service.pending_for(db, interview.id, current_user.id)
+
+    if row is not None and row.status == "verified":
+        return {
+            "success": True,
+            "verification": identity_service.public_for_candidate(row),
+        }
+
+    if row is not None and row.attempts >= identity_service.MAX_ATTEMPTS:
+        return {
+            "success": True,
+            "verification": identity_service.public_for_candidate(row),
+        }
+
+    try:
+        id_bytes = identity_service.decode_image(body.id_image, "ID card photo")
+        selfie_bytes = identity_service.decode_image(
+            body.selfie_image, "live photo"
+        )
+    except identity_service.InvalidImage as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    result = identity_service.run_identity_check(
+        id_bytes, selfie_bytes, current_user.name
+    )
+
+    if row is None:
+        row = IdentityVerification(
+            interview_id=interview.id,
+            candidate_id=current_user.id,
+            attempts=0,
+        )
+        db.add(row)
+
+    row.attempts = (row.attempts or 0) + 1
+    row.status = result["status"]
+    row.result = result
+    row.id_image = id_bytes
+    row.selfie_image = selfie_bytes
+
+    db.commit()
+    db.refresh(row)
+
+    return {
+        "success": True,
+        "verification": identity_service.public_for_candidate(row),
+    }
+
+
+# =========================================================
+# INTERVIEWER: ID PHOTOS
+# =========================================================
+
+@router.get("/candidates/{session_id}/identity/{kind}")
+def candidate_identity_photo(
+    session_id: UUID,
+    kind: Literal["id", "selfie"],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_recruiter(current_user)
+
+    session, _interview = _session_for_recruiter(
+        db, current_user, session_id
+    )
+
+    row = identity_service.for_session(db, session)
+    data = (
+        (row.id_image if kind == "id" else row.selfie_image)
+        if row is not None
+        else None
+    )
+
+    if not data:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    return Response(
+        content=data,
+        media_type=identity_service.media_type(data),
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+# =========================================================
+# CANDIDATE BROWSER -> LIVE-PERSON SIGNALS (Human / AI check)
+# (write only. The candidate never gets these back.)
+# =========================================================
+
+class VoiceStatsRequest(BaseModel):
+    # measured in the browser while the candidate answers (no audio sent)
+    speech_ms: int = Field(0, ge=0, le=14_400_000)
+    pitch_std: float = Field(0, ge=0, le=100)
+    loudness_std: float = Field(0, ge=0, le=200)
+    pauses: int = Field(0, ge=0, le=1_000_000)
+    silence_frames: int = Field(0, ge=0, le=10_000_000)
+    digital_silence: int = Field(0, ge=0, le=10_000_000)
+    hf_ratio: int | None = Field(None, ge=0, le=10_000)
+    mic_label: str | None = Field(None, max_length=120)
+    virtual_mic: bool = False
+    narrowband_mic: bool = False
+    # pitch histogram, 1 semitone bins from 50 Hz (two voices check)
+    pitch_hist: list[int] | None = Field(None, max_length=64)
+    typing_bursts: int = Field(0, ge=0, le=10_000)
+
+
+class LivenessRequest(BaseModel):
+    # running totals for the whole interview
+    observed_ms: int = Field(..., ge=0, le=14_400_000)
+    face_ms: int = Field(0, ge=0, le=14_400_000)
+    blinks: int = Field(0, ge=0, le=100_000)
+    # average head movement, 1/10000 of the frame per second
+    motion: int = Field(0, ge=0, le=1_000_000)
+    camera_label: str | None = Field(None, max_length=120)
+    virtual_camera: bool = False
+    # Human voice or AI voice (same flag)
+    voice: VoiceStatsRequest | None = None
+    # lip-sync: time the candidate's voice was heard, and of that the
+    # time their lips did NOT move (someone else / played-back voice)
+    speaking_ms: int = Field(0, ge=0, le=14_400_000)
+    lips_still_ms: int = Field(0, ge=0, le=14_400_000)
+    # lip-sync acting: does the mouth follow the voice loudness?
+    sync_windows: int = Field(0, ge=0, le=100_000)
+    sync_avg: float | None = Field(None, ge=-1, le=1)
+    # lips moving while no voice is heard (miming)
+    mouthing_ms: int = Field(0, ge=0, le=14_400_000)
+    recording_face_ms: int = Field(0, ge=0, le=14_400_000)
+
+
+@router.post("/sessions/{session_id}/liveness")
+def liveness_summary(
+    session_id: UUID,
+    body: LivenessRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+
+    session = _own_session(db, current_user, session_id)
+
+    review = _get_or_create_review(db, session.id)
+
+    old = dict(review.liveness or {})
+    entry = body.model_dump()
+
+    # voice totals: keep the longest measurement; a virtual mic seen once
+    # stays flagged
+    old_voice = dict(old.get("voice") or {})
+    new_voice = entry.pop("voice", None) or {}
+    if (new_voice.get("speech_ms") or 0) >= (old_voice.get("speech_ms") or 0):
+        voice = dict(new_voice) if new_voice else old_voice
+    else:
+        voice = old_voice
+    if old_voice.get("virtual_mic") and not new_voice.get("virtual_mic"):
+        voice["virtual_mic"] = True
+        voice["mic_label"] = old_voice.get("mic_label")
+    elif new_voice.get("virtual_mic"):
+        voice["virtual_mic"] = True
+        voice["mic_label"] = new_voice.get("mic_label") or old_voice.get("mic_label")
+    entry["face_ms"] = min(entry["face_ms"], entry["observed_ms"])
+
+    # the browser sends running totals: keep the longest measurement,
+    # but a virtual camera seen once stays flagged
+    if entry["observed_ms"] >= (old.get("observed_ms") or 0):
+        merged = entry
+    else:
+        merged = old
+
+    merged = dict(merged)
+    if old.get("virtual_camera") and not entry["virtual_camera"]:
+        merged["virtual_camera"] = True
+        merged["camera_label"] = old.get("camera_label")
+    elif entry["virtual_camera"]:
+        merged["virtual_camera"] = True
+        merged["camera_label"] = (
+            entry.get("camera_label") or old.get("camera_label")
+        )
+
+    if voice:
+        merged["voice"] = voice
+
+
+    review.liveness = merged
+
+    db.commit()
+
+    return {"success": True}
+
+
+# =========================================================
+# CANDIDATE BROWSER -> SNAPSHOT EVIDENCE
+# (a small photo when a phone or a second person is seen)
+# =========================================================
+
+MAX_EVIDENCE = 20
+MAX_EVIDENCE_IMAGE = 120_000  # characters of the data URL (~90 KB)
+
+
+class EvidenceRequest(BaseModel):
+    type: Literal[
+        "phone_detected",
+        "multiple_faces",
+        "looking_down",
+        "repeated_looking_down",
+        "looking_off",
+        "reading",
+    ]
+    image: str = Field(..., min_length=100, max_length=MAX_EVIDENCE_IMAGE)
+    question: int | None = Field(None, ge=0, le=500)
+
+
+@router.post("/sessions/{session_id}/evidence")
+def save_evidence(
+    session_id: UUID,
+    body: EvidenceRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+
+    session = _own_session(db, current_user, session_id)
+
+    if not body.image.startswith("data:image/jpeg;base64,"):
+        raise HTTPException(status_code=422, detail="JPEG snapshot expected")
+
+    try:
+        identity_service.decode_image(body.image, "snapshot")
+    except identity_service.InvalidImage as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    review = _get_or_create_review(db, session.id)
+    items = list(review.evidence or [])
+
+    if len(items) >= MAX_EVIDENCE:
+        return {"success": True, "stored": False}
+
+    items.append({
+        "type": body.type,
+        "question": body.question,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "image": body.image,
+    })
+    review.evidence = items
+    db.commit()
+
+    return {"success": True, "stored": True}
+
+
+# =========================================================
+# CANDIDATE BROWSER -> READ-OUT VOICE CHECK (final answer audio)
+# Same analysis as the Live Interview Guard. Runs in the background,
+# the audio is not stored. Needs requirements-live-guard.txt.
+# =========================================================
+
+@router.post("/sessions/{session_id}/voice-check")
+def answer_voice_check(
+    session_id: UUID,
+    audio: UploadFile = File(...),
+    question: int = Form(..., ge=1, le=500),
+    text: str = Form("", max_length=20000),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+
+    session = _own_session(db, current_user, session_id)
+
+    data = audio.file.read(MAX_AUDIO_BYTES + 1)
+    if not data or len(data) > MAX_AUDIO_BYTES:
+        return {"success": False, "running": False}
+
+    running = voice_readout_service.analyse_in_background(
+        data,
+        audio_suffix(audio.content_type, audio.filename),
+        text,
+        session.id,
+        question,
+    )
+
+    return {"success": True, "running": running}

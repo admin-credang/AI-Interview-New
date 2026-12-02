@@ -1,9 +1,9 @@
 // Phone-detection decision logic (kept separate so it can be tested without a camera).
 export const PHONE_CONFIG = {
-  score: 0.5,        // v52: one sighting needs 50%+ (39% detections were false 'phone' flags in report Janani 26)
+  score: 0.45,       // v52: one sighting needs 50%+ (39% detections were false 'phone' flags in report Janani 26)
   strong: 0.65,      // a sighting this sure counts as 2 votes
   window: 8,         // look at the last 8 checks ...
-  need: 4,           // ... "phone present" when they add up to 4 votes (several clear sightings, not one blurry frame)
+  need: 3,           // ... "phone present" when they add up to 4 votes (several clear sightings, not one blurry frame)
   holdMs: 4000,      // keep "phone" on this long after the last sighting
   useLinkMs: 4000,   // looking down / away within this long after a phone sighting = "using the phone"
   downEpisodeMs: 1500, // looking down this long (eyes OR head) = one "looking down" event

@@ -171,6 +171,22 @@ def _best_transcript(
                 **opts,
             )
         except Exception as error:
+            error_text = str(error).lower()
+            if (
+                "insufficient_quota" in error_text
+                or "credit_balance_exhausted" in error_text
+                or type(error).__name__
+                in {"AuthenticationError", "PermissionDeniedError"}
+            ):
+                logger.error(
+                    "Transcription stopped for an OpenAI account error "
+                    "request_id=%s error_type=%s",
+                    request_id,
+                    type(error).__name__,
+                )
+                raise RuntimeError(
+                    f"OpenAI account problem: {error}"
+                ) from error
             logger.exception(
                 "STT attempt failed request_id=%s attempt=%s model=%s "
                 "elapsed_seconds=%.3f error_type=%s",

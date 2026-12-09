@@ -97,6 +97,14 @@ FEATURES: list[dict[str, Any]] = [
          label="Cheating detection", legacy=True,
          description="AI proctoring for the whole interview. The camera starts automatically and the candidate cannot turn it off. It detects cheating signs: no face or more than one face, eyes looking away from the screen, and mobile phone use. Findings appear in the gaze report in each candidate's results."),
 
+    dict(key="id_verification", group="monitoring", default=True, parent=None,
+         label="ID card verification",
+         description="ON = in the lobby the camera automatically takes a "
+                     "live photo of the candidate, then a photo of their ID "
+                     "proof, and checks that both are the same person. The "
+                     "interview always goes on; the result and both photos "
+                     "are in the report. OFF = no ID check."),
+
     # ---- candidate management ----
     dict(key="custom_interviewer", group="candidates", default=True,
          parent=None, label="Interviewer name & email",

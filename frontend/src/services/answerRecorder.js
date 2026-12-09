@@ -4,6 +4,7 @@
  * only used for the on-screen preview; the saved answer comes from here.
  */
 import api from "../api";
+import { voiceStats } from "./voiceAnalyzer";
 
 const MIME_CANDIDATES = [
   "audio/webm;codecs=opus",
@@ -95,6 +96,7 @@ export function createAnswerRecorder() {
   };
 
   const releaseStream = () => {
+    voiceStats.detach();
     if (activityTimer) {
       clearInterval(activityTimer);
       activityTimer = null;
@@ -634,6 +636,8 @@ export function createAnswerRecorder() {
           return false;
         }
 
+        voiceStats.attach(stream);
+
         // Short slices keep the interruption pre-roll bounded.
         mediaRecorder.start(250);
         return true;
@@ -882,6 +886,31 @@ export function createAnswerRecorder() {
     resetForAnswer,
     isVoiceActivityAvailable,
   };
+}
+
+/** Runs the interviewer's read-out voice check on a finalized recording. */
+export function analyseAnswerVoice(sessionId, blob, question, text) {
+  if (!sessionId || !blob || blob.size < 4000 || !question) {
+    return;
+  }
+  const type = String(blob.type || "").toLowerCase();
+  const extension =
+    type.includes("ogg") ? "ogg" :
+      type.includes("mp4") || type.includes("m4a") ? "mp4" :
+        type.includes("wav") ? "wav" :
+          type.includes("mpeg") ? "mp3" : "webm";
+  const form = new FormData();
+  form.append("audio", blob, `answer.${extension}`);
+  form.append("question", String(question));
+  form.append("text", String(text || "").slice(0, 19000));
+  api
+    .post(`/hiring/sessions/${sessionId}/voice-check`, form, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120000,
+    })
+    .catch((error) => {
+      console.warn("Answer voice check failed:", error);
+    });
 }
 
 /** Sends one recorded answer to the server; returns the transcript. */

@@ -401,6 +401,18 @@ test("audio validation blocks partial uploads and stale transcript reuse", async
       );
       assert.equal(uploadCount, 0);
 
+      await assert.rejects(
+        transcribeAnswer(
+          "interview",
+          new Blob([webmHeader, new Uint8Array(1400)], {
+            type: "audio/ogg",
+          }),
+          "request-id",
+        ),
+        /does not match its MIME type/,
+      );
+      assert.equal(uploadCount, 0);
+
       const validBlob = new Blob(
         [webmHeader, new Uint8Array(1400)],
         { type: "audio/webm" },

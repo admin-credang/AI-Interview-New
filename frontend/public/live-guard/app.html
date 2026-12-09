@@ -15,7 +15,7 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 .live-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.live-panel{border:1px solid var(--line);border-radius:11px;overflow:hidden;background:white;min-height:200px}.live-head{padding:11px 13px;background:#f7f5ff;border-bottom:1px solid var(--line);font-weight:800}.live-body{padding:11px 13px;max-height:300px;overflow:auto}.transcript-line{padding:8px 9px;margin:7px 0;border-radius:8px;background:#fbfaff;border:1px solid #eeeaf7;font-size:13px}.transcript-line .who.iv{color:#0e7490}.transcript-line .who.cd{color:#9d2a6b}.transcript-line .who{display:block;font-weight:800;color:var(--purple);font-size:11px;text-transform:uppercase;letter-spacing:.4px}.qa-card{padding:11px 12px;margin:8px 0;background:#fbfaff;border:1px solid #e9e3f7;border-radius:10px}.qa-card .qhead{font-size:11px;font-weight:800;color:#6d3beA;text-transform:uppercase;letter-spacing:.4px}.qa-card .answer{margin-top:8px;padding-top:8px;border-top:1px dashed #dcd4ee}.empty{padding:16px;color:var(--muted);text-align:center;border:1px dashed #d8d1e6;border-radius:9px;background:#fcfbff}
 #log{max-height:190px;overflow:auto;font-size:13px}footer{text-align:center;color:var(--muted);font-size:11px;padding:18px}@media(max-width:760px){.grid,.grid.two,.status-row,.live-grid{grid-template-columns:1fr}header{padding:20px}header h1{font-size:23px}.box{padding:14px}}
 </style>
-<link rel="stylesheet" href="theme.css?v=53">
+<link rel="stylesheet" href="theme.css?v=55">
 </head>
 <body>
 <header><div class="eyebrow">Interview analytics · no extension installation</div><h1><span class="pill" style="font-size:12px;margin-right:8px">Build v47</span><span id="sttStatus" class="pill" style="font-size:12px;margin-right:8px">Speech model: starting…</span>Live Interview Guard</h1><p>Automatic interviewer question detection · candidate answer capture · question-wise interview report</p></header>
@@ -37,9 +37,9 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <section class="box">
   <h2>Candidate details</h2>
   <div class="grid">
-    <input id="cname" placeholder="Candidate name">
-    <input id="cmail" type="email" placeholder="Candidate email (optional)">
-    <input id="crole" placeholder="Role (e.g. Data Analyst)">
+    <label class="lg-field"><span>Candidate name</span><input id="cname" name="lg-candidate-name" autocomplete="off" placeholder="e.g. Priya Raman"></label>
+    <label class="lg-field"><span>Candidate email (optional)</span><input id="cmail" name="lg-candidate-email" type="email" autocomplete="off" placeholder="candidate@example.com"></label>
+    <label class="lg-field"><span>Job role</span><input id="crole" name="lg-job-role" autocomplete="off" placeholder="e.g. Data Analyst"></label>
   </div>
   <div class="grid two" style="margin-top:10px">
     <label><span class="muted">Candidate level (answers are marked against this level)</span><select id="clevel"><option value="junior">Junior (0-2 years)</option><option value="intermediate" selected>Intermediate (2-5 years)</option><option value="senior">Senior (5+ years)</option></select></label>
@@ -134,23 +134,24 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <section class="box"><h2>Proctor monitoring flags</h2><div id="fusion" class="notice" style="margin:0 0 10px">Behaviour fusion: waiting for Start</div><div id="counts"></div><div id="log"></div></section>
 <p class="muted">This page does not need the Chrome extension. It does need Chrome / Edge with audio-track speech recognition support and permission to share the meeting tab's audio. If tab audio is unavailable, candidate answers cannot be transcribed automatically.</p>
 <footer>Live Interview Guard · For interviewer review only · Webcam indicators are not proof of misconduct.</footer>
-<iframe id="det" src="detector.html" style="display:none"></iframe>
+<iframe id="det" src="detector.html?v=66" style="display:none"></iframe>
 <script src="vendor/jspdf.umd.min.js?v=29"></script>
 <script src="vendor/jspdf.plugin.autotable.min.js?v=29"></script>
-<script src="knowledge.js?v=31"></script>
-<script src="speechFix.js?v=431"></script>
-<script src="analysis.js?v=52"></script>
+<script src="knowledge.js?v=64"></script>
+<script src="speechFix.js?v=66"></script>
+<script src="analysis.js?v=64b"></script>
 <script src="challengeCore.js?v=30"></script>
 <script src="voiceGuard.js?v=31"></script>
 <script src="whisper.js?v=52"></script>
 <script src="behaviourFusion.js?v=31"></script>
-<script src="report.js?v=47"></script>
+<script src="report.js?v=64"></script>
 <script src="reviewPolicy.js?v=311"></script>
 <script src="candidateLevel.js?v=47"></script>
 <script src="idCheck.js?v=47"></script>
-<script src="insights.js?v=32"></script>
-<script src="aiAnswer.js?v=50"></script>
-<script src="riskModel.js?v=50"></script>
-<script src="app.js?v=52"></script>
+<script src="insights.js?v=54"></script>
+<script src="aiAnswer.js?v=68"></script>
+<script src="riskModel.js?v=67"></script>
+<script src="app.js?v=68"></script>
+<script>/* v55: Chrome autofill sometimes puts your own e-mail into the Role box - clear it */(function(){var r=document.getElementById("crole");if(!r)return;var fix=function(){if(/@/.test(r.value)){r.value="";}};[0,300,1000,2500].forEach(function(t){setTimeout(fix,t)});r.addEventListener("change",fix);r.addEventListener("blur",fix);})();</script>
 <script src="platform.js?v=1"></script>
 </body></html>

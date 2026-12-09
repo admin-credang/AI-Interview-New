@@ -15,6 +15,7 @@ import {
   isCurrentAnswerAttempt,
   resolveFinalAnswerText,
   transcribeAnswer,
+  analyseAnswerVoice,
 } from "../services/answerRecorder";
 import { playPcmStream } from "../services/streamingPcm";
 import {
@@ -27,6 +28,8 @@ import {
   computeHeadPose,
   GAZE_CONFIG,
 } from "../services/gazeTracker";
+import { createLivenessTracker } from "../services/livenessTracker";
+import { voiceStats } from "../services/voiceAnalyzer";
 
 const AUDIO_DEBUG =
   typeof window !== "undefined" &&
@@ -815,6 +818,58 @@ export default function InterviewSession() {
     api
       .post(`/hiring/sessions/${sessionId}/monitoring-event`, { type })
       .catch(() => {});
+
+    if (
+      type === "phone_detected" ||
+      type === "multiple_faces" ||
+      type === "looking_down" ||
+      type === "repeated_looking_down"
+    ) {
+      captureEvidenceRef.current?.(type);
+    }
+  };
+
+  const evidenceRef = useRef({ count: 0, last: {} });
+  const captureEvidenceRef = useRef(null);
+  const lastSweepsRef = useRef(0);
+
+  captureEvidenceRef.current = (type) => {
+    const state = evidenceRef.current;
+    const now = Date.now();
+    const video = videoRef.current;
+    if (
+      !sessionId ||
+      state.count >= 20 ||
+      now - (state.last[type] || 0) < 30000 ||
+      !video ||
+      !video.videoWidth
+    ) {
+      return;
+    }
+
+    try {
+      const width = 360;
+      const height = Math.round((video.videoHeight / video.videoWidth) * width);
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext("2d").drawImage(video, 0, 0, width, height);
+      const image = canvas.toDataURL("image/jpeg", 0.7);
+
+      state.count += 1;
+      state.last[type] = now;
+      api
+        .post(`/hiring/sessions/${sessionId}/evidence`, {
+          type,
+          image,
+          question: gazeTrackerRef.current?.currentQuestion || null,
+        })
+        .catch((error) => {
+          console.warn("Monitoring evidence upload failed:", error);
+        });
+    } catch (error) {
+      console.warn("Monitoring evidence could not be captured:", error);
+    }
   };
 
   /*
@@ -945,6 +1000,38 @@ export default function InterviewSession() {
     gazeTrackerRef.current = createGazeTracker();
   }
 
+  const livenessRef = useRef(null);
+
+  useEffect(() => {
+    voiceStats.setTypingListener(() => {
+      logMonitoringEventRef.current?.("typing_sounds");
+    });
+    return () => voiceStats.setTypingListener(null);
+  }, []);
+
+  if (livenessRef.current === null) {
+    livenessRef.current = createLivenessTracker({
+      isSpeaking: () => voiceStats.isSpeaking(),
+      isRecording: () => voiceStats.isRecording(),
+      level: () => voiceStats.level(),
+    });
+  }
+
+  const flushLivenessRef = useRef(null);
+  flushLivenessRef.current = () => {
+    const snap = livenessRef.current?.snapshot() || { observed_ms: 0 };
+    const voice = voiceStats.snapshot();
+    if (!sessionId || (snap.observed_ms <= 0 && voice.speech_ms <= 0)) {
+      return;
+    }
+
+    api
+      .post(`/hiring/sessions/${sessionId}/liveness`, { ...snap, voice })
+      .catch((error) => {
+        console.warn("Liveness report upload failed:", error);
+      });
+  };
+
   const gazeAnsweringRef = useRef(false);
 
   // true while the phone detector can see a phone (read by the gaze report)
@@ -1007,11 +1094,14 @@ export default function InterviewSession() {
       if (tracker?.currentQuestion) {
         flushGazeRef.current?.(tracker.currentQuestion);
       }
+
+      flushLivenessRef.current?.();
     }, 20000);
 
     return () => {
       clearInterval(timer);
       flushGazeRef.current?.();
+      flushLivenessRef.current?.();
     };
   }, []);
 
@@ -2881,6 +2971,7 @@ export default function InterviewSession() {
     processingRef.current = false;
 
     flushGazeRef.current?.();
+    flushLivenessRef.current?.();
 
     stopMedia();
 
@@ -3887,6 +3978,12 @@ export default function InterviewSession() {
                 transcriptCharacters: String(serverText || "").length,
               });
             }
+            analyseAnswerVoice(
+              submittedSessionId,
+              blob,
+              Number(currentQuestionRef.current?.question_number),
+              finalText,
+            );
           } catch (transcribeError) {
             console.error("Final answer transcription failed:", transcribeError);
             if (!isCurrentAttempt()) {
@@ -4083,17 +4180,41 @@ export default function InterviewSession() {
           });
         }
 
-        const response = await api.post(
-          "/dialogflow/chat",
-          {
-            session_id: submittedSessionId,
-            text: cleanAnswer,
-            parameters: payload,
-          },
-          {
-            headers: { "X-Answer-Request-ID": requestId },
-          },
-        );
+        let response;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            response = await api.post(
+              "/dialogflow/chat",
+              {
+                session_id: submittedSessionId,
+                text: cleanAnswer,
+                parameters: payload,
+              },
+              {
+                headers: { "X-Answer-Request-ID": requestId },
+                timeout: 120000,
+              },
+            );
+            break;
+          } catch (submitError) {
+            const status = submitError?.response?.status;
+            const retryable = !status || status >= 500;
+            if (
+              !retryable ||
+              attempt >= 2 ||
+              !mountedRef.current ||
+              terminatedRef.current
+            ) {
+              throw submitError;
+            }
+            console.warn(
+              `Answer submit failed (${status || "network"}), retrying...`,
+            );
+            await new Promise((resolve) =>
+              setTimeout(resolve, 2000 * (attempt + 1)),
+            );
+          }
+        }
         if (AUDIO_DEBUG) {
           console.info("[latency] answer submission response received", {
             requestId,
@@ -5445,6 +5566,23 @@ export default function InterviewSession() {
 
     const started = await startCamera();
 
+    if (started) {
+      const cameraLabel =
+        streamRef.current?.getVideoTracks?.()[0]?.label || "";
+      livenessRef.current?.setCamera(cameraLabel);
+
+      if (livenessRef.current?.snapshot().virtual_camera) {
+        api
+          .post(`/hiring/sessions/${sessionId}/monitoring-event`, {
+            type: "virtual_camera",
+            detail: cameraLabel.slice(0, 200),
+          })
+          .catch((error) => {
+            console.warn("Virtual camera event upload failed:", error);
+          });
+      }
+    }
+
     if (!started) {
       setCameraBlocked(true);
 
@@ -5721,6 +5859,8 @@ export default function InterviewSession() {
         const result = landmarker.detectForVideo(video, now);
 
         const faces = result?.faceLandmarks || [];
+
+        livenessRef.current?.sample(now, faces);
 
         // filled below, then handed to the gaze report
         const pose = faces.length === 1 ? computeHeadPose(faces[0]) : null;
@@ -6042,6 +6182,19 @@ export default function InterviewSession() {
               "Learning your normal: look at the screen (not the camera)",
             );
           }
+
+          if (gz?.off && gz.offFor >= 4000) {
+            captureEvidenceRef.current?.("looking_off");
+          }
+
+          const sweeps = gazeTrackerRef.current?.currentSweeps || 0;
+          if (
+            gazeAnsweringRef.current &&
+            sweeps > (lastSweepsRef.current || 0)
+          ) {
+            captureEvidenceRef.current?.("reading");
+          }
+          lastSweepsRef.current = sweeps;
 
           // tell the candidate when they keep looking away while answering
           if (gz && gz.off && gz.offFor >= GAZE_CONFIG.warnAfterMs) {
@@ -6612,13 +6765,9 @@ export default function InterviewSession() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => navigate("/dashboard")}
-            className="w-full py-3 rounded-2xl font-bold text-white bg-brand-600 hover:bg-brand-700 hover:opacity-90 transition"
-          >
-            Back to dashboard
-          </button>
+          <p className="text-sm font-semibold text-slate-700">
+            You can close this window now.
+          </p>
         </div>
       </div>
     );
@@ -6998,6 +7147,15 @@ export default function InterviewSession() {
                     userEditedRef.current = true;
                     latestSpeechRef.current = event.target.value;
                     setAnswer(event.target.value);
+                  }}
+                  onPaste={(event) => {
+                    // Human or AI check: pasted text is flagged for the
+                    // interviewer (short pastes like a word are ignored)
+                    const pasted =
+                      event.clipboardData?.getData("text") || "";
+                    if (pasted.trim().split(/\s+/).length >= 8) {
+                      logMonitoringEventRef.current?.("answer_pasted");
+                    }
                   }}
                   disabled={processing || transcribing}
                   rows={4}

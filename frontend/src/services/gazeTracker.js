@@ -208,6 +208,9 @@ function emptyQuestion(question) {
     side_ms: 0,
     down_ms: 0,
     phone_ms: 0,
+    left_ms: 0,
+    right_ms: 0,
+    longest_off_ms: 0,
     glances: 0,
     fwd: createSweepDetector(),
     rev: createSweepDetector(),
@@ -379,9 +382,13 @@ export function createGazeTracker(options = {}) {
     };
     debug.limits = lim;
 
+    // which side (in the camera picture): + = one side, - = the other
+    let dir = 0;
+
     if (Math.abs(debug.yawDev) > lim.yaw) {
       side = true;
       reason = "head turned";
+      dir = Math.sign(debug.yawDev);
     }
 
     if (debug.pitchDev > lim.pitchDown) {
@@ -400,6 +407,7 @@ export function createGazeTracker(options = {}) {
     if (Math.abs(debug.irisDev) > lim.iris) {
       side = true;
       reason = reason || "eyes to the side";
+      dir = dir || Math.sign(debug.irisDev);
     }
 
     // slowly follow posture changes while the candidate IS on screen
@@ -420,6 +428,7 @@ export function createGazeTracker(options = {}) {
       off: side || down,
       side,
       down,
+      dir,
       reason: reason || "on screen",
     };
   };
@@ -525,6 +534,9 @@ export function createGazeTracker(options = {}) {
 
       if (!noFace && decision.side) {
         q.side_ms += dt;
+        // the picture is mirrored: a positive offset = candidate's left
+        if (decision.dir > 0) q.left_ms += dt;
+        else if (decision.dir < 0) q.right_ms += dt;
       }
 
       if (!noFace && decision.down) {
@@ -545,6 +557,7 @@ export function createGazeTracker(options = {}) {
         }
 
         offFor = t - q.offSince;
+        if (offFor > q.longest_off_ms) q.longest_off_ms = offFor;
 
         if (!q.glanceCounted && offFor >= C.glanceMinMs) {
           q.glances += 1;
@@ -586,6 +599,9 @@ export function createGazeTracker(options = {}) {
         side_ms: Math.round(q.side_ms),
         down_ms: Math.round(q.down_ms),
         phone_ms: Math.round(q.phone_ms),
+        left_ms: Math.round(q.left_ms),
+        right_ms: Math.round(q.right_ms),
+        longest_off_ms: Math.round(q.longest_off_ms),
         glances: q.glances,
         sweeps: Math.max(q.fwd.count, q.rev.count),
       };
@@ -611,6 +627,11 @@ export function createGazeTracker(options = {}) {
 
     get currentQuestion() {
       return current ? current.question : null;
+    },
+
+    /** reading-like eye sweeps seen so far in the current question */
+    get currentSweeps() {
+      return current ? Math.max(current.fwd.count, current.rev.count) : 0;
     },
 
     get debug() {

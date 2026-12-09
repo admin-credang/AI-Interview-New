@@ -1,9 +1,16 @@
+import io
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from app.api import interview_transcription
+from app.models.interview import Interview
+from app.models.interview_configuration import InterviewConfiguration
 import app.services.transcription_service as transcription_service
 
 from app.services.transcription_service import (
+    MIN_AUDIO_BYTES,
     audio_container,
     audio_signature_matches_suffix,
 )
@@ -28,6 +35,61 @@ def test_audio_signature_rejects_truncated_webm_with_webm_suffix():
     assert audio_signature_matches_suffix(
         b"\x1a\x45\xdf\xa3\x00", ".webm"
     )
+
+
+@pytest.mark.parametrize("audio_bytes", [b"", b"x" * MIN_AUDIO_BYTES])
+def test_empty_or_unknown_audio_is_rejected_before_transcription(
+    monkeypatch, audio_bytes
+):
+    interview_id = uuid4()
+    interview = SimpleNamespace(id=interview_id)
+    configuration = SimpleNamespace(interview_id=interview_id)
+
+    class Query:
+        def __init__(self, value):
+            self.value = value
+
+        def filter(self, *_args):
+            return self
+
+        def first(self):
+            return self.value
+
+    class Database:
+        def query(self, model):
+            if model is Interview:
+                return Query(interview)
+            if model is InterviewConfiguration:
+                return Query(configuration)
+            raise AssertionError(f"Unexpected query: {model}")
+
+    monkeypatch.setattr(
+        interview_transcription,
+        "candidate_can_access",
+        lambda *_args: True,
+    )
+    monkeypatch.setattr(
+        interview_transcription,
+        "transcribe_answer_audio",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Invalid audio must not reach transcription."
+        ),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        interview_transcription.transcribe_interview_answer(
+            interview_id,
+            SimpleNamespace(
+                file=io.BytesIO(audio_bytes),
+                content_type="audio/webm",
+                filename="answer.webm",
+            ),
+            Database(),
+            SimpleNamespace(role="candidate"),
+            None,
+        )
+
+    assert error.value.status_code == 422
 
 
 def test_stt_upload_uses_in_memory_audio_tuple(monkeypatch):

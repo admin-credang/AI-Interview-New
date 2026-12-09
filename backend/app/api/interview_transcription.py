@@ -25,6 +25,7 @@ from app.services.interview_policy import (
 )
 from app.services.transcription_service import (
     MAX_AUDIO_BYTES,
+    MIN_AUDIO_BYTES,
     audio_container,
     audio_signature_matches_suffix,
     audio_suffix,
@@ -100,6 +101,12 @@ def transcribe_interview_answer(
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Answer recording is too long",
+        )
+
+    if len(data) < MIN_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The uploaded recording is empty or incomplete",
         )
 
     suffix = audio_suffix(audio.content_type, audio.filename)

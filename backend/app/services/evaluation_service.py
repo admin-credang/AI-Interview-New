@@ -708,7 +708,7 @@ def validate_follow_up_decision(
 # EVALUATE CANDIDATE ANSWER
 # =========================================================
 
-def evaluate_answer(
+def _evaluate_answer_once(
     question: str,
     answer: str,
     difficulty: str,
@@ -1416,3 +1416,107 @@ Return ONLY the follow-up question text. No quotes, no JSON.
             )
 
     return None
+
+
+# =========================================================
+# SAFE EVALUATION (retry + fallback)
+# =========================================================
+#
+# The OpenAI call can fail for a moment (rate limit, quota,
+# network, timeout, a bad JSON reply). Before, that raised and
+# /dialogflow/chat answered 500, so the candidate's answer was
+# NOT saved and the interview got stuck.
+#
+# Now: try a few times; if OpenAI still fails, return a neutral
+# evaluation that is clearly marked "not evaluated by AI" so the
+# answer is saved and the interview moves on.
+# =========================================================
+
+EVALUATION_ATTEMPTS = int(os.getenv("EVALUATION_ATTEMPTS", "3"))
+EVALUATION_RETRY_WAIT_S = (1.5, 4.0)
+FALLBACK_SCORE = 50
+FALLBACK_SKIP_SCORE = 10
+FALLBACK_FEEDBACK = (
+    "Automatic AI evaluation was not available for this answer "
+    "(the AI service did not respond). The answer was saved - "
+    "please review it manually."
+)
+
+
+def fallback_evaluation(answer: str, reason: str = "") -> dict[str, Any]:
+    """Neutral, clearly-marked evaluation used when OpenAI is down."""
+    score = FALLBACK_SKIP_SCORE if is_skip_answer(normalize_text(answer)) else FALLBACK_SCORE
+    return {
+        "relevance": score,
+        "accuracy": score,
+        "technical_knowledge": score,
+        "completeness": score,
+        "communication": score,
+        "overall_score": score,
+        "feedback_text": FALLBACK_FEEDBACK,
+        "follow_up_required": False,
+        "follow_up_question": None,
+        "evaluation_fallback": True,
+        "evaluation_error": (reason or "")[:300],
+    }
+
+
+def evaluate_answer(
+    question: str,
+    answer: str,
+    difficulty: str,
+    knowledge_expectation: str,
+    question_type: str | None = None,
+    category: str | None = None,
+    request_id: str | None = None,
+    question_id: str | None = None,
+) -> dict[str, Any] | InterviewGuardDecision:
+    # empty question / answer is a caller mistake: keep raising
+    if not normalize_text(question):
+        raise ValueError("Interview question cannot be empty.")
+    if not normalize_text(answer):
+        raise ValueError("Candidate answer cannot be empty.")
+
+    import time
+
+    last_error: Exception | None = None
+    for attempt in range(max(1, EVALUATION_ATTEMPTS)):
+        try:
+            return _evaluate_answer_once(
+                question=question,
+                answer=answer,
+                difficulty=difficulty,
+                knowledge_expectation=knowledge_expectation,
+                question_type=question_type,
+                category=category,
+                request_id=request_id,
+                question_id=question_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - any OpenAI / parse error
+            last_error = exc
+            print(
+                f"AI evaluation attempt {attempt + 1}/{EVALUATION_ATTEMPTS} failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            # no point retrying a missing key / wrong model / bad request
+            if _is_permanent_openai_error(exc):
+                break
+            if attempt + 1 < EVALUATION_ATTEMPTS:
+                time.sleep(EVALUATION_RETRY_WAIT_S[min(attempt, len(EVALUATION_RETRY_WAIT_S) - 1)])
+
+    reason = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown"
+    print("=" * 70)
+    print("AI EVALUATION UNAVAILABLE - using fallback, interview continues")
+    print("Reason:", reason)
+    print("=" * 70)
+    return fallback_evaluation(answer, reason)
+
+
+def _is_permanent_openai_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if name in {"AuthenticationError", "PermissionDeniedError", "NotFoundError", "BadRequestError"}:
+        return True
+    if "insufficient_quota" in text or "not configured" in text:
+        return True
+    return False

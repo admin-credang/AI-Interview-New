@@ -19,9 +19,11 @@ Candidate (no login, secret token in the link):
 """
 
 import json
+import os
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlencode, urlparse
 from uuid import UUID
@@ -41,6 +43,7 @@ from app.services.email_service import send_email
 from app.services.url_config import FrontendURLConfigurationError, frontend_base_url
 
 from . import google_calendar
+from . import audio_analysis as audio_mod
 from .google_calendar import CalendarError
 from .models import TABLES, LiveGuardGoogleAccount, LiveGuardInterview
 
@@ -53,6 +56,7 @@ PLATFORM_HOSTS = {
     "teams": ("teams.microsoft.com", "teams.live.com"),
 }
 MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
 COMMAND_TTL = {"calibrate": 120, "challenge": 240}  # seconds a command stays valid
 STATE_PURPOSE = "live-guard-calendar"
 
@@ -90,6 +94,46 @@ def _hiring_user(current_user: User = Depends(get_current_user)) -> User:
     if current_user.role not in HIRING_ROLES:
         raise HTTPException(status_code=403, detail="Only interviewers and admins can use Live Interview Guard.")
     return current_user
+
+
+@router.get("/audio-analysis/status")
+def audio_analysis_status(user: User = Depends(_hiring_user)):
+    return audio_mod.check_install()
+
+
+@router.post("/audio-analysis")
+def analyze_audio(
+    audio: UploadFile = File(...),
+    segments: str = Form("[]"),
+    language: str = Form("en"),
+    user: User = Depends(_hiring_user),
+):
+    data = audio.file.read(MAX_AUDIO_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Audio is required.")
+    if len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="The audio recording is too large.")
+
+    parsed_segments = audio_mod.parse_segments(segments)
+    if not parsed_segments:
+        raise HTTPException(status_code=400, detail="Valid audio segments are required.")
+
+    suffix = Path(audio.filename or "").suffix.lower()
+    if suffix not in {".webm", ".ogg", ".mp4", ".m4a", ".wav", ".mp3"}:
+        suffix = ".webm"
+    path = audio_mod.save_upload(data, suffix)
+    try:
+        normalized_language = (language or "en").split("-", 1)[0].strip().lower()
+        return audio_mod.analyse_file(
+            path,
+            parsed_segments,
+            normalized_language or "en",
+        )
+    except audio_mod.AnalysisUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _own(db: Session, interview_id: UUID, user: User) -> LiveGuardInterview:

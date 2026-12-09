@@ -31,7 +31,16 @@ from app.models.score import Score
 from app.models.session import InterviewSession
 from app.models.session_review import SessionReview
 from app.models.user import User
+from app import features
+from app.services import identity_service
 from app.services.gaze_analysis_service import build_gaze_report
+from app.services import pdf_integrity_sections as sections
+from app.services.integrity_report_service import build_integrity
+from app.services.human_ai_service import (
+    answers_by_main_question,
+    question_verdict,
+    build_human_ai_report,
+)
 from app.services.report_service import generate_interview_report
 
 
@@ -62,6 +71,11 @@ EVENT_LABELS = {
     "candidate_left_interview_page": "Left the interview page",
     "eyes_closed": "Eyes closed for a long time",
     "tab_left": "Left the interview tab",
+    "virtual_camera": "Virtual camera app used",
+    "answer_pasted": "Text pasted into the answer box",
+    "typing_sounds": "Keyboard-like typing sounds while answering",
+    "looking_off": "Looked away for 4+ s while answering (phone / notes?)",
+    "reading": "Reading-like eye movement while answering",
 }
 
 # events that are information, not a flag
@@ -254,6 +268,12 @@ def collect_report_data(db: Session, session_id) -> dict:
                 "order": question.question_order,
                 "is_follow_up": question.parent_question_id is not None,
                 "question": question.question,
+                "category": getattr(question, "category", None),
+                "answered_at": (
+                    answer.answered_at.isoformat()
+                    if answer is not None and getattr(answer, "answered_at", None)
+                    else None
+                ),
                 "answer": answer.answer_text if answer else None,
                 "scores": score_data,
                 "overall": score_data.get("overall_score"),
@@ -326,7 +346,67 @@ def collect_report_data(db: Session, session_id) -> dict:
         ),
     }
 
+    gaze = build_gaze_report(review.gaze_metrics) if review else None
+
+    identity_row = identity_service.for_session(db, session)
+    identity = identity_service.summary_for_interviewer(
+        identity_row,
+        features.is_on(configuration, "id_verification"),
+    )
+
+    answer_items = answers_by_main_question(mains, children, answer_by_question)
+    try:
+        from app.services import ai_answer_judge
+
+        judge = ai_answer_judge.for_review(db, review, answer_items)
+    except Exception:
+        judge = None
+
+    human_ai = build_human_ai_report(
+        identity=identity,
+        events=events,
+        gaze=gaze,
+        liveness=(getattr(review, "liveness", None) if review else None),
+        judge=judge,
+        answers=answer_items,
+        camera_required=features.monitoring_policy(configuration)["enabled"],
+        voice_answers=(getattr(review, "voice_answers", None) if review else None),
+        evidence=(getattr(review, "evidence", None) if review else None),
+    )
+
+    liveness = (getattr(review, "liveness", None) or {}) if review else {}
+    voice_answers = (getattr(review, "voice_answers", None) or {}) if review else {}
+    level = getattr(configuration, "knowledge_expectation", None) if configuration else None
+
+    integrity = build_integrity(
+        qa=qa,
+        gaze=gaze,
+        flag=human_ai,
+        events=events,
+        evidence=(getattr(review, "evidence", None) if review else None),
+        voice_answers=voice_answers,
+        liveness=liveness,
+        identity=identity,
+        started_at=started_at,
+        level=level,
+        overall_score=_num(report.overall_score),
+    )
+
     return {
+        "integrity": integrity,
+        "level": level,
+        "evidence": [
+            e for e in ((getattr(review, "evidence", None) or []) if review else [])
+            if isinstance(e, dict) and e.get("image")
+        ],
+        "identity": identity,
+        # raw photos for the PDF only (never sent as JSON)
+        "identity_photos": (
+            {"id": identity_row.id_image, "selfie": identity_row.selfie_image}
+            if identity_row is not None
+            else None
+        ),
+        "human_ai": human_ai,
         "candidate_name": candidate_name or "Unavailable",
         "candidate_email": candidate_email or "Unavailable",
         "interview_title": interview.title if interview else "Interview",
@@ -343,7 +423,7 @@ def collect_report_data(db: Session, session_id) -> dict:
         "competencies": competencies,
         "qa": qa,
         "events": events,
-        "gaze": build_gaze_report(review.gaze_metrics) if review else None,
+        "gaze": gaze,
         "terminated_reason": review.termination_reason if review else None,
         "decision": decision,
         "canonical": canonical,
@@ -592,14 +672,18 @@ def _report_section(title, styles):
     return Paragraph(escape(title), styles["h2"])
 
 
-def _gaze_story(gaze: dict, st: dict) -> list:
+def _gaze_story(gaze: dict, st: dict, human_ai: dict | None = None) -> list:
     """
     "Eye Movement Detection (AI-Assisted Answer Check)".
-    Interviewer PDF only. Returns [] when nothing was measured.
+    Interviewer PDF only. The Human / AI flag (face, voice, answers) is
+    shown INSIDE this section, and every question row says Human / AI.
+    Returns [] when nothing was measured.
     """
 
-    if not gaze:
+    if not gaze and not human_ai:
         return []
+
+    gaze = gaze or {}
 
     base = getSampleStyleSheet()
 
@@ -637,16 +721,20 @@ def _gaze_story(gaze: dict, st: dict) -> list:
 
     story = [Spacer(1, 10), banner, Spacer(1, 6)]
 
+    # ---- Human / AI flag (inside this section) ----
+    story += _human_ai_block(human_ai, cell, head)
+
     summary = gaze.get("summary")
 
     if not summary:
         story.append(
             Paragraph(
-                "Not enough answer time to assess "
-                "(every answer was shorter than 3 seconds).",
+                "Eye movement: not enough answer time to assess "
+                "(no answer longer than 3 seconds, or the camera was off).",
                 st["small"],
             )
         )
+        story += _answer_flag_table(human_ai, cell, head)
         return story
 
     def level_color(label):
@@ -716,12 +804,17 @@ def _gaze_story(gaze: dict, st: dict) -> list:
         Paragraph("Reading pattern", head),
         Paragraph("Observation", head),
         Paragraph("AI risk", head),
+        Paragraph("Human / AI", head),
     ]]
 
     risk_styles = []
 
     for index, q in enumerate(gaze["questions"], start=1):
         assessed = q["assessed"]
+        who, who_color, _why = _row_human_ai(human_ai, q.get("question"), q)
+        risk_styles.append(
+            ("BACKGROUND", (6, index), (6, index), who_color)
+        )
 
         rows.append([
             Paragraph(f"<b>Q{q['question']}</b>", cell),
@@ -739,6 +832,10 @@ def _gaze_story(gaze: dict, st: dict) -> list:
                     "gz_risk", parent=head, alignment=1,
                 ) if assessed else cell,
             ),
+            Paragraph(
+                f"<b>{who}</b>",
+                ParagraphStyle("gz_who", parent=head, alignment=1),
+            ),
         ])
 
         if assessed:
@@ -749,7 +846,7 @@ def _gaze_story(gaze: dict, st: dict) -> list:
 
     q_table = Table(
         rows,
-        colWidths=[10 * mm, 20 * mm, 22 * mm, 22 * mm, 80 * mm, 20 * mm],
+        colWidths=[10 * mm, 18 * mm, 20 * mm, 20 * mm, 66 * mm, 20 * mm, 20 * mm],
         repeatRows=1,
     )
     q_table.setStyle(
@@ -777,6 +874,332 @@ def _gaze_story(gaze: dict, st: dict) -> list:
     ]
 
     return story
+
+
+# =========================================================
+# HUMAN / AI FLAG + ID CARD CHECK  (interviewer PDF)
+# =========================================================
+
+_VERDICT_COLOR = {
+    "HUMAN": colors.HexColor("#16A34A"),
+    "REVIEW": colors.HexColor("#D97706"),
+    "AI_SUSPECTED": colors.HexColor("#DC2626"),
+}
+
+def _hex(color) -> str:
+    return color.hexval().replace("0x", "#")
+
+
+_WHO_COLOR = {
+    "Human": colors.HexColor("#16A34A"),
+    "Check": colors.HexColor("#D97706"),
+    "AI": colors.HexColor("#DC2626"),
+    "-": colors.HexColor("#6B6785"),
+}
+
+
+def _row_human_ai(flag: dict | None, number, gaze_row: dict | None = None):
+    """(label, color, why) for one question - see question_verdict."""
+
+    label, why = question_verdict(flag, number, gaze_row)
+    return label, _WHO_COLOR[label], why
+
+
+def _human_ai_block(flag: dict | None, cell, head) -> list:
+    """Verdict bar + one line per check (face, voice, answers)."""
+
+    if not flag:
+        return []
+
+    color = _VERDICT_COLOR.get(flag.get("verdict"), INK)
+    bar = Table(
+        [[
+            Paragraph(
+                f"HUMAN / AI FLAG: <b>{escape((flag.get('label') or '-').upper())}</b>",
+                ParagraphStyle("ha_bar", parent=head, fontSize=10.5, leading=13),
+            ),
+            Paragraph(
+                f"AI-signal score <b>{int(flag.get('ai_score') or 0)}</b>/100",
+                ParagraphStyle("ha_bar_r", parent=head, alignment=TA_RIGHT),
+            ),
+        ]],
+        colWidths=[124 * mm, 50 * mm],
+    )
+    bar.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), color),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+
+    rows = [[
+        Paragraph("Is it a human?", head),
+        Paragraph("Result", head),
+        Paragraph("What was seen", head),
+    ]]
+    styles = [
+        ("BACKGROUND", (0, 0), (-1, 0), GAZE_PINK),
+        ("GRID", (0, 0), (-1, -1), 0.4, LINE),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]
+    result_color = {"ok": "#16A34A", "warn": "#D97706", "bad": "#DC2626",
+                    "na": "#6B6785"}
+    for check in flag.get("checks") or []:
+        rows.append([
+            Paragraph(f"<b>{escape(check.get('title') or '')}</b>", cell),
+            Paragraph(
+                f"<font color='{result_color.get(check.get('status'), '#6B6785')}'>"
+                f"<b>{escape(check.get('result') or '-')}</b></font>",
+                cell,
+            ),
+            Paragraph(escape(check.get("detail") or ""), cell),
+        ])
+
+    try:
+        table = Table(rows, colWidths=[44 * mm, 16 * mm, 114 * mm],
+                      repeatRows=1, splitInRow=1)
+    except TypeError:  # older ReportLab
+        table = Table(rows, colWidths=[44 * mm, 16 * mm, 114 * mm], repeatRows=1)
+    table.setStyle(TableStyle(styles))
+
+    return [
+        bar,
+        Spacer(1, 3),
+        Paragraph(escape(flag.get("headline") or ""), cell),
+        Spacer(1, 4),
+        table,
+        Spacer(1, 8),
+    ]
+
+
+def _answer_flag_table(flag: dict | None, cell, head) -> list:
+    """Per-question Human / AI when there is no eye-movement table."""
+
+    if not flag or not flag.get("answers"):
+        return []
+
+    numbers = sorted({a.get("question") for a in flag["answers"]
+                      if a.get("question") is not None})
+    rows = [[Paragraph("#", head), Paragraph("Answer check", head),
+             Paragraph("Human / AI", head)]]
+    styles = [
+        ("BACKGROUND", (0, 0), (-1, 0), GAZE_PINK),
+        ("GRID", (0, 0), (-1, -1), 0.4, LINE),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]
+    for index, number in enumerate(numbers, start=1):
+        who, color, why = _row_human_ai(flag, number)
+        entries = [a for a in flag["answers"] if a.get("question") == number]
+        reasons = sorted({r for a in entries for r in a.get("reasons") or []})
+        text = why or ("Sounds like the candidate's own words"
+                       if who == "Human" else "Too short to judge")
+        if reasons and who != "Human":
+            text += f" ({', '.join(reasons)})"
+        rows.append([
+            Paragraph(f"<b>Q{number}</b>", cell),
+            Paragraph(escape(text), cell),
+            Paragraph(f"<b>{who}</b>",
+                      ParagraphStyle("ha_who", parent=head, alignment=1)),
+        ])
+        styles.append(("BACKGROUND", (2, index), (2, index), color))
+
+    table = Table(rows, colWidths=[12 * mm, 140 * mm, 22 * mm], repeatRows=1)
+    table.setStyle(TableStyle(styles))
+    return [Spacer(1, 4), table]
+
+
+# =========================================================
+# SNAPSHOT EVIDENCE (phone / extra person)
+# =========================================================
+
+def _evidence_story(items, st: dict, started_at=None) -> list:
+    """Proof photos taken automatically (phone, looking down / away,
+    reading-like eyes, extra person) - with question and time."""
+
+    from app.services.integrity_report_service import SNAPSHOT_LABELS, _dt, _rel, mmss
+
+    items = [e for e in (items or []) if isinstance(e, dict) and e.get("image")]
+    if not items:
+        return []
+    items.sort(key=lambda e: str(e.get("at") or ""))
+    start = _dt(started_at)
+
+    import base64
+
+    from reportlab.platypus import Image as RLImage
+
+    base = getSampleStyleSheet()
+    cap = ParagraphStyle("ev_cap", parent=base["Normal"], fontSize=7.5,
+                         leading=9.5, textColor=MUTED, alignment=1)
+
+    cells = []
+    for e in items[:20]:
+        try:
+            raw = base64.b64decode(e["image"].split(",", 1)[-1])
+            img = RLImage(BytesIO(raw))
+            ratio = img.imageHeight / float(img.imageWidth or 1)
+            img.drawWidth = 40 * mm
+            img.drawHeight = 40 * mm * ratio
+        except Exception:
+            continue
+        label = SNAPSHOT_LABELS.get(e.get("type")) or EVENT_LABELS.get(
+            e.get("type"), str(e.get("type") or ""))
+        rel = _rel(e.get("at"), start)
+        when = mmss(rel) if rel is not None else _short_time(e.get("at"))
+        q = f"Q{e['question']} · " if e.get("question") else ""
+        cells.append([img, Paragraph(
+            f"<b>{escape(label)}</b><br/>{escape(q + when)}", cap)])
+
+    if not cells:
+        return []
+
+    rows = []
+    for i in range(0, len(cells), 4):
+        chunk = cells[i:i + 4] + [["", ""]] * (4 - len(cells[i:i + 4]))
+        rows.append([c[0] for c in chunk])
+        rows.append([c[1] for c in chunk])
+
+    table = Table(rows, colWidths=[43.5 * mm] * 4)
+    table.setStyle(TableStyle([
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+
+    return [
+        Paragraph("Evidence snapshots (proof photos)", st["h2"]),
+        Paragraph(
+            "Taken automatically while the candidate answered: phone in view, "
+            "looking down / away for a long time, reading-like eye movement, "
+            "extra person. Time = minutes:seconds from the start.",
+            st["small"],
+        ),
+        table,
+        Spacer(1, 6),
+    ]
+
+
+def _short_time(value) -> str:
+    try:
+        return datetime.fromisoformat(str(value)).strftime("%H:%M:%S")
+    except Exception:
+        return ""
+
+
+# =========================================================
+# ID CARD VERIFICATION  (its own section of the report)
+# =========================================================
+
+_ID_COLOR = {
+    "verified": colors.HexColor("#16A34A"),
+    "review": colors.HexColor("#D97706"),
+    "mismatch": colors.HexColor("#DC2626"),
+    "failed": colors.HexColor("#DC2626"),
+    "missing": colors.HexColor("#6B6785"),
+}
+
+
+def _identity_story(identity: dict | None, photos: dict | None, st: dict) -> list:
+    if not identity or (
+        identity.get("status") == "missing" and not identity.get("required")
+    ):
+        return []
+
+    base = getSampleStyleSheet()
+    cell = ParagraphStyle("id_cell", parent=base["Normal"], fontSize=9,
+                          leading=12, textColor=INK)
+    label_style = ParagraphStyle("id_label", parent=cell, textColor=MUTED)
+    color = _ID_COLOR.get(identity.get("status"), INK)
+
+    rows = [
+        ["Result", f"<font color='{_hex(color)}'><b>"
+                   f"{escape(identity.get('label') or '-')}</b></font>"],
+        ["Steps", "1. Live photo of the candidate &nbsp; 2. ID proof shown to "
+                  "the camera &nbsp; -> both compared"],
+    ]
+    if identity.get("document_type"):
+        rows.append(["ID proof", escape(identity["document_type"])])
+    if identity.get("name_on_card"):
+        rows.append(["Name on ID", escape(identity["name_on_card"])])
+    if identity.get("checked_by") == "ai" and identity.get("face_match"):
+        rows.append([
+            "Same person?",
+            escape(
+                f"{identity['face_match'].replace('_', ' ')} "
+                f"({identity.get('face_match_confidence') or 0}% sure)"
+            ),
+        ])
+    if identity.get("selfie_looks_live") is False:
+        rows.append(["Live photo", "<font color='#DC2626'><b>May not be a "
+                                   "live person</b></font>"])
+    if identity.get("attempts"):
+        rows.append(["Attempts", str(identity["attempts"])])
+    reasons = identity.get("reasons") or []
+    if reasons:
+        rows.append(["Details", escape(" ".join(reasons))])
+
+    table = Table(
+        [[Paragraph(k, label_style), Paragraph(v, cell)] for k, v in rows],
+        colWidths=[34 * mm, 140 * mm],
+    )
+    table.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, -1), 0.4, LINE),
+        ("LINEABOVE", (0, 0), (-1, 0), 2.5, color),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+
+    story = [Paragraph("ID card verification", st["h2"]), table]
+
+    photo_table = _identity_photos(photos)
+    if photo_table is not None:
+        story += [Spacer(1, 6), photo_table]
+
+    return story + [Spacer(1, 6)]
+
+
+def _identity_photos(images: dict | None):
+    """ID card + live photo side by side, when they are in the data."""
+
+    images = images or {}
+    id_bytes, selfie_bytes = images.get("id"), images.get("selfie")
+
+    if not (id_bytes and selfie_bytes):
+        return None
+
+    try:
+        from reportlab.platypus import Image as RLImage
+
+        def pic(data):
+            img = RLImage(BytesIO(data))
+            ratio = img.imageHeight / float(img.imageWidth or 1)
+            img.drawWidth = 70 * mm
+            img.drawHeight = min(50 * mm, 70 * mm * ratio)
+            img.drawWidth = img.drawHeight / ratio if ratio else 70 * mm
+            return img
+
+        base = getSampleStyleSheet()
+        cap = ParagraphStyle("ha_cap", parent=base["Normal"], fontSize=8,
+                             textColor=MUTED, alignment=1)
+        table = Table(
+            [[pic(selfie_bytes), pic(id_bytes)],
+             [Paragraph("Live photo", cap), Paragraph("ID proof", cap)]],
+            colWidths=[87 * mm, 87 * mm],
+        )
+        table.setStyle(TableStyle([
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        return table
+    except Exception as exc:
+        print(f"ID photos skipped in PDF: {exc}")
+        return None
 
 
 # =========================================================
@@ -808,6 +1231,21 @@ IMPROVE_TIPS = {
         "Avoid drifting to nearby topics; keep each answer on the question.",
     ),
 }
+
+
+def _clip(text, limit: int) -> str:
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "… (shortened - full text in the app)"
+
+
+def _level_text(value) -> str:
+    from app.services.integrity_report_service import LEVEL_ALIASES, LEVELS
+
+    key = str(value or "").strip().lower()
+    key = LEVEL_ALIASES.get(key, key)
+    return LEVELS[key][0] if key in LEVELS else str(value).replace("_", " ").title()
 
 
 def _fmt_score(value) -> str:
@@ -962,6 +1400,10 @@ def build_report_pdf(data: dict) -> bytes:
         [
             [para("Candidate", cell_label), para(data.get("candidate_name") or "Unavailable")],
             [para("Email", cell_label), para(data.get("candidate_email") or "Unavailable")],
+            *(
+                [[para("Level", cell_label), para(_level_text(data.get("level")))]]
+                if data.get("level") else []
+            ),
             [para("Started", cell_label), para(_fmt_started(data.get("started_at")))],
             [para("Duration", cell_label), para(data.get("duration") or "-")],
             [para("Status", cell_label), para(status)],
@@ -998,6 +1440,11 @@ def build_report_pdf(data: dict) -> bytes:
             ),
         ]
 
+    # ---------- final review status (integrity) ----------
+
+    integrity = data.get("integrity")
+    story += sections.final_status_story(integrity)
+
     # ---------- skill scores ----------
 
     story.append(Paragraph("Skill scores", st["h2"]))
@@ -1022,6 +1469,10 @@ def build_report_pdf(data: dict) -> bytes:
     )
     story.append(skill_table)
 
+    # ---------- marks by question / category / level ----------
+
+    story += sections.marks_story(integrity, st)
+
     # ---------- strengths / improve ----------
 
     for title, items in (
@@ -1033,14 +1484,24 @@ def build_report_pdf(data: dict) -> bytes:
             continue
         story += [Paragraph(title, st["h2"]), bullets(items)]
 
-    # ---------- monitoring + eye movement (page 2) ----------
+    # ---------- human / AI + ID check, monitoring, eye movement (page 2) ----------
 
+    story += [PageBreak()]
+    story += _identity_story(
+        data.get("identity"), data.get("identity_photos"), st
+    )
     story += [
-        PageBreak(),
         Paragraph("Monitoring summary (face / eye detection)", st["h2"]),
-        bullets(_monitoring_lines(data)),
+        bullets(sections.monitoring_lines(integrity, _monitoring_lines(data))),
     ]
-    story += _gaze_story(data.get("gaze"), st)
+    if integrity:
+        story += sections.answer_check_story(data, st)
+        story += sections.pattern_story(integrity, st)
+        story += sections.timeline_story(integrity, st)
+        story += _evidence_story(data.get("evidence"), st, data.get("started_at"))
+    else:
+        story += _evidence_story(data.get("evidence"), st)
+        story += _gaze_story(data.get("gaze"), st, data.get("human_ai"))
 
     # ---------- question-by-question feedback ----------
 
@@ -1066,12 +1527,17 @@ def build_report_pdf(data: dict) -> bytes:
         )
         story.append(
             Paragraph(
-                f"{label}: {escape(str(item.get('question') or 'Question unavailable'))}"
+                f"{label}: {escape(_clip(item.get('question') or 'Question unavailable', 700))}"
                 f"{score_tag}",
                 question_style,
             )
         )
-        lines = [f"Answer: {' '.join(str(item['answer']).split())}"]
+        # a very long answer is shortened in the PDF (a paragraph taller
+        # than a page cannot be laid out); the full text is in the app
+        lines = [f"Answer: {_clip(' '.join(str(item['answer']).split()), 3500)}"]
+        extra_line = sections.qa_extra_line(item)
+        if extra_line:
+            lines.append(extra_line)
         feedback = " ".join(str(item.get("feedback") or "").split())
         if feedback:
             lines.append(f"Feedback: {feedback}")

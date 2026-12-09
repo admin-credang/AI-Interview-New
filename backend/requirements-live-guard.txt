@@ -1,0 +1,4 @@
+faster-whisper
+av
+librosa
+soundfile

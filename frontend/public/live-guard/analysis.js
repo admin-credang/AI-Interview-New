@@ -201,15 +201,32 @@
   const UNCAPTURED = "(Question not captured: audio / network problem, or the interviewer's voice was not recognised)";
   const uncapturedLabel = (topic) => topic ? `(Question not captured - the answer is about: ${topic})` : UNCAPTURED;
   const DEFSUBJ = /^(?:(?:so|and|okay|ok|well|then|now)[,\s]+)*([a-z][a-z0-9+\-' ]{1,36}?)\s+(?:is|are|means|refers to|stands for)\b/i;
+  function trimQuestionTail(text) {
+    const parts = String(text || "").trim().match(/[^.?!]+[.?!]*/g) || [];
+    let cut = parts.length, sawQ = false;
+    for (let i = parts.length - 1; i > 0; i--) {
+      const p = parts[i].trim(), n = wc(p);
+      if (n <= 4 && /\?$/.test(p)) { sawQ = true; cut = i; continue; }
+      if (n <= 3 && (sawQ || i === parts.length - 1) && i + 1 < parts.length + 1 && sawQ) { cut = i; continue; }
+      if (n <= 3 && !sawQ && i === parts.length - 1 && /\?$/.test(parts[i - 1].trim()) && wc(parts[i - 1]) <= 4) { cut = i; continue; }
+      break;
+    }
+    const kept = parts.slice(0, cut).join("").trim();
+    return wc(kept) >= 6 ? kept : String(text || "").trim();
+  }
   function topicScores(text) { // { id: {name, hits} } from the offline knowledge bank (concept hits only)
     const KN = root.Knowledge; if (!KN || !KN.topics) return {};
     const a = KN.norm(text), out = {};
-    for (const t of KN.topics) { const h = t.concepts.filter(([, re]) => re.test(a)).length; if (h) out[t.id] = { name: t.name, hits: h }; }
+    for (const t of KN.topics) {
+      const h = t.concepts.filter(([, re]) => re.test(a)).length; if (h) out[t.id] = { name: t.name, hits: h, named: t.q.test(a) };
+    }
     return out;
   }
-  function bestTopic(text, min) {
+  function bestTopic(text, min, preferNamed) {
     const sc = topicScores(text); let best = null;
-    for (const id in sc) if (sc[id].hits >= (min || 2) && (!best || sc[id].hits > best.hits)) best = { id, name: sc[id].name, hits: sc[id].hits };
+    // v53: among topics with enough concept hits, the one the answer NAMES wins ("list ... dictionary" -> list vs dictionary, not tuple)
+    const rank = (x) => x.hits + (preferNamed && x.named ? 2 : 0);
+    for (const id in sc) if (sc[id].hits >= (min || 2) && (!best || rank(sc[id]) > rank(best))) best = { id, name: sc[id].name, hits: sc[id].hits, named: sc[id].named };
     return best;
   }
   // "machine learning is a branch ..." -> the topic being DEFINED by this sentence (null when the sentence does not start with "<subject> is ...")
@@ -223,7 +240,13 @@
   /** answer text -> [{ text, topic }] ; one entry when nothing suggests more than one question was answered */
   function splitUnasked(answer) {
     const t = String(answer || "").replace(/\s+/g, " ").trim();
-    const sents = (t.match(/[^.?!]+(?:[.?!]+|$)/g) || []).map((x) => x.trim()).filter(Boolean);
+    // v58: an interviewer question heard INSIDE the candidate's answer ("... values values What is machine learning? Machine learning is ...")
+    // is cut out as its own sentence, so the next answer can start there (Janaji: 7 questions asked, only 4 in the report)
+    const sents = [];
+    for (const raw of (t.match(/[^.?!]+(?:[.?!]+|$)/g) || []).map((x) => x.trim()).filter(Boolean)) {
+      const m = raw.match(/^(.{3,}?)\s+((?:what|how|why|explain|define|tell me|can you|could you)\b[^.?!]{2,70}\?)$/i);
+      if (m && wc(m[1]) <= 12) { sents.push(m[1].replace(/[,\s]+$/, "") + "."); sents.push(m[2]); } else sents.push(raw);
+    }
     const whole = () => { const b = bestTopic(t, 2); return [{ text: t, topic: b ? b.name : "" }]; };
     if (sents.length < 2 || !root.Knowledge) return whole();
     const segs = [];
@@ -234,24 +257,33 @@
       if (cur) {
         const curTop = bestTopic(cur.text, 2);
         if (isClarifyRequest(sn) && wc(cur.text) >= 8 && !isClarifyRequest(cur.text)) why = "req";   // "can you repeat the question?" after an answer: a NEW question was just asked
+        else if (wc(cur.text) >= 8 && /\?\s*$/.test(sn) && wc(sn) <= 10 && ASKISH.test(sn)) why = "ask";      // v58: "What is machine learning?" heard in the middle of the answer
+        else if (cur.why === "ask" && wc(cur.text) <= 10) why = "";                                         // the answer right after that question stays with it
         else if (def && curTop && def.id !== curTop.id && curTop.hits >= 2) why = "def";            // "Machine learning is ..." while the answer was about data science
         else {
           const own = bestTopic(sn, 3);
           if (own && curTop && curTop.hits >= 3 && own.id !== curTop.id && (topicScores(sn)[curTop.id]?.hits || 0) < own.hits) why = "topic"; // a clearly different topic
         }
       }
-      if (!cur || why) { cur = { text: sn, why, def: def ? def.name : "" }; segs.push(cur); } else { cur.text += " " + sn; if (!cur.def && def && !bestTopic(cur.text, 3)) cur.def = def.name; }
+      if (!why && cur && wc(cur.text) >= 15) { // v58: the sentence NAMES a different topic and talks about it ("set the dictionary. It does not allow duplicate values")
+        const KN = root.Knowledge, curTop = bestTopic(cur.text, 2), ns = KN.norm(sn);
+        const named = KN.topics.find((x) => x.q.test(ns) && (!curTop || x.id !== curTop.id) && !x.q.test(KN.norm(cur.text)));
+        const idx = sents.indexOf(sn), look = KN.norm([sn, sents[idx + 1] || ""].join(" "));
+        if (named && (named.concepts.some(([, re]) => re.test(look)) || /\b(duplicates?|unique|key|values?|ordered|unordered|mutable|immutable|index)\b/.test(look)) && wc(sn) <= 12) { why = "named"; var namedTopic = named.name; }
+      }
+      if (!cur || why) { cur = { text: sn, why, def: def ? def.name : (why === "named" ? namedTopic : "") }; if (why === "ask") cur.ask = sn; segs.push(cur); } else { cur.text += " " + sn; if (!cur.def && def && !bestTopic(cur.text, 3)) cur.def = def.name; }
     }
     // a segment that is ONLY a request / filler ("okay sir.") belongs to the neighbouring answer, never a question of its own
     const out = [];
     for (const sg of segs) {
       const b = bestTopic(sg.text, 2), only = !b && !sg.def && wc(sg.text) < 8;
+      if (sg.ask) { const body = sg.text.slice(sg.ask.length).trim(); const bb = bestTopic(body || sg.ask, 1); out.push({ text: body, why: "ask", ask: sg.ask, topic: sg.def || (bb ? bb.name : "") }); continue; }
       if (only && out.length) out[out.length - 1].text += " " + sg.text; else out.push({ text: sg.text, why: sg.why, topic: sg.def || (b ? b.name : "") });
     }
     // a weak "different topic" cut next to a segment about the SAME topic is one answer (a wrong cut inside one answer is worse than no cut)
     const merged = [];
     for (const sg of out) { const l = merged[merged.length - 1]; if (l && sg.why === "topic" && l.topic && l.topic === sg.topic) l.text += " " + sg.text; else merged.push(sg); }
-    return merged.map((x) => ({ text: x.text, topic: x.topic }));
+    return merged.filter((x) => x.text || x.ask).map((x) => (x.ask ? { text: x.text, topic: x.topic, ask: x.ask } : { text: x.text, topic: x.topic }));
   }
 
   // Pure, deterministic parser. Feed it (role, text) in order; it keeps qa[].
@@ -486,6 +518,8 @@
     // 4. answer without echo; a question that does not fit its own answer is corrected from what was really heard
     list.forEach((it) => {
       const cleaned = stripEchoPrefix(it.answer, it.question); if (cleaned !== it.answer.trim()) { it.answer = cleaned; changes++; }
+      // v53: half-heard question fragments at the END of an answer ("... keys must be unique. What is? What is? Seria, click up.") are the next question, not the answer
+      { const t = trimQuestionTail(it.answer); if (t !== it.answer.trim()) { it.answer = t; changes++; } }
       if (!it.answer.trim() || isNonAnswer(it.answer)) return;
       // v50: a question that names nothing ("What's that?", "What is this?") is never shown as if it were a real question
       if (!it.uncaptured && !it.follow && !qTopicIds(it.question).length && isVagueQ(it.question)) {
@@ -495,7 +529,7 @@
         else { it.heard = (it.heard || []).concat(it.question); it.question = `(Question not captured clearly - audio / network problem? heard as "${was}"` + (arr.length ? ` - the answer mentions: ${arr.slice(0, 2).map((x) => x.name).join(", ")}` : "") + ")"; note(it, "the interviewer's question was not recognised clearly"); }
         return;
       }
-      const at = bestTopic(it.answer, 2); if (!at) return;
+      const at = bestTopic(it.answer, 2, true); if (!at) return; // v53: infer the question from the topic the answer names
       if (it.uncaptured) { it.question = inferQuestion(topicById(at.id)); note(it, "inferred from the answer: the interviewer's voice was not captured"); return; }
       const ids = qTopicIds(it.question);
       if (!ids.length && at.hits >= 3 && (isFragment(it.question) || !askShaped(it.question))) { it.question = inferQuestion(topicById(at.id)); note(it, "inferred from the answer: the question was heard unclearly"); return; }
@@ -586,6 +620,7 @@
             if (tp) current.question = current.question.replace(/[?.!,\s]+$/, "") + " " + tp.name.toLowerCase() + "? [topic completed from the answer]";
           }
           if (current.uncaptured) resplit(at); // v35: several answers with no captured question -> Q1, Q2, Q3 by topic
+          else splitCaptured(at); // v58: a captured question whose answer also holds the next question(s) that the microphone missed
           hooks?.onChange?.();
         }
       }
@@ -599,6 +634,28 @@
       for (let k = 1; k < segs.length; k++) {
         main += 1; seq += 1;
         const n = { seq, mainNo: main, follow: false, label: `Q${main}`, question: uncapturedLabel(segs[k].topic), answer: segs[k].text, startedAt: at, qAt: at, lastAnswerAt: at, uncaptured: true, groupSeq: group };
+        qa.push(n); current = n;
+      }
+    }
+    // v58: the interviewer's next questions were not captured, so their answers were added to THIS answer. Cut them off only when it is clear:
+    // an interviewer question heard inside the answer ("What is machine learning?"), or the first part answers THIS question's topic
+    // and the later parts name other topics.
+    function splitCaptured(at) {
+      const it = current; if (!it || it.follow || !it.answer || wc(it.answer) < 30) return;
+      const segs = splitUnasked(it.answer); if (segs.length < 2) return;
+      const qt = bestTopic(it.question, 1), KN = root.Knowledge;
+      const qTop = qt ? qt.name : (KN && KN.topics ? (KN.topics.find((x) => x.q.test(KN.norm(it.question))) || {}).name : "");
+      const firstOk = qTop && segs[0].topic === qTop;
+      const later = segs.slice(1);
+      if (!later.some((g) => g.ask) && !(firstOk && later.every((g) => g.topic && g.topic !== qTop))) return;
+      if (wc(segs[0].text) < 5) return;
+      it.answer = segs[0].text;
+      const group = it.groupSeq || it.seq; it.groupSeq = group;
+      for (const g of later) {
+        main += 1; seq += 1;
+        const ask = g.ask ? g.ask.replace(/\s+/g, " ").trim() : "", tw = g.topic ? g.topic.toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2) : [];
+        const q = ask ? (g.topic && !tw.some((w) => ask.toLowerCase().includes(w)) ? `(Heard unclearly: "${ask}" - the answer is about: ${g.topic})` : ask + " [heard in the candidate's audio]") : uncapturedLabel(g.topic);
+        const n = { seq, mainNo: main, follow: false, label: `Q${main}`, question: q, answer: g.text, startedAt: at, qAt: at, lastAnswerAt: at, uncaptured: !g.ask, groupSeq: group };
         qa.push(n); current = n;
       }
     }
@@ -725,6 +782,7 @@
   // ------------------------------------------------------------------ v48: QUESTION CATEGORY (what area the question belongs to)
   // Decided from the QUESTION text first (most specific area wins); if the question text is garbled / missing, from what the ANSWER talks about.
   const CATS = [
+    ["Concurrency & performance", /\b(concurren\w*|parallel\w*|multi.?thread\w*|multi.?process\w*|asyncio|async|threads?|gil)\b/i],
     ["Memory management", /\b(memory|garbage|heap|stack|reference count\w*|allocation|leak)\b/i],
     ["Error & exception handling", /\b(errors?|exceptions?|try|except|finally|raise|debug\w*|handle|handling)\b/i],
     ["Data types & structures", /\b(mutable|immutable|tuples?|lists?|dict\w*|sets?|arrays?|strings?|integers?|data ?types?|data ?structures?|stack|queue)\b/i],
@@ -761,7 +819,9 @@
     let coherence = 0;
     if (n) {
       const bg = {}; let dup = 0;
-      for (let i = 0; i < toks.length - 1; i++) { const b = toks[i] + " " + toks[i + 1]; bg[b] = (bg[b] || 0) + 1; if (bg[b] > 1) dup++; }
+      // v64: only a CLOSE repeat (within 8 words: "you you can you you", "I think that I think that") is garble; a clean, parallel answer
+      // ("I use it to store ... I use it to remove ...") repeats phrases far apart and was wrongly called garbled (Correct -> Partially correct)
+      for (let i = 0; i < toks.length - 1; i++) { const b = toks[i] + " " + toks[i + 1]; if (bg[b] != null && i - bg[b] <= 8) dup++; bg[b] = i; }
       const stopShare = toks.length ? toks.filter((t) => STOP.has(t)).length / toks.length : 0;
       const uniq = toks.length ? new Set(toks).size / toks.length : 1;
       coherence = 100 - 100 * Math.min(1, (dup / Math.max(1, toks.length)) * 4) - (stopShare > 0.62 ? 25 : 0) - (n > 30 && uniq < 0.45 ? 20 : 0);
@@ -789,6 +849,10 @@
       const k = kn.coverage * 100, garbled = coherence < 40;
       const cueQ = kn.inferred;                                                   // question text missing / cut: judged on the topic the answer talks about
       if (cueQ) relevance = Math.max(relevance, Math.round(30 + 50 * kn.coverage));
+      // v53: the knowledge bank matched the answer to THIS question's topic: it is on-topic, so relevance follows how much of it was covered
+      // (before: a correct 20-word definition without 'tech' words was capped at relevance 22 - Janani 27 Q3/Q4)
+      if (!cueQ && !garbled) relevance = Math.max(relevance, kn.verdict === "Correct" ? Math.round(70 + 25 * kn.coverage) : kn.verdict === "Partially correct" ? Math.round(50 + 30 * kn.coverage) : relevance);
+      else if (cueQ && kn.verdict !== "Incorrect") relevance = Math.max(relevance, Math.round(45 + 40 * kn.coverage));
       let acc = Math.round(0.2 * accuracy + 0.8 * k) - 15 * kn.wrong.length;
       if (kn.verdict === "Correct") acc = Math.max(acc, 72); else if (kn.verdict === "Partially correct") acc = cl(acc, 38, 70); else acc = Math.min(acc, 35);
       if (garbled && kn.verdict === "Correct") { kn.verdict = "Partially correct"; acc = Math.min(acc, 68); }
@@ -884,10 +948,11 @@
     });
     const overall = mainScores.length ? Math.round(mainScores.reduce((a, b) => a + b, 0) / mainScores.length * 100) / 100 : 0;
     const sorted = [...skills].sort((a, b) => b.score - a.score);
-    const strong = sorted.filter((s) => s.score >= 60);
+    const strong = sorted.filter((s) => s.score >= 70); // v53: 61/100 is fair, not strong
     const strengths = (strong.length ? strong : sorted.slice(0, 1)).map((s) => (strong.length ? `${s.name} is strong (${s.score}/100).` : `Best area: ${s.name} (${s.score}/100).`));
     const weak = [...skills].filter((s) => s.score < 60).sort((a, b) => a.score - b.score);
-    const areas = weak.map((s) => `${s.name} needs work (${s.score}/100).`);
+    const fair = [...skills].filter((s) => s.score >= 60 && s.score < 70);
+    const areas = weak.map((s) => `${s.name} needs work (${s.score}/100).`).concat(fair.map((s) => `${s.name} is fair (${s.score}/100) - can be stronger.`));
     const how = weak.flatMap((s) => TIPS[s.name].map((t) => `${s.name}: ${t}`));
     // v48: category-wise marks (every question belongs to one category; marks = average of its questions)
     const byCat = {};

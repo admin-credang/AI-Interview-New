@@ -25,6 +25,11 @@ class GmailOAuthTests(unittest.TestCase):
                 "INV-PROD-1234",
                 {"VERCEL": "1", "VERCEL_ENV": "production"},
             ),
+            (
+                "https://ai-interview-version-b.vercel.app",
+                "INV-DEPLOY-1234",
+                {"ENVIRONMENT": "production"},
+            ),
         )
 
         for base_url, code, deployment_env in configurations:

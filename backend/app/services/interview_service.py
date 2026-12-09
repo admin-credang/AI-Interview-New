@@ -171,6 +171,7 @@ def get_current_question(
 def move_to_next_question(
     db: Session,
     session_id: UUID,
+    interview_session: InterviewSession | None = None,
 ) -> Optional[Question]:
     """
     Move the interview pointer to the next MAIN question.
@@ -189,18 +190,24 @@ def move_to_next_question(
     # Find session
     # -----------------------------------------------------
 
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id
+    session = interview_session
+    if session is None:
+        session = (
+            db.query(InterviewSession)
+            .filter(
+                InterviewSession.id == session_id
+            )
+            .first()
         )
-        .first()
-    )
 
     if session is None:
 
         raise ValueError(
             "Interview session not found."
+        )
+    if session.id != session_id:
+        raise ValueError(
+            "Interview session does not match the requested session."
         )
 
     # -----------------------------------------------------
@@ -225,9 +232,7 @@ def move_to_next_question(
         db.query(Question)
         .filter(
             Question.session_id == session_id,
-
             Question.parent_question_id.is_(None),
-
             Question.question_order
             == current_order,
         )

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import random
 from uuid import UUID
-import time
+from time import perf_counter
 
 from fastapi import HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.session import InterviewSession
@@ -23,17 +25,20 @@ from app.schemas.evaluation import (
 
 from app.services.evaluation_service import (
     evaluate_answer,
-    generate_follow_up_question,
     is_skip_answer,
 )
 from app.services.interview_service import move_to_next_question
 from app.services.report_service import generate_interview_report
 from app.services.interview_policy import max_follow_ups
+from app.services.interruption_service import InterviewGuardDecision
+from app.services.request_tracking import answer_request_id
 
 
 # =========================================================
 # FOLLOW-UP CONFIGURATION
 # =========================================================
+
+logger = logging.getLogger(__name__)
 
 # Maximum follow-up questions allowed
 # for the ENTIRE interview.
@@ -114,7 +119,7 @@ def get_follow_up_slots(
 
                 # client-written compulsory questions never get a
                 # follow-up, so they are not follow-up candidates
-                Question.category != "compulsory",
+                func.lower(Question.category) != "compulsory",
             )
             .all()
         )
@@ -259,6 +264,7 @@ def normalize_follow_up_decision(
 
         follow_up_required = False
         follow_up_question = None
+        follow_up_question_id = None
 
     return (
         follow_up_required,
@@ -274,7 +280,12 @@ def process_answer(
     db: Session,
     answer_data: AnswerCreate,
     candidate_id: UUID | None = None,
-) -> EvaluationResponse:
+    request_id: str | None = None,
+) -> EvaluationResponse | InterviewGuardDecision:
+
+    request_id = answer_request_id(request_id)
+    processing_started = perf_counter()
+    database_validation_started = perf_counter()
 
     try:
 
@@ -288,6 +299,8 @@ def process_answer(
                 InterviewSession.id
                 == answer_data.session_id,
             )
+            .populate_existing()
+            .with_for_update()
         )
 
         # Candidate validation is optional because
@@ -572,6 +585,15 @@ def process_answer(
                 ),
             )
 
+        logger.info(
+            "Answer database validation completed request_id=%s "
+            "elapsed_seconds=%.3f",
+            request_id,
+            perf_counter() - database_validation_started,
+        )
+
+        candidate_skipped = is_skip_answer(answer_text)
+
         # =================================================
         # 11. AI EVALUATION
         # =================================================
@@ -581,7 +603,7 @@ def process_answer(
         print("AI EVALUATION START")
         print("=" * 70)
 
-        evaluation_start = time.time()
+        evaluation_start = perf_counter()
 
         evaluation = evaluate_answer(
             question=question.question,
@@ -597,19 +619,41 @@ def process_answer(
             question_type=question.type,
 
             category=question.category,
+
+            question_id=str(question.id),
+
+            request_id=request_id,
         )
 
         evaluation_time = (
-            time.time()
+            perf_counter()
             - evaluation_start
         )
 
-        print(
-            f"GPT evaluation time: "
-            f"{evaluation_time:.2f}s"
+        logger.info(
+            "Answer guard/evaluation returned request_id=%s "
+            "elapsed_seconds=%.3f outcome=%s",
+            request_id,
+            evaluation_time,
+            (
+                evaluation.category
+                if isinstance(evaluation, InterviewGuardDecision)
+                else "ANSWER"
+            ),
         )
 
         print("=" * 70)
+
+        if isinstance(evaluation, InterviewGuardDecision):
+            db.rollback()
+            logger.info(
+                "Answer processing stopped at guard request_id=%s "
+                "category=%s total_seconds=%.3f",
+                request_id,
+                evaluation.category,
+                perf_counter() - processing_started,
+            )
+            return evaluation
 
         # =================================================
         # 12. VALIDATE AI EVALUATION
@@ -690,19 +734,12 @@ def process_answer(
         # interview follow-up count.
         # =================================================
 
-        candidate_skipped = is_skip_answer(
-            answer_text
-        )
-
         if candidate_skipped:
 
             print()
             print("=" * 70)
             print("SKIP / UNKNOWN ANSWER DETECTED")
             print("=" * 70)
-            print(
-                f"Candidate answer: {answer_text}"
-            )
             print(
                 "Forcing follow_up_required = False"
             )
@@ -719,15 +756,40 @@ def process_answer(
         # 14. COUNT FOLLOW-UPS
         # =================================================
 
-        follow_ups_used = (
-            get_follow_up_count(
+        follow_up_decision_started = perf_counter()
+        follow_up_generation_seconds = 0.0
+        follow_up_policy_db_started = perf_counter()
+        follow_ups_used = get_follow_up_count(
+            db=db,
+            session_id=answer_data.session_id,
+        )
+        follow_up_limit = max_follow_ups(configuration)
+        follow_up_slots = (
+            []
+            if is_follow_up
+            else get_follow_up_slots(
                 db=db,
                 session_id=answer_data.session_id,
+                limit=follow_up_limit,
             )
+        )
+        slots_reached = sum(
+            1
+            for slot in follow_up_slots
+            if slot <= question.question_order
+        )
+        follow_up_due = (
+            not is_follow_up
+            and slots_reached > follow_ups_used
+            and follow_ups_used < follow_up_limit
+            and not candidate_skipped
+            and str(question.category or "").lower() != "compulsory"
+        )
+        follow_up_policy_db_seconds = (
+            perf_counter() - follow_up_policy_db_started
         )
 
         # The INTERVIEWER decides: follow-ups on/off and how many.
-        follow_up_limit = max_follow_ups(configuration)
 
         print()
         print("=" * 70)
@@ -760,6 +822,7 @@ def process_answer(
 
         follow_up_required = False
         follow_up_question = None
+        follow_up_question_id = None
 
         # -------------------------------------------------
         # CASE A:
@@ -797,27 +860,6 @@ def process_answer(
 
         else:
 
-            follow_up_slots = get_follow_up_slots(
-                db=db,
-                session_id=answer_data.session_id,
-                limit=follow_up_limit,
-            )
-
-            slots_reached = sum(
-                1
-                for slot in follow_up_slots
-                if slot <= question.question_order
-            )
-
-            follow_up_due = (
-                slots_reached > follow_ups_used
-                and follow_ups_used
-                < follow_up_limit
-                and not candidate_skipped
-                # compulsory questions are asked as written, no follow-up
-                and str(question.category or "").lower() != "compulsory"
-            )
-
             print(
                 f"Follow-up slots         : "
                 f"{follow_up_slots}"
@@ -842,21 +884,6 @@ def process_answer(
                     )
                     else None
                 )
-
-                if not follow_up_question:
-
-                    follow_up_question = (
-                        generate_follow_up_question(
-                            question=question.question,
-                            answer=answer_text,
-                            difficulty=(
-                                configuration.difficulty
-                            ),
-                            knowledge_expectation=(
-                                configuration.knowledge_expectation
-                            ),
-                        )
-                    )
 
                 if follow_up_question:
 
@@ -892,10 +919,22 @@ def process_answer(
 
         print("=" * 70)
 
+        logger.info(
+            "Follow-up decision completed request_id=%s "
+            "elapsed_seconds=%.3f policy_db_seconds=%.3f "
+            "generation_seconds=%.3f required=%s",
+            request_id,
+            perf_counter() - follow_up_decision_started,
+            follow_up_policy_db_seconds,
+            follow_up_generation_seconds,
+            follow_up_required,
+        )
+
         # =================================================
         # 16. CREATE ANSWER
         # =================================================
 
+        persistence_started = perf_counter()
         answer = Answer(
             session_id=answer_data.session_id,
 
@@ -984,7 +1023,41 @@ def process_answer(
 
         db.add(feedback)
 
+        if follow_up_required and follow_up_question:
+            follow_up_question = follow_up_question.strip()
+            existing_follow_up = (
+                db.query(Question)
+                .filter(
+                    Question.session_id == answer_data.session_id,
+                    Question.parent_question_id == question.id,
+                )
+                .first()
+            )
+            if existing_follow_up is not None:
+                follow_up_question = existing_follow_up.question
+                follow_up_question_id = existing_follow_up.id
+            else:
+                follow_up_record = Question(
+                    session_id=answer_data.session_id,
+                    parent_question_id=question.id,
+                    question=follow_up_question,
+                    category=question.category,
+                    difficulty=question.difficulty,
+                    type=question.type,
+                    question_order=question.question_order,
+                    created_at=datetime.now(timezone.utc),
+                )
+                db.add(follow_up_record)
+                db.flush()
+                follow_up_question_id = follow_up_record.id
+
         db.flush()
+        logger.info(
+            "Answer and evaluation persistence staged request_id=%s "
+            "elapsed_seconds=%.3f",
+            request_id,
+            perf_counter() - persistence_started,
+        )
 
         # =================================================
         # 19. FOLLOW-UP REQUIRED
@@ -1047,11 +1120,20 @@ def process_answer(
             # Q5 -> complete
             # -------------------------------------------------
 
+            next_question_started = perf_counter()
             next_question = (
                 move_to_next_question(
                     db=db,
                     session_id=answer_data.session_id,
+                    interview_session=session,
                 )
+            )
+            logger.info(
+                "Next question retrieval completed request_id=%s "
+                "elapsed_seconds=%.3f question_found=%s",
+                request_id,
+                perf_counter() - next_question_started,
+                next_question is not None,
             )
 
             # =================================================
@@ -1153,6 +1235,7 @@ def process_answer(
 
             db.flush()
 
+            report_started = perf_counter()
             try:
 
                 generate_interview_report(
@@ -1177,20 +1260,27 @@ def process_answer(
                 print(
                     str(report_error)
                 )
+            finally:
+                logger.info(
+                    "Interview report stage completed request_id=%s "
+                    "elapsed_seconds=%.3f",
+                    request_id,
+                    perf_counter() - report_started,
+                )
 
         # =================================================
         # 22. COMMIT
         # =================================================
 
+        commit_started = perf_counter()
         db.commit()
-
-        db.refresh(answer)
+        commit_seconds = perf_counter() - commit_started
 
         # =================================================
         # 23. RETURN RESULT
         # =================================================
 
-        return EvaluationResponse(
+        result = EvaluationResponse(
 
             answer_id=answer.id,
 
@@ -1231,6 +1321,7 @@ def process_answer(
             follow_up_question=(
                 follow_up_question
             ),
+            follow_up_question_id=follow_up_question_id,
 
             next_action=next_action,
 
@@ -1238,14 +1329,33 @@ def process_answer(
                 next_question_response
             ),
         )
+        logger.info(
+            "Answer processing completed request_id=%s "
+            "persistence_seconds=%.3f commit_seconds=%.3f "
+            "total_seconds=%.3f "
+            "next_action=%s",
+            request_id,
+            perf_counter() - persistence_started,
+            commit_seconds,
+            perf_counter() - processing_started,
+            next_action,
+        )
+        return result
 
     # =====================================================
     # HTTP ERROR
     # =====================================================
 
-    except HTTPException:
+    except HTTPException as exc:
 
         db.rollback()
+        logger.info(
+            "Answer processing rejected request_id=%s status=%s "
+            "total_seconds=%.3f",
+            request_id,
+            exc.status_code,
+            perf_counter() - processing_started,
+        )
 
         raise
 
@@ -1256,6 +1366,13 @@ def process_answer(
     except Exception as exc:
 
         db.rollback()
+        logger.exception(
+            "Answer processing failed request_id=%s error_type=%s "
+            "total_seconds=%.3f",
+            request_id,
+            type(exc).__name__,
+            perf_counter() - processing_started,
+        )
 
         print()
         print("=" * 70)

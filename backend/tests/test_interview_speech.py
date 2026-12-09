@@ -58,8 +58,14 @@ class InterviewSpeechWithoutCredentials(unittest.TestCase):
              mock.patch.object(interview_speech, "get_google_tts_client") as tts:
             client, interview_id = _client(self.user)
             res = client.post(f"/interviews/{interview_id}/speech", json={"text": "Hello"})
+            stream_res = client.post(
+                f"/interviews/{interview_id}/speech/stream",
+                json={"text": "Hello"},
+            )
         self.assertEqual(res.status_code, 204)
         self.assertEqual(res.headers.get("X-TTS-Disabled"), "1")
+        self.assertEqual(stream_res.status_code, 204)
+        self.assertEqual(stream_res.headers.get("X-TTS-Disabled"), "1")
         tts.assert_not_called()
 
     def test_configured_key_still_uses_google(self):
@@ -71,6 +77,69 @@ class InterviewSpeechWithoutCredentials(unittest.TestCase):
             res = client.post(f"/interviews/{interview_id}/speech", json={"text": "Hello"})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.content, b"mp3")
+
+    def test_streaming_endpoint_returns_chirp_pcm(self):
+        fake = mock.Mock()
+        fake.streaming_synthesize.return_value = iter(
+            [
+                SimpleNamespace(audio_content=b"\x00\x00"),
+                SimpleNamespace(audio_content=b"\x01\x00"),
+            ]
+        )
+        with mock.patch.dict(os.environ, {"GOOGLE_SERVICE_ACCOUNT_JSON": "{}"}), \
+             mock.patch.object(interview_speech, "get_google_tts_client", return_value=fake):
+            client, interview_id = _client(self.user)
+            response = client.post(
+                f"/interviews/{interview_id}/speech/stream",
+                json={"text": "Hello"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"\x00\x00\x01\x00")
+        self.assertEqual(
+            response.headers.get("content-type"),
+            "audio/pcm; rate=24000; endian=little",
+        )
+        requests = iter(fake.streaming_synthesize.call_args.args[0])
+        config_request = next(requests)
+        text_request = next(requests)
+        self.assertEqual(
+            config_request.streaming_config.streaming_audio_config.audio_encoding,
+            interview_speech.texttospeech.AudioEncoding.PCM,
+        )
+        self.assertEqual(
+            config_request.streaming_config.streaming_audio_config.sample_rate_hertz,
+            24000,
+        )
+        self.assertEqual(text_request.input.text, "Hello")
+
+    def test_google_tts_client_is_reused(self):
+        previous_client = interview_speech._GOOGLE_TTS_CLIENT
+        interview_speech._GOOGLE_TTS_CLIENT = None
+        credentials = mock.Mock()
+        client = mock.Mock()
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"GOOGLE_SERVICE_ACCOUNT_JSON": "{}"},
+                clear=True,
+            ), mock.patch.object(
+                interview_speech.service_account.Credentials,
+                "from_service_account_info",
+                return_value=credentials,
+            ), mock.patch.object(
+                interview_speech.texttospeech,
+                "TextToSpeechClient",
+                return_value=client,
+            ) as client_factory:
+                first = interview_speech.get_google_tts_client()
+                second = interview_speech.get_google_tts_client()
+
+            self.assertIs(first, client)
+            self.assertIs(second, client)
+            client_factory.assert_called_once_with(credentials=credentials)
+        finally:
+            interview_speech._GOOGLE_TTS_CLIENT = previous_client
 
 
 if __name__ == "__main__":

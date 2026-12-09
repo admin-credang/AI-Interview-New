@@ -1,18 +1,43 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import api from "../api";
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import api, { postStreaming } from "../api";
+import { SILENCE_SECONDS } from "../config/interviewTiming";
+import {
+  ANSWER_VAD_DEFAULTS,
   canRecordAudio,
   createAnswerRecorder,
-  pickBestTranscript,
+  isCurrentAnswerAttempt,
+  resolveFinalAnswerText,
   transcribeAnswer,
 } from "../services/answerRecorder";
+import { playPcmStream } from "../services/streamingPcm";
+import {
+  createBargeInController,
+  scheduleAnswerAttemptTimeout,
+} from "../services/bargeInController";
+import { createQuestionAudioPrefetchCache } from "../services/questionAudioPrefetch";
 import {
   createGazeTracker,
   computeHeadPose,
   GAZE_CONFIG,
 } from "../services/gazeTracker";
 
+const AUDIO_DEBUG =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("audioDebug") === "1";
+
+function createAnswerRequestId() {
+  if (typeof window !== "undefined" && window.crypto?.randomUUID) {
+    return window.crypto.randomUUID();
+  }
+  return `answer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 /*
  * ============================================================
@@ -70,12 +95,7 @@ function isTrue(value) {
   }
 
   if (typeof value === "string") {
-    return [
-      "true",
-      "1",
-      "yes",
-      "y",
-    ].includes(value.trim().toLowerCase());
+    return ["true", "1", "yes", "y"].includes(value.trim().toLowerCase());
   }
 
   return false;
@@ -101,10 +121,7 @@ function getParameterSources(data) {
     data?.result?.parameters,
     data?.response?.parameters,
   ].filter(
-    (value) =>
-      value &&
-      typeof value === "object" &&
-      !Array.isArray(value)
+    (value) => value && typeof value === "object" && !Array.isArray(value),
   );
 }
 
@@ -115,10 +132,7 @@ function getMergedParameters(data) {
 }
 
 function normalizeValue(value) {
-  if (
-    value === null ||
-    value === undefined
-  ) {
+  if (value === null || value === undefined) {
     return null;
   }
 
@@ -127,22 +141,14 @@ function normalizeValue(value) {
     return trimmed || null;
   }
 
-  if (
-    typeof value === "number" ||
-    typeof value === "boolean"
-  ) {
+  if (typeof value === "number" || typeof value === "boolean") {
     return value;
   }
 
   if (Array.isArray(value)) {
     return value
       .map((item) => normalizeValue(item))
-      .filter(
-        (item) =>
-          item !== null &&
-          item !== undefined &&
-          item !== ""
-      );
+      .filter((item) => item !== null && item !== undefined && item !== "");
   }
 
   if (typeof value === "object") {
@@ -158,67 +164,41 @@ function normalizeValue(value) {
   return String(value);
 }
 
-function normalizeQuestion(
-  rawQuestion,
-  fallback = {}
-) {
+function normalizeQuestion(rawQuestion, fallback = {}) {
   if (!rawQuestion) {
     return null;
   }
 
   if (typeof rawQuestion === "string") {
-    const questionText =
-      rawQuestion.trim();
+    const questionText = rawQuestion.trim();
 
     if (!questionText) {
       return null;
     }
 
     return {
-      id:
-        fallback.id ||
-        fallback.question_id ||
-        fallback.questionId ||
-        null,
+      id: fallback.id || fallback.question_id || fallback.questionId || null,
 
       question: questionText,
 
       question_number:
-        Number(
-          fallback.question_number ??
-            fallback.questionNumber ??
-            1
-        ) || 1,
+        Number(fallback.question_number ?? fallback.questionNumber ?? 1) || 1,
 
       total_questions:
-        Number(
-          fallback.total_questions ??
-            fallback.totalQuestions ??
-            0
-        ) || null,
+        Number(fallback.total_questions ?? fallback.totalQuestions ?? 0) ||
+        null,
 
       question_type:
-        fallback.question_type ||
-        fallback.questionType ||
-        "technical",
+        fallback.question_type || fallback.questionType || "technical",
 
-      category:
-        fallback.category ||
-        "technical",
+      category: fallback.category || "technical",
 
-      difficulty:
-        fallback.difficulty ||
-        null,
+      difficulty: fallback.difficulty || null,
 
-      is_follow_up: isTrue(
-        fallback.is_follow_up ??
-          fallback.isFollowUp
-      ),
+      is_follow_up: isTrue(fallback.is_follow_up ?? fallback.isFollowUp),
 
       parent_question_id:
-        fallback.parent_question_id ||
-        fallback.parentQuestionId ||
-        null,
+        fallback.parent_question_id || fallback.parentQuestionId || null,
     };
   }
 
@@ -227,7 +207,7 @@ function normalizeQuestion(
       rawQuestion.text ||
       rawQuestion.question_text ||
       rawQuestion.questionText ||
-      ""
+      "",
   ).trim();
 
   if (!questionText) {
@@ -252,7 +232,7 @@ function normalizeQuestion(
           rawQuestion.questionNumber ??
           fallback.question_number ??
           fallback.questionNumber ??
-          1
+          1,
       ) || 1,
 
     total_questions:
@@ -261,7 +241,7 @@ function normalizeQuestion(
           rawQuestion.totalQuestions ??
           fallback.total_questions ??
           fallback.totalQuestions ??
-          0
+          0,
       ) || null,
 
     question_type:
@@ -271,21 +251,15 @@ function normalizeQuestion(
       fallback.questionType ||
       "technical",
 
-    category:
-      rawQuestion.category ||
-      fallback.category ||
-      "technical",
+    category: rawQuestion.category || fallback.category || "technical",
 
-    difficulty:
-      rawQuestion.difficulty ||
-      fallback.difficulty ||
-      null,
+    difficulty: rawQuestion.difficulty || fallback.difficulty || null,
 
     is_follow_up: isTrue(
       rawQuestion.is_follow_up ??
         rawQuestion.isFollowUp ??
         fallback.is_follow_up ??
-        fallback.isFollowUp
+        fallback.isFollowUp,
     ),
 
     parent_question_id:
@@ -308,27 +282,13 @@ function distance(a, b) {
     return 0;
   }
 
-  return Math.sqrt(
-    Math.pow(a.x - b.x, 2) +
-      Math.pow(a.y - b.y, 2)
-  );
+  return Math.sqrt(Math.pow(a.x - b.x, 2) + Math.pow(a.y - b.y, 2));
 }
 
-function calculateEyeAspectRatio(
-  top,
-  bottom,
-  left,
-  right
-) {
-  const vertical = distance(
-    top,
-    bottom
-  );
+function calculateEyeAspectRatio(top, bottom, left, right) {
+  const vertical = distance(top, bottom);
 
-  const horizontal = distance(
-    left,
-    right
-  );
+  const horizontal = distance(left, right);
 
   if (!horizontal) {
     return 0;
@@ -337,54 +297,33 @@ function calculateEyeAspectRatio(
   return vertical / horizontal;
 }
 
-function calculateIrisPosition(
-  irisPoints,
-  leftCorner,
-  rightCorner
-) {
-  if (
-    !irisPoints ||
-    irisPoints.length === 0 ||
-    !leftCorner ||
-    !rightCorner
-  ) {
+function calculateIrisPosition(irisPoints, leftCorner, rightCorner) {
+  if (!irisPoints || irisPoints.length === 0 || !leftCorner || !rightCorner) {
     return 0.5;
   }
 
-  const center =
-    irisPoints.reduce(
-      (acc, point) => ({
-        x: acc.x + point.x,
-        y: acc.y + point.y,
-      }),
-      {
-        x: 0,
-        y: 0,
-      }
-    );
-
-  center.x /=
-    irisPoints.length;
-
-  center.y /=
-    irisPoints.length;
-
-  const width =
-    rightCorner.x -
-    leftCorner.x;
-
-  if (
-    Math.abs(width) <
-    0.0001
-  ) {
-    return 0.5;
-  }
-
-  return (
-    (center.x -
-      leftCorner.x) /
-    width
+  const center = irisPoints.reduce(
+    (acc, point) => ({
+      x: acc.x + point.x,
+      y: acc.y + point.y,
+    }),
+    {
+      x: 0,
+      y: 0,
+    },
   );
+
+  center.x /= irisPoints.length;
+
+  center.y /= irisPoints.length;
+
+  const width = rightCorner.x - leftCorner.x;
+
+  if (Math.abs(width) < 0.0001) {
+    return 0.5;
+  }
+
+  return (center.x - leftCorner.x) / width;
 }
 
 /*
@@ -506,14 +445,10 @@ function pickVoice(voiceId) {
     return null;
   }
 
-  const profile =
-    VOICE_PROFILES[voiceId] ||
-    VOICE_PROFILES[DEFAULT_VOICE_ID];
+  const profile = VOICE_PROFILES[voiceId] || VOICE_PROFILES[DEFAULT_VOICE_ID];
 
-  const english = (
-    synth.getVoices() || []
-  ).filter((v) =>
-    /^en/i.test(v.lang || "")
+  const english = (synth.getVoices() || []).filter((v) =>
+    /^en/i.test(v.lang || ""),
   );
 
   if (english.length === 0) {
@@ -521,20 +456,13 @@ function pickVoice(voiceId) {
   }
 
   // natural / online voices sound far better than the old ones
-  const quality = (v) =>
-    /natural|online/i.test(v.name)
-      ? 0
-      : 1;
+  const quality = (v) => (/natural|online/i.test(v.name) ? 0 : 1);
 
-  const ranked = [...english].sort(
-    (a, b) => quality(a) - quality(b)
-  );
+  const ranked = [...english].sort((a, b) => quality(a) - quality(b));
 
   for (const name of profile.names) {
     const hit = ranked.find((v) =>
-      v.name
-        .toLowerCase()
-        .includes(name.toLowerCase())
+      v.name.toLowerCase().includes(name.toLowerCase()),
     );
 
     if (hit) {
@@ -542,26 +470,15 @@ function pickVoice(voiceId) {
     }
   }
 
-  const wantRe =
-    profile.gender === "male"
-      ? MALE_VOICE_RE
-      : FEMALE_VOICE_RE;
+  const wantRe = profile.gender === "male" ? MALE_VOICE_RE : FEMALE_VOICE_RE;
 
-  return (
-    ranked.find((v) =>
-      wantRe.test(v.name)
-    ) ||
-    ranked[0]
-  );
+  return ranked.find((v) => wantRe.test(v.name)) || ranked[0];
 }
 
 function buildUtterance(text, voiceId) {
-  const profile =
-    VOICE_PROFILES[voiceId] ||
-    VOICE_PROFILES[DEFAULT_VOICE_ID];
+  const profile = VOICE_PROFILES[voiceId] || VOICE_PROFILES[DEFAULT_VOICE_ID];
 
-  const utterance =
-    new SpeechSynthesisUtterance(text);
+  const utterance = new SpeechSynthesisUtterance(text);
 
   const voice = pickVoice(voiceId);
 
@@ -642,9 +559,7 @@ function getSessionFlag(sessionId, flag) {
   }
 
   try {
-    return localStorage.getItem(
-      `interview_${flag}_${sessionId}`
-    ) === "1";
+    return localStorage.getItem(`interview_${flag}_${sessionId}`) === "1";
   } catch {
     return false;
   }
@@ -656,23 +571,16 @@ function setSessionFlag(sessionId, flag) {
   }
 
   try {
-    localStorage.setItem(
-      `interview_${flag}_${sessionId}`,
-      "1"
-    );
+    localStorage.setItem(`interview_${flag}_${sessionId}`, "1");
   } catch {
     // The session can continue without persistence when storage is unavailable.
   }
 }
 
 export default function InterviewSession() {
-  const {
-    interviewId,
-    sessionId,
-  } = useParams();
+  const { interviewId, sessionId } = useParams();
 
-  const navigate =
-    useNavigate();
+  const navigate = useNavigate();
 
   /*
    * ============================================================
@@ -680,68 +588,52 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const [phase, setPhase] =
-    useState(() => {
-      const alreadyReady =
-        getSessionFlag(sessionId, "ready") ||
-        getSessionFlag(sessionId, "warmup_complete");
+  const [phase, setPhase] = useState(() => {
+    const alreadyReady =
+      getSessionFlag(sessionId, "ready") ||
+      getSessionFlag(sessionId, "warmup_complete");
 
-      if (!alreadyReady) {
-        return "warmup";
-      }
+    if (!alreadyReady) {
+      return "warmup";
+    }
 
-      return getSessionFlag(sessionId, "intro_played")
-        ? "loading"
-        : "intro";
-    });
+    return getSessionFlag(sessionId, "intro_played") ? "loading" : "intro";
+  });
 
   // becomes true when the candidate says / clicks "Yes"
-  const [ready, setReady] =
-    useState(() =>
+  const [ready, setReady] = useState(
+    () =>
       getSessionFlag(sessionId, "ready") ||
-      getSessionFlag(sessionId, "warmup_complete")
-    );
+      getSessionFlag(sessionId, "warmup_complete"),
+  );
 
-  const [warmupDraft, setWarmupDraft] =
-    useState("");
+  const [warmupDraft, setWarmupDraft] = useState("");
 
-  const [warmupStep, setWarmupStep] =
-    useState(0);
+  const [warmupStep, setWarmupStep] = useState(0);
 
-  const [warmupStarted, setWarmupStarted] =
-    useState(false);
+  const [warmupStarted, setWarmupStarted] = useState(false);
 
-  const [warmupStarting, setWarmupStarting] =
-    useState(false);
+  const [warmupStarting, setWarmupStarting] = useState(false);
 
-  const [warmupVoiceError, setWarmupVoiceError] =
-    useState("");
+  const [warmupVoiceError, setWarmupVoiceError] = useState("");
 
-  const [warmupResponse, setWarmupResponse] =
-    useState("");
+  const [warmupResponse, setWarmupResponse] = useState("");
 
-  const [warmupManualInput, setWarmupManualInput] =
-    useState(false);
+  const [warmupManualInput, setWarmupManualInput] = useState(false);
 
-  const [warmupSubmitting, setWarmupSubmitting] =
-    useState(false);
+  const [warmupSubmitting, setWarmupSubmitting] = useState(false);
 
-  const [warmupRecording, setWarmupRecording] =
-    useState(false);
+  const [warmupRecording, setWarmupRecording] = useState(false);
 
-  const [warmupListening, setWarmupListening] =
-    useState(false);
+  const [warmupListening, setWarmupListening] = useState(false);
 
-  const [warmupCandidateSpeaking, setWarmupCandidateSpeaking] =
-    useState(false);
+  const [warmupCandidateSpeaking, setWarmupCandidateSpeaking] = useState(false);
 
-  const [warmupTranscribing, setWarmupTranscribing] =
-    useState(false);
+  const [warmupTranscribing, setWarmupTranscribing] = useState(false);
 
   const warmupSpeakingTimerRef = useRef(null);
 
-  const warmupRecognitionRef =
-    useRef(null);
+  const warmupRecognitionRef = useRef(null);
 
   const warmupStepRef = useRef(0);
   const warmupReadyAttemptsRef = useRef(0);
@@ -751,35 +643,28 @@ export default function InterviewSession() {
   const warmupListeningRef = useRef(false);
   const startWarmupListeningRef = useRef(null);
 
-  const warmupRecorderRef =
-    useRef(null);
+  const warmupRecorderRef = useRef(null);
 
   if (warmupRecorderRef.current === null) {
     warmupRecorderRef.current = createAnswerRecorder();
   }
 
-  const warmupHandledRef =
-    useRef(
-      getSessionFlag(sessionId, "warmup_complete")
-    );
+  const warmupHandledRef = useRef(getSessionFlag(sessionId, "warmup_complete"));
 
   const warmupRequestInFlightRef = useRef(false);
 
   // The approved introduction is displayed and spoken once per session.
   const [introText, setIntroText] = useState("");
 
-  const [introDone, setIntroDone] =
-    useState(() =>
-      getSessionFlag(sessionId, "intro_played")
-    );
+  const [introDone, setIntroDone] = useState(() =>
+    getSessionFlag(sessionId, "intro_played"),
+  );
 
-  const introPromiseRef =
-    useRef(null);
+  const introPromiseRef = useRef(null);
 
   // how many characters of the current question are shown so far
   // (the text appears gradually while the AI voice is speaking)
-  const [typedLength, setTypedLength] =
-    useState(0);
+  const [typedLength, setTypedLength] = useState(0);
 
   // attaches the running camera stream as soon as <video> is mounted
   const attachVideo = useCallback((element) => {
@@ -795,47 +680,24 @@ export default function InterviewSession() {
     }
   }, []);
 
-  const [
-    currentQuestion,
-    setCurrentQuestion,
-  ] = useState(null);
+  const [currentQuestion, setCurrentQuestion] = useState(null);
 
-  const [
-    questionNumber,
-    setQuestionNumber,
-  ] = useState(1);
+  const [questionNumber, setQuestionNumber] = useState(1);
 
   // 5 without a resume, 7 with one (sent by the backend)
-  const [
-    totalQuestions,
-    setTotalQuestions,
-  ] = useState(5);
+  const [totalQuestions, setTotalQuestions] = useState(5);
 
-  const [answer, setAnswer] =
-    useState("");
+  const [answer, setAnswer] = useState("");
 
-  const [error, setError] =
-    useState("");
+  const [error, setError] = useState("");
 
-  const [
-    processing,
-    setProcessing,
-  ] = useState(false);
+  const [processing, setProcessing] = useState(false);
 
-  const [
-    elapsedSeconds,
-    setElapsedSeconds,
-  ] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  const [
-    followUpQuestion,
-    setFollowUpQuestion,
-  ] = useState(null);
+  const [followUpQuestion, setFollowUpQuestion] = useState(null);
 
-  const [
-    followUpConfirmation,
-    setFollowUpConfirmation,
-  ] = useState(false);
+  const [followUpConfirmation, setFollowUpConfirmation] = useState(false);
 
   /*
    * ============================================================
@@ -843,44 +705,51 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const [
-    isListening,
-    setIsListening,
-  ] = useState(false);
+  const [isListening, setIsListening] = useState(false);
 
   const [recordingActive, setRecordingActive] = useState(false);
 
   const answerRecordingActive = isListening || recordingActive;
 
-  const [candidateSpeaking, setCandidateSpeaking] =
+  const [candidateSpeaking, setCandidateSpeaking] = useState(false);
+
+  const candidateSpeakingTimerRef = useRef(null);
+
+  const recognitionRestartTimerRef = useRef(null);
+
+  const followUpRecognitionRetryTimerRef = useRef(null);
+
+  const [isSpeaking, setIsSpeaking] = useState(false);
+
+  const [bargeInState, setBargeInState] = useState({
+    phase: "idle",
+    promptType: null,
+    sessionId: null,
+    questionId: null,
+    token: 0,
+    armed: false,
+    interrupted: false,
+  });
+
+  const [interruptionUnavailable, setInterruptionUnavailable] =
     useState(false);
+  const bargeInActive =
+    bargeInState.interrupted &&
+    ["interrupted", "listening"].includes(bargeInState.phase);
 
-  const candidateSpeakingTimerRef =
-    useRef(null);
-
-  const [
-    isSpeaking,
-    setIsSpeaking,
-  ] = useState(false);
-
-  const [
-    voiceSupported,
-    setVoiceSupported,
-  ] = useState(() =>
-    typeof window !== "undefined" &&
-    Boolean(
-      window.SpeechRecognition ||
-      window.webkitSpeechRecognition ||
-      canRecordAudio()
-    )
+  const [voiceSupported, setVoiceSupported] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      Boolean(
+        window.SpeechRecognition ||
+        window.webkitSpeechRecognition ||
+        canRecordAudio(),
+      ),
   );
 
   const [textFallback, setTextFallback] = useState(false);
 
-  const [
-    transcribing,
-    setTranscribing,
-  ] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
 
   /*
    * ============================================================
@@ -888,39 +757,17 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const [
-    cameraEnabled,
-    setCameraEnabled,
-  ] = useState(false);
+  const [cameraEnabled, setCameraEnabled] = useState(false);
 
-  const [
-    faceDetectionEnabled,
-    setFaceDetectionEnabled,
-  ] = useState(false);
+  const [faceDetectionEnabled, setFaceDetectionEnabled] = useState(false);
 
-  const [
-    eyeGazeEnabled,
-    setEyeGazeEnabled,
-  ] = useState(false);
+  const [eyeGazeEnabled, setEyeGazeEnabled] = useState(false);
 
-  const [
-    faceStatus,
-    setFaceStatus,
-  ] = useState(
-    "Face detection OFF"
-  );
+  const [faceStatus, setFaceStatus] = useState("Face detection OFF");
 
-  const [
-    eyeStatus,
-    setEyeStatus,
-  ] = useState(
-    "Eye/Gaze detection OFF"
-  );
+  const [eyeStatus, setEyeStatus] = useState("Eye/Gaze detection OFF");
 
-  const [
-    monitoringReady,
-    setMonitoringReady,
-  ] = useState(false);
+  const [monitoringReady, setMonitoringReady] = useState(false);
 
   /*
    * Monitoring policy chosen by the INTERVIEWER.
@@ -930,68 +777,45 @@ export default function InterviewSession() {
    * enabled = true  -> camera starts automatically and the
    *                    candidate cannot switch it off.
    */
-  const [policy, setPolicy] =
-    useState({
-      loaded: false,
-      enabled: false,
-      face: false,
-      eye: false,
-      phone: false,
-    });
+  const [policy, setPolicy] = useState({
+    loaded: false,
+    enabled: false,
+    face: false,
+    eye: false,
+    phone: false,
+  });
 
-  const [
-    phoneStatus,
-    setPhoneStatus,
-  ] = useState(
-    "Phone detection OFF"
-  );
+  const [phoneStatus, setPhoneStatus] = useState("Phone detection OFF");
 
-  const [
-    cameraBlocked,
-    setCameraBlocked,
-  ] = useState(false);
+  const [cameraBlocked, setCameraBlocked] = useState(false);
 
-  const autoStartedRef =
-    useRef(false);
+  const autoStartedRef = useRef(false);
 
   /*
    * Monitoring events are saved for the interviewer.
    * Each type is sent at most once every 15 seconds.
    */
-  const eventThrottleRef =
-    useRef({});
+  const eventThrottleRef = useRef({});
 
-  const logMonitoringEventRef =
-    useRef(null);
+  const logMonitoringEventRef = useRef(null);
 
-  logMonitoringEventRef.current =
-    (type) => {
-      if (!sessionId) {
-        return;
-      }
+  logMonitoringEventRef.current = (type) => {
+    if (!sessionId) {
+      return;
+    }
 
-      const now = Date.now();
+    const now = Date.now();
 
-      if (
-        now -
-          (eventThrottleRef
-            .current[type] || 0) <
-        15000
-      ) {
-        return;
-      }
+    if (now - (eventThrottleRef.current[type] || 0) < 15000) {
+      return;
+    }
 
-      eventThrottleRef.current[
-        type
-      ] = now;
+    eventThrottleRef.current[type] = now;
 
-      api
-        .post(
-          `/hiring/sessions/${sessionId}/monitoring-event`,
-          { type }
-        )
-        .catch(() => {});
-    };
+    api
+      .post(`/hiring/sessions/${sessionId}/monitoring-event`, { type })
+      .catch(() => {});
+  };
 
   /*
    * ============================================================
@@ -1001,110 +825,75 @@ export default function InterviewSession() {
    * for the interviewer and a short warning is shown to the
    * candidate. The interview itself keeps running.
    */
-  const [
-    violationNotice,
-    setViolationNotice,
-  ] = useState("");
+  const [violationNotice, setViolationNotice] = useState("");
 
-  const violationThrottleRef =
-    useRef({});
+  const violationThrottleRef = useRef({});
 
-  const noticeThrottleRef =
-    useRef({});
+  const noticeThrottleRef = useRef({});
 
-  const lastMonitorTickRef =
-    useRef(0);
+  const lastMonitorTickRef = useRef(0);
 
-  const downBaselineRef =
-    useRef({
-      samples: [],
-      startedAt: 0,
-      value: null,
-    });
+  const downBaselineRef = useRef({
+    samples: [],
+    startedAt: 0,
+    value: null,
+  });
 
-  const violationTimerRef =
-    useRef(null);
+  const violationTimerRef = useRef(null);
 
-  const flagViolationRef =
-    useRef(null);
+  const flagViolationRef = useRef(null);
 
-  flagViolationRef.current =
-    (reason, options = {}) => {
-      if (
-        !sessionId ||
-        completedRef.current ||
-        terminatedRef.current
-      ) {
-        return;
-      }
+  flagViolationRef.current = (reason, options = {}) => {
+    if (!sessionId || completedRef.current || terminatedRef.current) {
+      return;
+    }
 
-      const type =
-        REASON_TO_EVENT[reason] ||
-        null;
+    const type = REASON_TO_EVENT[reason] || null;
 
-      if (!type) {
-        return;
-      }
+    if (!type) {
+      return;
+    }
 
-      const now = Date.now();
+    const now = Date.now();
 
-      // ---- report for the interviewer (throttled) ----
-      // noticeOnly = warning for the candidate, already logged elsewhere
-      if (
-        !options.noticeOnly &&
-        now -
-          (violationThrottleRef
-            .current[type] || 0) >=
-        VIOLATION_REPEAT_MS
-      ) {
-        violationThrottleRef.current[
-          type
-        ] = now;
+    // ---- report for the interviewer (throttled) ----
+    // noticeOnly = warning for the candidate, already logged elsewhere
+    if (
+      !options.noticeOnly &&
+      now - (violationThrottleRef.current[type] || 0) >= VIOLATION_REPEAT_MS
+    ) {
+      violationThrottleRef.current[type] = now;
 
-        api
-          .post(
-            `/hiring/sessions/${sessionId}/monitoring-event`,
-            {
-              type,
-              detail: String(reason).slice(
-                0,
-                200
-              ),
-            }
-          )
-          .catch(() => {});
-      }
+      api
+        .post(`/hiring/sessions/${sessionId}/monitoring-event`, {
+          type,
+          detail: String(reason).slice(0, 200),
+        })
+        .catch(() => {});
+    }
 
-      // ---- warning on screen (own, shorter throttle) ----
-      if (
-        now -
-          (noticeThrottleRef
-            .current[type] || 0) <
-        VIOLATION_NOTICE_REPEAT_MS
-      ) {
-        return;
-      }
+    // ---- warning on screen (own, shorter throttle) ----
+    if (
+      now - (noticeThrottleRef.current[type] || 0) <
+      VIOLATION_NOTICE_REPEAT_MS
+    ) {
+      return;
+    }
 
-      noticeThrottleRef.current[
-        type
-      ] = now;
+    noticeThrottleRef.current[type] = now;
 
-      setViolationNotice(
-        VIOLATION_MESSAGES[type] ||
-          "Please follow the interview rules."
-      );
+    setViolationNotice(
+      VIOLATION_MESSAGES[type] || "Please follow the interview rules.",
+    );
 
-      if (violationTimerRef.current) {
-        clearTimeout(
-          violationTimerRef.current
-        );
-      }
+    if (violationTimerRef.current) {
+      clearTimeout(violationTimerRef.current);
+    }
 
-      violationTimerRef.current =
-        setTimeout(() => {
-          setViolationNotice("");
-        }, 8000);
-    };
+    violationTimerRef.current = setTimeout(() => {
+      setViolationNotice("");
+    }, 8000);
+  };
 
   /*
    * ============================================================
@@ -1112,32 +901,35 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const wantListeningRef =
-    useRef(false);
+  const wantListeningRef = useRef(false);
 
-  const speechBaseRef =
-    useRef("");
+  const speechBaseRef = useRef("");
 
-  const latestSpeechRef =
-    useRef("");
+  const latestSpeechRef = useRef("");
 
-  const answerValueRef =
-    useRef("");
+  const answerValueRef = useRef("");
 
-  const mountedRef =
-    useRef(true);
+  const mountedRef = useRef(true);
 
-  const processingRef =
-    useRef(false);
+  const processingRef = useRef(false);
 
-  const completedRef =
-    useRef(false);
+  const processingAttemptRef = useRef(null);
 
-  const terminatedRef =
-    useRef(false);
+  const completedRef = useRef(false);
 
-  const currentQuestionRef =
-    useRef(null);
+  const terminatedRef = useRef(false);
+
+  const currentQuestionRef = useRef(null);
+  const currentSessionIdRef = useRef(sessionId);
+  const mainQuestionsRef = useRef([]);
+  const questionAudioPrefetcherRef = useRef(null);
+  const prefetchNextMainQuestionAudioRef = useRef(null);
+
+  useLayoutEffect(() => {
+    currentSessionIdRef.current = sessionId;
+    mainQuestionsRef.current = [];
+    questionAudioPrefetcherRef.current?.clear();
+  }, [sessionId]);
 
   /*
    * ============================================================
@@ -1147,66 +939,50 @@ export default function InterviewSession() {
    * answering. Numbers go to the server; scores are calculated
    * there and are never shown to the candidate.
    */
-  const gazeTrackerRef =
-    useRef(null);
+  const gazeTrackerRef = useRef(null);
 
   if (gazeTrackerRef.current === null) {
-    gazeTrackerRef.current =
-      createGazeTracker();
+    gazeTrackerRef.current = createGazeTracker();
   }
 
-  const gazeAnsweringRef =
-    useRef(false);
+  const gazeAnsweringRef = useRef(false);
 
   // true while the phone detector can see a phone (read by the gaze report)
-  const phoneVisibleRef =
-    useRef(false);
+  const phoneVisibleRef = useRef(false);
 
   // live numbers box, only shown with  ?gazedebug=1  in the page address
-  const gazeDebugRef =
-    useRef(null);
+  const gazeDebugRef = useRef(null);
 
   const gazeDebugOn =
     typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).get("gazedebug") === "1";
 
   // answering = microphone on and the AI is not speaking
-  gazeAnsweringRef.current =
-    Boolean(isListening) &&
-    !isSpeaking;
+  gazeAnsweringRef.current = Boolean(isListening) && !isSpeaking;
 
-  const flushGazeRef =
-    useRef(null);
+  const flushGazeRef = useRef(null);
 
-  flushGazeRef.current =
-    (question) => {
-      const tracker =
-        gazeTrackerRef.current;
+  flushGazeRef.current = (question) => {
+    const tracker = gazeTrackerRef.current;
 
-      if (!tracker || !sessionId) {
-        return;
-      }
+    if (!tracker || !sessionId) {
+      return;
+    }
 
-      const items = question
-        ? [tracker.snapshot(question)]
-        : tracker.snapshotAll();
+    const items = question
+      ? [tracker.snapshot(question)]
+      : tracker.snapshotAll();
 
-      items
-        .filter(Boolean)
-        .forEach((item) => {
-          api
-            .post(
-              `/hiring/sessions/${sessionId}/gaze-summary`,
-              item
-            )
-            .catch(() => {});
-        });
-    };
+    items.filter(Boolean).forEach((item) => {
+      api
+        .post(`/hiring/sessions/${sessionId}/gaze-summary`, item)
+        .catch(() => {});
+    });
+  };
 
   // new question -> save the previous one, start the next
   useEffect(() => {
-    const tracker =
-      gazeTrackerRef.current;
+    const tracker = gazeTrackerRef.current;
 
     const n = Number(questionNumber);
 
@@ -1214,8 +990,7 @@ export default function InterviewSession() {
       return;
     }
 
-    const previous =
-      tracker.currentQuestion;
+    const previous = tracker.currentQuestion;
 
     if (previous && previous !== n) {
       flushGazeRef.current?.(previous);
@@ -1227,13 +1002,10 @@ export default function InterviewSession() {
   // safety net: save running totals every 20s and on leaving
   useEffect(() => {
     const timer = setInterval(() => {
-      const tracker =
-        gazeTrackerRef.current;
+      const tracker = gazeTrackerRef.current;
 
       if (tracker?.currentQuestion) {
-        flushGazeRef.current?.(
-          tracker.currentQuestion
-        );
+        flushGazeRef.current?.(tracker.currentQuestion);
       }
     }, 20000);
 
@@ -1243,93 +1015,119 @@ export default function InterviewSession() {
     };
   }, []);
 
-  const recognitionRef =
-    useRef(null);
+  const recognitionRef = useRef(null);
 
   // records the whole spoken answer; the server transcribes it
-  const recorderRef =
-    useRef(null);
+  const recorderRef = useRef(null);
 
   if (!recorderRef.current) {
     recorderRef.current = createAnswerRecorder();
   }
 
   // true when the candidate typed / edited the answer by hand
-  const userEditedRef =
-    useRef(false);
-
-  // FAST TRANSCRIPT: while the candidate is quiet, the recording so far is
-  // already sent to the server. If they say nothing more, that result is
-  // used the moment they finish, so there is almost no waiting.
-  const speculativeRef =
-    useRef(null);
-  const speculativeTimerRef =
-    useRef(null);
-  const speechSinceSnapshotRef =
-    useRef(false);
+  const userEditedRef = useRef(false);
 
   // late speech-recognition results from the PREVIOUS answer must never
   // leak into the next question; only accept speech while listening
-  const acceptingSpeechRef =
-    useRef(false);
+  const acceptingSpeechRef = useRef(false);
 
-  const streamRef =
-    useRef(null);
+  const streamRef = useRef(null);
 
-  const videoRef =
-    useRef(null);
+  const videoRef = useRef(null);
 
-  const speechGenerationRef =
-    useRef(0);
+  const speechGenerationRef = useRef(0);
 
-  const speechAudioRef =
-    useRef(null);
+  const questionPromptGenerationRef = useRef(0);
 
-  const speechAudioUrlRef =
-    useRef(null);
+  const answerFinalizedAtRef = useRef(null);
 
-  const speechCancelRef =
-    useRef(null);
+  const activeAnswerRequestIdRef = useRef(null);
 
-  const submitAnswerRef =
-    useRef(null);
+  if (questionAudioPrefetcherRef.current === null) {
+    questionAudioPrefetcherRef.current = createQuestionAudioPrefetchCache(
+      async (question) => {
+        const requestSessionId = currentSessionIdRef.current;
+        const requestId = activeAnswerRequestIdRef.current;
+        const response = await api.post(
+          `/interviews/${interviewId}/speech`,
+          { text: question.question },
+          {
+            responseType: "blob",
+            headers: requestId
+              ? { "X-Answer-Request-ID": requestId }
+              : {},
+          },
+        );
+        if (
+          requestSessionId !== currentSessionIdRef.current ||
+          response.status === 204 ||
+          !response.data?.size
+        ) {
+          return null;
+        }
+        return response.data;
+      },
+    );
+  }
 
-  const mainSilenceTimerRef =
-    useRef(null);
+  const answerAttemptGenerationRef = useRef(0);
 
-  const finishAnswerPendingRef =
-    useRef(false);
+  const recognitionAttemptStartedAtRef = useRef(0);
 
-  const answerListeningStartedRef =
-    useRef(false);
+  const answerSubmissionStartedAtRef = useRef(null);
 
-  const finishAfterSilenceRef =
-    useRef(null);
+  const lastSpeechActivityAtRef = useRef(null);
 
-  const recognitionStopResolverRef =
-    useRef(null);
+  const speechAudioRef = useRef(null);
 
-  const speechActivityRef =
-    useRef(null);
+  const speechAudioUrlRef = useRef(null);
+
+  const speechCancelRef = useRef(null);
+
+  const bargeInControllerRef = useRef(null);
+
+  if (bargeInControllerRef.current === null) {
+    bargeInControllerRef.current = createBargeInController(setBargeInState);
+  }
+
+  const interruptionContextRef = useRef(null);
+
+  const interruptionGenerationRef = useRef(0);
+
+  const interruptionReplayRef = useRef(null);
+
+  const handleBargeInRef = useRef(null);
+
+  const submitAnswerRef = useRef(null);
+
+  const mainSilenceTimerRef = useRef(null);
+
+  const finishAnswerPendingRef = useRef(false);
+
+  const interviewInitializationRef = useRef(null);
+
+  const initializedSessionRef = useRef(null);
+
+  const answerListeningStartedRef = useRef(false);
+
+  const finishAfterSilenceRef = useRef(null);
+
+  const recognitionStopResolverRef = useRef(null);
+
+  const speechActivityRef = useRef(null);
 
   // Voice follow-up confirmation helpers
-  const phaseRef =
-    useRef("");
+  const phaseRef = useRef("");
 
-  const followUpYesRef =
-    useRef(null);
+  const followUpYesRef = useRef(null);
 
-  const followUpNoRef =
-    useRef(null);
+  const followUpNoRef = useRef(null);
 
-  const startListeningRef =
-    useRef(null);
+  const startListeningRef = useRef(null);
 
-  const confirmRetryRef =
-    useRef(0);
+  const confirmRetryRef = useRef(0);
 
-  const speakThenRef =
-    useRef(null);
+  const speakThenRef = useRef(null);
 
   /*
    * ============================================================
@@ -1337,49 +1135,35 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const faceLandmarkerRef =
-    useRef(null);
+  const faceLandmarkerRef = useRef(null);
 
-  const monitoringFrameRef =
-    useRef(null);
+  const monitoringFrameRef = useRef(null);
 
-  const monitoringRunningRef =
-    useRef(false);
+  const monitoringRunningRef = useRef(false);
 
-  const noFaceSinceRef =
-    useRef(null);
+  const noFaceSinceRef = useRef(null);
 
-  const multipleFaceSinceRef =
-    useRef(null);
+  const multipleFaceSinceRef = useRef(null);
 
-  const eyesClosedLoggedRef =
-    useRef(false);
+  const eyesClosedLoggedRef = useRef(false);
 
-  const eyesClosedSinceRef =
-    useRef(null);
+  const eyesClosedSinceRef = useRef(null);
 
-  const lookingAwaySinceRef =
-    useRef(null);
+  const lookingAwaySinceRef = useRef(null);
 
   // Looking down (phone / notes below the camera)
-  const lookDownSinceRef =
-    useRef(null);
+  const lookDownSinceRef = useRef(null);
 
-  const lookDownCountedRef =
-    useRef(false);
+  const lookDownCountedRef = useRef(false);
 
-  const downEpisodesRef =
-    useRef([]);
+  const downEpisodesRef = useRef([]);
 
   // Phone detection
-  const objectDetectorRef =
-    useRef(null);
+  const objectDetectorRef = useRef(null);
 
-  const phoneSinceRef =
-    useRef(null);
+  const phoneSinceRef = useRef(null);
 
-  const phoneLastSeenRef =
-    useRef(0);
+  const phoneLastSeenRef = useRef(0);
 
   /*
    * ============================================================
@@ -1387,33 +1171,151 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const terminateInterviewRef =
-    useRef(null);
+  const terminateInterviewRef = useRef(null);
 
-  const cancelSpeech =
-    useCallback(() => {
-      speechGenerationRef.current += 1;
-      speechCancelRef.current?.();
-      speechCancelRef.current = null;
-      window.speechSynthesis?.cancel();
+  const cancelSpeech = useCallback(() => {
+    if (AUDIO_DEBUG) {
+      console.info("[audio-debug] cancelSpeech executed", {
+        audioFlowState: bargeInControllerRef.current?.getState().phase,
+        speechGeneration: speechGenerationRef.current,
+        googleAudioActive: Boolean(
+          speechAudioRef.current && !speechAudioRef.current.paused,
+        ),
+        browserSpeechActive: Boolean(window.speechSynthesis?.speaking),
+      });
+    }
+    speechGenerationRef.current += 1;
+    speechCancelRef.current?.();
+    speechCancelRef.current = null;
+    window.speechSynthesis?.cancel();
 
-      if (speechAudioRef.current) {
-        speechAudioRef.current.pause();
-        speechAudioRef.current.onended = null;
-        speechAudioRef.current.onerror = null;
-        speechAudioRef.current.onplay = null;
-        speechAudioRef.current = null;
+    if (speechAudioRef.current) {
+      speechAudioRef.current.pause();
+      speechAudioRef.current.onended = null;
+      speechAudioRef.current.onerror = null;
+      speechAudioRef.current.onplay = null;
+      speechAudioRef.current = null;
+    }
+
+    if (speechAudioUrlRef.current) {
+      URL.revokeObjectURL(speechAudioUrlRef.current);
+      speechAudioUrlRef.current = null;
+    }
+
+    if (mountedRef.current) {
+      setIsSpeaking(false);
+    }
+  }, []);
+
+  const handleBargeIn = useCallback(
+    (detectedAt = performance.now(), promptToken) => {
+      const controller = bargeInControllerRef.current;
+      const prompt = controller.getState();
+      const isFollowUpOffer = prompt.promptType === "follow-up-offer";
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] interruption callback fired", {
+          audioFlowState: prompt.phase,
+          phase: phaseRef.current,
+          monitorActive: prompt.armed,
+          alreadyTriggered: prompt.interrupted,
+          processing: processingRef.current,
+          detectedAt,
+        });
+      }
+      if (
+        prompt.token !== promptToken ||
+        !["question", "followup-confirmation"].includes(phaseRef.current) ||
+        (phaseRef.current === "followup-confirmation" && !isFollowUpOffer) ||
+        prompt.sessionId !== currentSessionIdRef.current ||
+        prompt.questionId !== currentQuestionRef.current?.id ||
+        processingRef.current ||
+        completedRef.current ||
+        terminatedRef.current
+      ) {
+        return;
       }
 
-      if (speechAudioUrlRef.current) {
-        URL.revokeObjectURL(speechAudioUrlRef.current);
-        speechAudioUrlRef.current = null;
+      const question = currentQuestionRef.current;
+      if (!question?.id || !controller.acceptInterruption(promptToken)) {
+        return;
       }
 
-      if (mountedRef.current) {
-        setIsSpeaking(false);
+      if (phaseRef.current === "question" && (
+        !interruptionContextRef.current ||
+        interruptionContextRef.current.question.id !== question.id
+      )) {
+        interruptionContextRef.current = {
+          generation: ++interruptionGenerationRef.current,
+          question: { ...question },
+          questionNumber: question.question_number,
+          sessionId: currentSessionIdRef.current,
+          detectedAt,
+        };
       }
-    }, []);
+
+      activeAnswerRequestIdRef.current =
+        activeAnswerRequestIdRef.current || createAnswerRequestId();
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] barge-in accepted", {
+          audioFlowState: controller.getState().phase,
+        });
+      }
+
+      cancelSpeech();
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] TTS cancelled after VAD", {
+          detectedAt,
+          cancelledAt: performance.now(),
+          cancellationLatencyMs: Number(
+            (performance.now() - detectedAt).toFixed(1),
+          ),
+          originalQuestionId: question.id,
+        });
+      }
+      controller.transition("listening", promptToken);
+
+      if (isFollowUpOffer) {
+        wantListeningRef.current = false;
+        recorderRef.current?.cancel();
+        setRecordingActive(false);
+      } else {
+        wantListeningRef.current = true;
+        acceptingSpeechRef.current = true;
+        speechBaseRef.current = "";
+        latestSpeechRef.current = "";
+        answerValueRef.current = "";
+        setAnswer("");
+        setCandidateSpeaking(true);
+        setIsListening(true);
+      }
+
+      speechActivityRef.current?.();
+
+      // The recorder is already running in monitor-only mode. startListening()
+      // attaches live recognition to that same recorder; it must not create a
+      // second microphone stream.
+      Promise.resolve(startListeningRef.current?.()).catch((error) => {
+        console.warn(
+          "[audio-debug] could not start interruption listener:",
+          error,
+        );
+        if (
+          mountedRef.current &&
+          (isFollowUpOffer || recorderRef.current?.isActive())
+        ) {
+          setIsListening(true);
+          setError(isFollowUpOffer
+            ? "Speech recognition could not start. Use the follow-up buttons."
+            : "Live speech preview could not start. Your microphone recording is still active and will be transcribed automatically.");
+        }
+      });
+    },
+    [cancelSpeech],
+  );
+
+  useEffect(() => {
+    handleBargeInRef.current = handleBargeIn;
+  }, [handleBargeIn]);
 
   /*
    * ============================================================
@@ -1421,132 +1323,127 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const stopMedia =
-    useCallback(() => {
-      if (mainSilenceTimerRef.current) {
-        clearTimeout(mainSilenceTimerRef.current);
-        mainSilenceTimerRef.current = null;
-      }
-      answerListeningStartedRef.current = false;
-      if (candidateSpeakingTimerRef.current) {
-        clearTimeout(candidateSpeakingTimerRef.current);
-        candidateSpeakingTimerRef.current = null;
-      }
+  const stopMedia = useCallback(() => {
+    questionPromptGenerationRef.current += 1;
+    bargeInControllerRef.current?.invalidate();
+    questionAudioPrefetcherRef.current?.clear();
+    mainQuestionsRef.current = [];
+    setInterruptionUnavailable(false);
+    wantListeningRef.current = false;
+    acceptingSpeechRef.current = false;
+    if (mainSilenceTimerRef.current) {
+      clearTimeout(mainSilenceTimerRef.current);
+      mainSilenceTimerRef.current = null;
+    }
+    if (recognitionRestartTimerRef.current) {
+      clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
+    }
+    if (followUpRecognitionRetryTimerRef.current) {
+      clearTimeout(followUpRecognitionRetryTimerRef.current);
+      followUpRecognitionRetryTimerRef.current = null;
+    }
+    answerListeningStartedRef.current = false;
+    processingAttemptRef.current = null;
+    processingRef.current = false;
+    setProcessing(false);
+    setTranscribing(false);
+    setIsListening(false);
+    if (candidateSpeakingTimerRef.current) {
+      clearTimeout(candidateSpeakingTimerRef.current);
+      candidateSpeakingTimerRef.current = null;
+    }
 
-      /*
-       * Stop speech recognition
-       */
-      if (
-        recognitionRef.current
-      ) {
+    /*
+     * Stop speech recognition
+     */
+    if (recognitionRef.current) {
+      try {
+        wantListeningRef.current = false;
+        recognitionRef.current.stop();
+      } catch {}
+    }
+
+    /*
+     * Stop answer audio recording
+     */
+    recorderRef.current?.cancel();
+    setRecordingActive(false);
+
+    /*
+     * Stop camera
+     */
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => {
         try {
-          wantListeningRef.current = false;
-recognitionRef.current.stop();
+          track.stop();
         } catch {}
-      }
+      });
 
-      /*
-       * Stop answer audio recording
-       */
-      recorderRef.current?.cancel();
-      setRecordingActive(false);
+      streamRef.current = null;
+    }
 
-      /*
-       * Stop camera
-       */
-      if (streamRef.current) {
-        streamRef.current
-          .getTracks()
-          .forEach((track) => {
-            try {
-              track.stop();
-            } catch {}
-          });
+    /*
+     * Clear video
+     */
+    if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {}
 
-        streamRef.current = null;
-      }
+      videoRef.current.srcObject = null;
+    }
 
-      /*
-       * Clear video
-       */
-      if (videoRef.current) {
-        try {
-          videoRef.current.pause();
-        } catch {}
+    /*
+     * Stop TTS
+     */
+    cancelSpeech();
 
-        videoRef.current.srcObject =
-          null;
-      }
+    /*
+     * Stop monitoring loop
+     */
+    if (monitoringFrameRef.current) {
+      cancelAnimationFrame(monitoringFrameRef.current);
 
-      /*
-       * Stop TTS
-       */
-      cancelSpeech();
+      monitoringFrameRef.current = null;
+    }
 
-      /*
-       * Stop monitoring loop
-       */
-      if (
-        monitoringFrameRef.current
-      ) {
-        cancelAnimationFrame(
-          monitoringFrameRef.current
-        );
+    monitoringRunningRef.current = false;
 
-        monitoringFrameRef.current =
-          null;
-      }
+    /*
+     * Reset timers
+     */
+    noFaceSinceRef.current = null;
 
-      monitoringRunningRef.current =
-        false;
+    multipleFaceSinceRef.current = null;
 
-      /*
-       * Reset timers
-       */
-      noFaceSinceRef.current =
-        null;
+    eyesClosedSinceRef.current = null;
 
-      multipleFaceSinceRef.current =
-        null;
+    lookingAwaySinceRef.current = null;
 
-      eyesClosedSinceRef.current =
-        null;
+    lookDownSinceRef.current = null;
 
-      lookingAwaySinceRef.current =
-        null;
+    lookDownCountedRef.current = false;
 
-      lookDownSinceRef.current =
-        null;
+    downEpisodesRef.current = [];
 
-      lookDownCountedRef.current =
-        false;
+    phoneSinceRef.current = null;
 
-      downEpisodesRef.current =
-        [];
+    phoneLastSeenRef.current = 0;
 
-      phoneSinceRef.current =
-        null;
+    /*
+     * Disable states
+     */
+    setCameraEnabled(false);
 
-      phoneLastSeenRef.current =
-        0;
+    setFaceDetectionEnabled(false);
 
-      /*
-       * Disable states
-       */
-      setCameraEnabled(false);
+    setEyeGazeEnabled(false);
 
-      setFaceDetectionEnabled(false);
+    setFaceStatus("Face detection OFF");
 
-      setEyeGazeEnabled(false);
-
-      setFaceStatus(
-        "Face detection OFF"
-      );
-
-      setEyeStatus(
-        "Eye/Gaze detection OFF"
-      );
-    }, [cancelSpeech]);
+    setEyeStatus("Eye/Gaze detection OFF");
+  }, [cancelSpeech]);
 
   /*
    * ============================================================
@@ -1554,64 +1451,40 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const terminateInterview =
-    useCallback(
-      async (reason) => {
-        if (
-          completedRef.current ||
-          terminatedRef.current
-        ) {
-          return;
-        }
+  const terminateInterview = useCallback(
+    async (reason) => {
+      if (completedRef.current || terminatedRef.current) {
+        return;
+      }
 
-        terminatedRef.current =
-          true;
+      terminatedRef.current = true;
 
-        processingRef.current =
-          false;
+      processingRef.current = false;
 
-        stopMedia();
+      stopMedia();
 
-        if (
-          mountedRef.current
-        ) {
-          setProcessing(false);
-          setPhase("terminated");
-        }
+      if (mountedRef.current) {
+        setProcessing(false);
+        setPhase("terminated");
+      }
 
-        console.warn(
-          "INTERVIEW TERMINATED:",
-          reason
-        );
+      console.warn("INTERVIEW TERMINATED:", reason);
 
-        try {
-          await api.post(
-            "/interview-monitoring/terminate",
-            {
-              session_id:
-                sessionId,
-              reason,
-            }
-          );
+      try {
+        await api.post("/interview-monitoring/terminate", {
+          session_id: sessionId,
+          reason,
+        });
 
-          console.log(
-            "Termination saved successfully."
-          );
-        } catch (err) {
-          console.error(
-            "Termination API failed:",
-            err
-          );
-        }
-      },
-      [
-        sessionId,
-        stopMedia,
-      ]
-    );
+        console.log("Termination saved successfully.");
+      } catch (err) {
+        console.error("Termination API failed:", err);
+      }
+    },
+    [sessionId, stopMedia],
+  );
 
-  terminateInterviewRef.current =
-    terminateInterview;
+  terminateInterviewRef.current = terminateInterview;
 
   /*
    * ============================================================
@@ -1625,49 +1498,30 @@ recognitionRef.current.stop();
     }
 
     const anyMonitoringEnabled =
-      cameraEnabled ||
-      faceDetectionEnabled ||
-      eyeGazeEnabled;
+      cameraEnabled || faceDetectionEnabled || eyeGazeEnabled;
 
     if (!anyMonitoringEnabled) {
       return;
     }
 
-    const handleVisibilityChange =
-      () => {
-        if (!document.hidden) {
-          return;
-        }
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        return;
+      }
 
-        if (
-          completedRef.current ||
-          terminatedRef.current
-        ) {
-          return;
-        }
+      if (completedRef.current || terminatedRef.current) {
+        return;
+      }
 
-        flagViolationRef.current?.(
-          "candidate_left_interview_page"
-        );
-      };
+      flagViolationRef.current?.("candidate_left_interview_page");
+    };
 
-    document.addEventListener(
-      "visibilitychange",
-      handleVisibilityChange
-    );
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      document.removeEventListener(
-        "visibilitychange",
-        handleVisibilityChange
-      );
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [
-    sessionId,
-    cameraEnabled,
-    faceDetectionEnabled,
-    eyeGazeEnabled,
-  ]);
+  }, [sessionId, cameraEnabled, faceDetectionEnabled, eyeGazeEnabled]);
 
   /*
    * ============================================================
@@ -1680,13 +1534,9 @@ recognitionRef.current.stop();
       return;
     }
 
-    const timer =
-      setInterval(() => {
-        setElapsedSeconds(
-          (previous) =>
-            previous + 1
-        );
-      }, 1000);
+    const timer = setInterval(() => {
+      setElapsedSeconds((previous) => previous + 1);
+    }, 1000);
 
     return () => {
       clearInterval(timer);
@@ -1719,15 +1569,12 @@ recognitionRef.current.stop();
         warmupSpeakingTimerRef.current = null;
       }
 
-      if (
-        faceLandmarkerRef.current
-      ) {
+      if (faceLandmarkerRef.current) {
         try {
           faceLandmarkerRef.current.close();
         } catch {}
 
-        faceLandmarkerRef.current =
-          null;
+        faceLandmarkerRef.current = null;
       }
     };
   }, [stopMedia]);
@@ -1738,257 +1585,746 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const speakText =
-    useCallback(
-      async (text) => {
-        if (!text) {
+  const speakText = useCallback(
+    async (
+      text,
+      requestId = activeAnswerRequestIdRef.current,
+      prefetchedAudioBlob = null,
+    ) => {
+      if (!text) {
+        return;
+      }
+
+      const finalizationMarker = answerFinalizedAtRef.current;
+      let ttsResponseReceivedAt = null;
+      const logPlaybackLatency = (source) => {
+        if (!AUDIO_DEBUG) {
           return;
         }
+        const playbackStartedAt = performance.now();
+        console.info("[latency] interviewer audio playback started", {
+          requestId: requestId || null,
+          source,
+          ttsResponseToPlaybackMs:
+            ttsResponseReceivedAt === null
+              ? null
+              : Math.round(playbackStartedAt - ttsResponseReceivedAt),
+          answerSubmissionToPlaybackMs:
+            answerSubmissionStartedAtRef.current === null
+              ? null
+              : Math.round(
+                  playbackStartedAt - answerSubmissionStartedAtRef.current,
+                ),
+        });
+      };
+      const logPlaybackStart = () => {
+        if (
+          !AUDIO_DEBUG ||
+          !finalizationMarker ||
+          answerFinalizedAtRef.current !== finalizationMarker
+        ) {
+          return;
+        }
+        console.info("[audio-debug] answer-finalization-to-playback", {
+          elapsedMs: Math.round(performance.now() - finalizationMarker),
+        });
+        answerFinalizedAtRef.current = null;
+      };
 
-        cancelSpeech();
-        const generation = speechGenerationRef.current;
-        const pendingCancellation = () => undefined;
-        speechCancelRef.current = pendingCancellation;
+      cancelSpeech();
+      const generation = speechGenerationRef.current;
+      const pendingCancellation = () => undefined;
+      speechCancelRef.current = pendingCancellation;
 
-        const isCurrent = () =>
-          mountedRef.current &&
-          generation === speechGenerationRef.current;
+      const isCurrent = () =>
+        mountedRef.current && generation === speechGenerationRef.current;
 
-        const browserFallback = () =>
-          new Promise((resolve, reject) => {
-            if (!isCurrent()) {
-              resolve();
+      const browserFallback = () =>
+        new Promise((resolve, reject) => {
+          if (!isCurrent()) {
+            resolve();
+            return;
+          }
+          if (!window.speechSynthesis) {
+            reject(new Error("Speech synthesis is unavailable."));
+            return;
+          }
+
+          let settled = false;
+          let utterance;
+          let watchdog = null;
+          const finish = (error) => {
+            if (settled) {
               return;
             }
-            if (!window.speechSynthesis) {
-              reject(new Error("Speech synthesis is unavailable."));
-              return;
-            }
 
-            let settled = false;
-            let utterance;
-            const finish = (error) => {
-              if (settled) {
-                return;
-              }
-
-              settled = true;
-              if (utterance) {
-                utterance.onstart = null;
-                utterance.onend = null;
-                utterance.onerror = null;
-              }
-              if (speechCancelRef.current === finish) {
-                speechCancelRef.current = null;
-              }
-              if (isCurrent()) {
-                setIsSpeaking(false);
-              }
-              if (error) {
-                reject(error);
-              } else {
-                resolve();
-              }
-            };
-
-            speechCancelRef.current = finish;
-
-            // Chrome sometimes never fires onend / onerror (no voices
-            // installed, tab in background ...). Never wait forever:
-            // after roughly the time the text needs, carry on.
-            const watchdog = setTimeout(
-              () => finish(),
-              Math.max(4000, String(text).length * 90 + 2000),
-            );
-            const done = (error) => {
+            settled = true;
+            if (watchdog) {
               clearTimeout(watchdog);
-              finish(error);
-            };
-
-            try {
-              utterance = buildUtterance(text, DEFAULT_VOICE_ID);
-              utterance.onstart = () => {
-                if (isCurrent()) {
-                  setIsSpeaking(true);
-                }
-              };
-              utterance.onend = () => done();
-              utterance.onerror = (event) =>
-                // "interrupted" / "canceled" happen when a new prompt
-                // replaces the old one - that is not a failure.
-                event?.error === "interrupted" || event?.error === "canceled"
-                  ? done()
-                  : done(new Error(`Browser speech playback failed (${event?.error || "unknown"}).`));
-              window.speechSynthesis.speak(utterance);
-            } catch (error) {
-              console.warn("Browser speech fallback failed.", error);
-              done(error);
+              watchdog = null;
             }
-          });
-
-        // Google TTS already answered "not configured" (503) once in this
-        // session -> go straight to the browser voice, no extra wait.
-        if (googleTtsDownRef.current) {
-          try {
-            await browserFallback();
-          } catch (error) {
-            console.warn("Browser speech failed; continuing without voice.", error);
-          } finally {
-            if (generation === speechGenerationRef.current && mountedRef.current) {
+            if (utterance) {
+              utterance.onstart = null;
+              utterance.onend = null;
+              utterance.onerror = null;
+            }
+            if (speechCancelRef.current === finish) {
+              speechCancelRef.current = null;
+            }
+            if (isCurrent()) {
               setIsSpeaking(false);
             }
-          }
-          return;
-        }
-
-        try {
-          const response = await api.post(
-            `/interviews/${interviewId}/speech`,
-            { text },
-            { responseType: "blob" },
-          );
-
-          if (!isCurrent()) {
-            return;
-          }
-
-          // 204 = Google voice is not configured on the server.
-          // Use the browser voice for the rest of this session.
-          if (response.status === 204 || !response.data?.size) {
-            googleTtsDownRef.current = true;
-            try {
-              await browserFallback();
-            } catch (fallbackError) {
-              console.warn("Browser speech failed; continuing without voice.", fallbackError);
-            }
-            return;
-          }
-
-          const audioUrl = URL.createObjectURL(response.data);
-          speechAudioUrlRef.current = audioUrl;
-
-          const audio = new Audio(audioUrl);
-          speechAudioRef.current = audio;
-
-          const releaseAudio = () => {
-            audio.onplay = null;
-            audio.onended = null;
-            audio.onerror = null;
-            if (speechAudioRef.current === audio) {
-              speechAudioRef.current = null;
-            }
-            if (speechAudioUrlRef.current === audioUrl) {
-              URL.revokeObjectURL(audioUrl);
-              speechAudioUrlRef.current = null;
+            if (error) {
+              reject(error);
+            } else {
+              resolve();
             }
           };
 
-          await new Promise((resolve, reject) => {
-            let settled = false;
+          speechCancelRef.current = finish;
 
-            const finish = () => {
-              if (settled) {
-                return;
-              }
-              settled = true;
-              audio.onended = null;
-              audio.onerror = null;
-              if (speechCancelRef.current === finish) {
-                speechCancelRef.current = null;
-              }
-              resolve();
-            };
+          // Chrome sometimes never fires onend / onerror (no voices
+          // installed, tab in background ...). Never wait forever:
+          // after roughly the time the text needs, carry on.
+          watchdog = setTimeout(
+            () => finish(),
+            Math.max(4000, String(text).length * 90 + 2000),
+          );
+          const done = (error) => {
+            clearTimeout(watchdog);
+            finish(error);
+          };
 
-            const fail = (error) => {
-              if (settled) {
-                return;
-              }
-              settled = true;
-              audio.onended = null;
-              audio.onerror = null;
-              if (speechCancelRef.current === finish) {
-                speechCancelRef.current = null;
-              }
-              releaseAudio();
-              reject(error);
-            };
-
-            speechCancelRef.current = finish;
-            audio.onplay = () => {
+          try {
+            utterance = buildUtterance(text, DEFAULT_VOICE_ID);
+            utterance.onstart = () => {
+              logPlaybackStart();
+              logPlaybackLatency("browser-speech-synthesis");
               if (isCurrent()) {
                 setIsSpeaking(true);
               }
             };
-            audio.onended = finish;
-            audio.onerror = () =>
-              fail(new Error("Google TTS audio playback failed."));
-            audio.play().catch(fail);
-          });
-        } catch (error) {
-          const status = error?.response?.status;
-          if (status === 503 || status === 501 || status === 404) {
-            googleTtsDownRef.current = true;
+            utterance.onend = () => done();
+            utterance.onerror = (event) =>
+              // "interrupted" / "canceled" happen when a new prompt
+              // replaces the old one - that is not a failure.
+              event?.error === "interrupted" || event?.error === "canceled"
+                ? done()
+                : done(
+                    new Error(
+                      `Browser speech playback failed (${event?.error || "unknown"}).`,
+                    ),
+                  );
+            window.speechSynthesis.speak(utterance);
+          } catch (error) {
+            console.warn("Browser speech fallback failed.", error);
+            done(error);
           }
-          if (isCurrent()) {
-            console.warn("Google TTS failed; using browser speech.", error);
+        });
+
+      // Google TTS already answered "not configured" (503) once in this
+      // session -> go straight to the browser voice, no extra wait.
+      if (googleTtsDownRef.current && !prefetchedAudioBlob) {
+        try {
+          await browserFallback();
+        } catch (error) {
+          console.warn(
+            "Browser speech failed; continuing without voice.",
+            error,
+          );
+        } finally {
+          if (
+            generation === speechGenerationRef.current &&
+            mountedRef.current
+          ) {
+            setIsSpeaking(false);
+          }
+        }
+        return;
+      }
+
+      try {
+        if (!prefetchedAudioBlob) {
+        const streamRequestStartedAt = performance.now();
+        const streamController = new AbortController();
+        let streamedPlaybackStarted = false;
+        const cancelStream = () => streamController.abort();
+        speechCancelRef.current = cancelStream;
+        try {
+          const streamResponse = await postStreaming(
+            `/interviews/${interviewId}/speech/stream`,
+            { text },
+            {
+              signal: streamController.signal,
+              headers: requestId
+                ? { "X-Answer-Request-ID": requestId }
+                : {},
+            },
+          );
+          if (!isCurrent()) {
+            return;
+          }
+
+          if (streamResponse.status === 204) {
+            googleTtsDownRef.current = true;
+            speechCancelRef.current = pendingCancellation;
             try {
               await browserFallback();
             } catch (fallbackError) {
-              // The question text is already on screen. A missing voice
-              // must not stop listening / auto-transcription / next step.
-              console.warn("Browser speech failed; continuing without voice.", fallbackError);
+              console.warn(
+                "Browser speech failed; continuing without voice.",
+                fallbackError,
+              );
             }
+            return;
           }
-        } finally {
-          if (generation === speechGenerationRef.current) {
-            setIsSpeaking(false);
 
-            if (speechCancelRef.current === pendingCancellation) {
-              speechCancelRef.current = null;
-            }
+          if (!streamResponse.ok) {
+            const streamError = new Error(
+              "Google streaming TTS request failed.",
+            );
+            streamError.response = { status: streamResponse.status };
+            throw streamError;
+          }
 
-            if (speechAudioRef.current) {
-              speechAudioRef.current.pause();
-              speechAudioRef.current.onended = null;
-              speechAudioRef.current.onerror = null;
-              speechAudioRef.current.onplay = null;
-              speechAudioRef.current = null;
-            }
+          ttsResponseReceivedAt = performance.now();
+          if (AUDIO_DEBUG) {
+            console.info("[latency] interviewer TTS stream opened", {
+              requestId: requestId || null,
+              elapsedMs: Math.round(
+                ttsResponseReceivedAt - streamRequestStartedAt,
+              ),
+            });
+          }
 
-            if (speechAudioUrlRef.current) {
-              URL.revokeObjectURL(speechAudioUrlRef.current);
-              speechAudioUrlRef.current = null;
+          await playPcmStream(streamResponse, {
+            signal: streamController.signal,
+            isCurrent,
+            onPlaybackStart: () => {
+              streamedPlaybackStarted = true;
+              logPlaybackStart();
+              logPlaybackLatency("google-cloud-tts-stream");
+              if (isCurrent()) {
+                setIsSpeaking(true);
+              }
+            },
+          });
+          if (speechCancelRef.current === cancelStream) {
+            speechCancelRef.current = pendingCancellation;
+          }
+          return;
+        } catch (streamError) {
+          if (!isCurrent() || streamError?.name === "AbortError") {
+            return;
+          }
+
+          if (streamedPlaybackStarted) {
+            speechCancelRef.current = pendingCancellation;
+            console.warn(
+              "Google TTS stream stopped after playback began; using browser speech.",
+              streamError,
+            );
+            try {
+              await browserFallback();
+            } catch (fallbackError) {
+              console.warn(
+                "Browser speech failed; continuing without voice.",
+                fallbackError,
+              );
             }
+            return;
+          }
+          if (streamError?.response?.status === 503) {
+            googleTtsDownRef.current = true;
+            speechCancelRef.current = pendingCancellation;
+            try {
+              await browserFallback();
+            } catch (fallbackError) {
+              console.warn(
+                "Browser speech failed; continuing without voice.",
+                fallbackError,
+              );
+            }
+            return;
+          }
+          if (AUDIO_DEBUG) {
+            console.info("[latency] streaming TTS unavailable before playback", {
+              requestId: requestId || null,
+              elapsedMs: Math.round(
+                performance.now() - streamRequestStartedAt,
+              ),
+              status: streamError?.response?.status || null,
+            });
           }
         }
+        }
+
+        speechCancelRef.current = pendingCancellation;
+        const ttsRequestStartedAt = performance.now();
+        const response = prefetchedAudioBlob
+          ? { status: 200, data: prefetchedAudioBlob }
+          : await api.post(
+              `/interviews/${interviewId}/speech`,
+              { text },
+              {
+                responseType: "blob",
+                headers: requestId
+                  ? { "X-Answer-Request-ID": requestId }
+                  : {},
+              },
+            );
+        ttsResponseReceivedAt = performance.now();
+        if (AUDIO_DEBUG) {
+          console.info("[latency] interviewer TTS response received", {
+            requestId: requestId || null,
+            elapsedMs: Math.round(ttsResponseReceivedAt - ttsRequestStartedAt),
+            audioBytes: response.data?.size || 0,
+          });
+        }
+
+        if (!isCurrent()) {
+          return;
+        }
+
+        // 204 = Google voice is not configured on the server.
+        // Use the browser voice for the rest of this session.
+        if (response.status === 204 || !response.data?.size) {
+          googleTtsDownRef.current = true;
+          try {
+            await browserFallback();
+          } catch (fallbackError) {
+            console.warn(
+              "Browser speech failed; continuing without voice.",
+              fallbackError,
+            );
+          }
+          return;
+        }
+
+        const audioUrl = URL.createObjectURL(response.data);
+        speechAudioUrlRef.current = audioUrl;
+
+        const audio = new Audio(audioUrl);
+        speechAudioRef.current = audio;
+
+        const releaseAudio = () => {
+          audio.onplay = null;
+          audio.onended = null;
+          audio.onerror = null;
+          if (speechAudioRef.current === audio) {
+            speechAudioRef.current = null;
+          }
+          if (speechAudioUrlRef.current === audioUrl) {
+            URL.revokeObjectURL(audioUrl);
+            speechAudioUrlRef.current = null;
+          }
+        };
+
+        await new Promise((resolve, reject) => {
+          let settled = false;
+
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            audio.onended = null;
+            audio.onerror = null;
+            if (speechCancelRef.current === finish) {
+              speechCancelRef.current = null;
+            }
+            resolve();
+          };
+
+          const fail = (error) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            audio.onended = null;
+            audio.onerror = null;
+            if (speechCancelRef.current === finish) {
+              speechCancelRef.current = null;
+            }
+            releaseAudio();
+            reject(error);
+          };
+
+          speechCancelRef.current = finish;
+          audio.onplay = () => {
+            logPlaybackStart();
+            logPlaybackLatency("google-cloud-tts");
+            if (isCurrent()) {
+              setIsSpeaking(true);
+            }
+          };
+          audio.onended = finish;
+          audio.onerror = () =>
+            fail(new Error("Google TTS audio playback failed."));
+          audio.play().catch(fail);
+        });
+      } catch (error) {
+        const status = error?.response?.status;
+        if (status === 503 || status === 501 || status === 404) {
+          googleTtsDownRef.current = true;
+        }
+        if (isCurrent()) {
+          console.warn("Google TTS failed; using browser speech.", error);
+          try {
+            await browserFallback();
+          } catch (fallbackError) {
+            // The question text is already on screen. A missing voice
+            // must not stop listening / auto-transcription / next step.
+            console.warn(
+              "Browser speech failed; continuing without voice.",
+              fallbackError,
+            );
+          }
+        }
+      } finally {
+        if (
+          finalizationMarker &&
+          answerFinalizedAtRef.current === finalizationMarker
+        ) {
+          if (AUDIO_DEBUG) {
+            console.info(
+              "[audio-debug] answer playback start was not observed",
+            );
+          }
+          answerFinalizedAtRef.current = null;
+        }
+        if (generation === speechGenerationRef.current) {
+          setIsSpeaking(false);
+
+          if (speechCancelRef.current === pendingCancellation) {
+            speechCancelRef.current = null;
+          }
+
+          if (speechAudioRef.current) {
+            speechAudioRef.current.pause();
+            speechAudioRef.current.onended = null;
+            speechAudioRef.current.onerror = null;
+            speechAudioRef.current.onplay = null;
+            speechAudioRef.current = null;
+          }
+
+          if (speechAudioUrlRef.current) {
+            URL.revokeObjectURL(speechAudioUrlRef.current);
+            speechAudioUrlRef.current = null;
+          }
+        }
+      }
+    },
+    [cancelSpeech, interviewId],
+  );
+
+  const armPrompt = useCallback(async (promptType) => {
+    setInterruptionUnavailable(false);
+    let token = 0;
+    const result = await bargeInControllerRef.current.armPrompt({
+      sessionId: currentSessionIdRef.current,
+      questionId: currentQuestionRef.current?.id,
+      promptType,
+      startRecorder: () => {
+        if (!canRecordAudio()) {
+          return false;
+        }
+        return recorderRef.current.start({
+          monitorOnly: true,
+          vad: ANSWER_VAD_DEFAULTS,
+          debugAudio: AUDIO_DEBUG,
+          getAudioFlowState: () =>
+            bargeInControllerRef.current.getState().phase,
+          onVoiceActivity: () => speechActivityRef.current?.(),
+          onSpeechStart: () =>
+            handleBargeInRef.current?.(performance.now(), token),
+          onStateChange: (active) => {
+            if (mountedRef.current) {
+              setRecordingActive(active);
+            }
+          },
+          onRecordingInterruption: () => {
+            if (mountedRef.current) {
+              setRecordingActive(false);
+              setError(
+                "Microphone recording was interrupted. Processing will continue with the captured speech.",
+              );
+            }
+          },
+        });
       },
-      [cancelSpeech, interviewId],
-    );
+      isVadAvailable: () => recorderRef.current.isVoiceActivityAvailable(),
+      cancelRecorder: () => recorderRef.current.cancel(),
+    });
+    token = result.token;
+
+    if (result.stale || !bargeInControllerRef.current.isCurrent(token)) {
+      return result;
+    }
+
+    setRecordingActive(recorderRef.current.isActive());
+    if (!result.armed) {
+      setInterruptionUnavailable(true);
+      console.error(
+        "Barge-in unavailable after recorder/VAD startup retry.",
+        result.error || new Error("Recorder or VAD unavailable"),
+      );
+    }
+    bargeInControllerRef.current.transition("speaking", token, {
+      armed: result.armed,
+    });
+    return result;
+  }, []);
 
   const speakQuestion = useCallback(
     (text) => {
-      void speakText(text)
-        .then(() => {
-          if (
-            mountedRef.current &&
-            phaseRef.current === "question" &&
-            !processingRef.current &&
-            !completedRef.current &&
-            !terminatedRef.current
-          ) {
-            startListeningRef.current?.();
+      const speechRequestId = activeAnswerRequestIdRef.current;
+      activeAnswerRequestIdRef.current = createAnswerRequestId();
+      answerAttemptGenerationRef.current += 1;
+      const promptGeneration = ++questionPromptGenerationRef.current;
+      const promptQuestionId = currentQuestionRef.current?.id;
+      const promptSessionId = currentSessionIdRef.current;
+      const isCurrentPrompt = () =>
+        mountedRef.current &&
+        promptGeneration === questionPromptGenerationRef.current &&
+        currentSessionIdRef.current === promptSessionId &&
+        currentQuestionRef.current?.id === promptQuestionId;
+
+      const speakWithBargeInMonitoring = async () => {
+        const promptType = interruptionReplayRef.current
+          ? "replay"
+          : currentQuestionRef.current?.is_follow_up
+            ? "follow-up-question"
+            : "main-question";
+        let prefetchedAudioBlob = null;
+        if (!currentQuestionRef.current?.is_follow_up && promptQuestionId) {
+          try {
+            prefetchedAudioBlob =
+              await questionAudioPrefetcherRef.current.getAudio(
+                { id: promptQuestionId, question: text },
+                () =>
+                  isCurrentPrompt() &&
+                  currentQuestionRef.current?.id === promptQuestionId,
+              );
+          } catch (error) {
+            console.warn("Cached question audio could not be used.", error);
           }
-        })
-        .catch((error) => {
+        }
+
+        if (
+          !isCurrentPrompt() ||
+          completedRef.current ||
+          terminatedRef.current
+        ) {
+          return;
+        }
+
+        if (
+          AUDIO_DEBUG &&
+          !currentQuestionRef.current?.is_follow_up &&
+          promptQuestionId
+        ) {
+          console.info(
+            prefetchedAudioBlob
+              ? "[latency] main-question TTS cache hit"
+              : "[latency] main-question TTS cache miss",
+            {
+              questionId: promptQuestionId,
+            },
+          );
+        }
+
+        const armedPrompt = await armPrompt(promptType);
+        if (
+          !isCurrentPrompt() ||
+          completedRef.current ||
+          terminatedRef.current ||
+          armedPrompt.stale ||
+          bargeInControllerRef.current.getState().interrupted
+        ) {
+          return;
+        }
+
+        if (AUDIO_DEBUG) {
+          console.info("[audio-debug] microphone monitor initialized", {
+            recorderStarted: recorderRef.current.isActive(),
+            vadAvailable: recorderRef.current.isVoiceActivityAvailable(),
+            audioFlowState: bargeInControllerRef.current.getState().phase,
+            mimeType: recorderRef.current.getMimeType?.() || "unknown",
+          });
+        }
+
+        try {
+          await speakText(text, speechRequestId, prefetchedAudioBlob);
+        } catch (error) {
           console.error("Question speech failed:", error);
           if (mountedRef.current) {
             setError(
-              "Question playback failed. You can retry listening or type your answer."
+              "Question playback failed. You can retry listening or type your answer.",
             );
           }
-        });
+        }
+
+        if (
+          !isCurrentPrompt() ||
+          completedRef.current ||
+          terminatedRef.current ||
+          bargeInControllerRef.current.getState().interrupted
+        ) {
+          return;
+        }
+
+        const replayGeneration = interruptionReplayRef.current;
+        if (
+          replayGeneration &&
+          interruptionContextRef.current?.generation === replayGeneration &&
+          interruptionContextRef.current.question.question === text
+        ) {
+          const replayedQuestionNumber =
+            interruptionContextRef.current.questionNumber;
+          interruptionContextRef.current = null;
+          interruptionReplayRef.current = null;
+          if (AUDIO_DEBUG) {
+            console.info("[audio-debug] original question replay completed", {
+              questionId: currentQuestionRef.current?.id,
+              questionNumber: replayedQuestionNumber,
+            });
+          }
+        }
+
+        if (recorderRef.current?.isActive()) {
+          await recorderRef.current.resetForAnswer();
+        }
+
+        if (
+          !isCurrentPrompt() ||
+          phaseRef.current !== "question" ||
+          processingRef.current ||
+          completedRef.current ||
+          terminatedRef.current ||
+          bargeInControllerRef.current.getState().interrupted
+        ) {
+          return;
+        }
+
+        bargeInControllerRef.current.disarmPrompt(
+          armedPrompt.token,
+          "listening",
+        );
+        setInterruptionUnavailable(false);
+        startListeningRef.current?.();
+      };
+
+      void speakWithBargeInMonitoring();
     },
-    [speakText],
+    [armPrompt, speakText],
+  );
+
+  const speakInterruptionRecovery = useCallback(
+    async (responseText, context, repeatQuestionOnly = false) => {
+      if (
+        !context ||
+        !mountedRef.current ||
+        currentQuestionRef.current?.id !== context.question.id
+      ) {
+        return;
+      }
+
+      questionPromptGenerationRef.current += 1;
+      activeAnswerRequestIdRef.current = createAnswerRequestId();
+      answerAttemptGenerationRef.current += 1;
+      processingRef.current = false;
+      finishAnswerPendingRef.current = false;
+      wantListeningRef.current = false;
+      acceptingSpeechRef.current = false;
+      setProcessing(false);
+      setTranscribing(false);
+      setIsListening(false);
+      setCandidateSpeaking(false);
+      setInterruptionUnavailable(false);
+      setError("");
+      setAnswer("");
+      answerValueRef.current = "";
+      latestSpeechRef.current = "";
+      speechBaseRef.current = "";
+      userEditedRef.current = false;
+
+      interruptionReplayRef.current = null;
+
+      if (mainSilenceTimerRef.current) {
+        clearTimeout(mainSilenceTimerRef.current);
+        mainSilenceTimerRef.current = null;
+      }
+
+      if (repeatQuestionOnly) {
+        interruptionReplayRef.current = context.generation;
+        speakQuestion(context.question.question);
+        return;
+      }
+
+      const armedPrompt = await armPrompt("recovery");
+
+      if (
+        !mountedRef.current ||
+        currentQuestionRef.current?.id !== context.question.id ||
+        armedPrompt.stale ||
+        bargeInControllerRef.current.getState().interrupted
+      ) {
+        return;
+      }
+
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] interruption recovery speech started", {
+          intentResponse: !repeatQuestionOnly,
+          questionId: context.question.id,
+          questionNumber: context.questionNumber,
+          generation: context.generation,
+        });
+      }
+      // A failed TTS request must not strand the interview here.
+      // speakText normally falls back to browser speech, but keep recovery
+      // moving even if an unexpected playback error escapes that function.
+      try {
+        await speakText(
+          String(responseText || "").trim() ||
+            "I understand. Let me repeat the question.",
+        );
+      } catch (speechError) {
+        console.error(
+          "[audio-debug] interruption response playback failed; replaying question",
+          speechError,
+        );
+      }
+
+      if (
+        !mountedRef.current ||
+        interruptionContextRef.current?.generation !== context.generation ||
+        currentQuestionRef.current?.id !== context.question.id ||
+        bargeInControllerRef.current.getState().interrupted
+      ) {
+        return;
+      }
+
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] interruption response playback completed", {
+          questionId: context.question.id,
+          generation: context.generation,
+        });
+      }
+      bargeInControllerRef.current.disarmPrompt(
+        armedPrompt.token,
+        "recovery",
+      );
+      interruptionReplayRef.current = context.generation;
+      if (AUDIO_DEBUG) {
+        console.info("[audio-debug] replaying original question", {
+          questionId: context.question.id,
+          questionNumber: context.questionNumber,
+        });
+      }
+      speakQuestion(context.question.question);
+    },
+    [armPrompt, speakQuestion, speakText],
   );
 
   const confirmReady = useCallback(() => {
@@ -1999,7 +2335,9 @@ recognitionRef.current.stop();
 
   const finishWarmup = useCallback(
     async (reply) => {
-      const cleanReply = String(reply || "").trim().slice(0, 400);
+      const cleanReply = String(reply || "")
+        .trim()
+        .slice(0, 400);
 
       if (
         !cleanReply ||
@@ -2032,11 +2370,9 @@ recognitionRef.current.stop();
           {
             session_id: sessionId,
             answer: cleanReply,
-          }
+          },
         );
-        const acknowledgment = String(
-          warmupResponse?.data?.text || ""
-        ).trim();
+        const acknowledgment = String(warmupResponse?.data?.text || "").trim();
 
         if (!acknowledgment) {
           throw new Error("The warm-up response was empty.");
@@ -2080,7 +2416,7 @@ recognitionRef.current.stop();
           setWarmupVoiceError(
             error?.response?.data?.detail ||
               error?.message ||
-              "The response could not be prepared or spoken. Retry or type your reply."
+              "The response could not be prepared or spoken. Retry or type your reply.",
           );
         }
       } finally {
@@ -2089,11 +2425,7 @@ recognitionRef.current.stop();
           setWarmupSubmitting(false);
         }
 
-        if (
-          mountedRef.current &&
-          !warmupHandledRef.current &&
-          replyPlayed
-        ) {
+        if (mountedRef.current && !warmupHandledRef.current && replyPlayed) {
           setTimeout(() => startWarmupListeningRef.current?.(), 0);
         }
       }
@@ -2131,8 +2463,7 @@ recognitionRef.current.stop();
     warmupListeningRef.current = true;
     setWarmupCandidateSpeaking(false);
     const SpeechRecognitionApi =
-      window.SpeechRecognition ||
-      window.webkitSpeechRecognition;
+      window.SpeechRecognition || window.webkitSpeechRecognition;
     const recordingStarted = canRecordAudio()
       ? await warmupRecorderRef.current.start()
       : false;
@@ -2147,16 +2478,14 @@ recognitionRef.current.stop();
         setWarmupListening(true);
         setWarmupManualInput(true);
         setWarmupVoiceError(
-          "Automatic speech recognition is unavailable. Stop the recording when you finish, or type your reply."
+          "Automatic speech recognition is unavailable. Stop the recording when you finish, or type your reply.",
         );
         return;
       }
 
       warmupListeningRef.current = false;
       setWarmupManualInput(true);
-      setWarmupVoiceError(
-        "Voice input is unavailable. Type your reply below."
-      );
+      setWarmupVoiceError("Voice input is unavailable. Type your reply below.");
       return;
     }
 
@@ -2192,7 +2521,7 @@ recognitionRef.current.stop();
       }
       warmupSpeakingTimerRef.current = setTimeout(
         () => setWarmupCandidateSpeaking(false),
-        700
+        700,
       );
     };
 
@@ -2203,7 +2532,10 @@ recognitionRef.current.stop();
 
       // Candidate stayed silent a few seconds: listen again
       // automatically (twice) instead of falling back to typing.
-      if (event?.error === "no-speech" && warmupNoSpeechRetriesRef.current < 2) {
+      if (
+        event?.error === "no-speech" &&
+        warmupNoSpeechRetriesRef.current < 2
+      ) {
         warmupNoSpeechRetriesRef.current += 1;
         failed = true;
         retryAfterSilence = true;
@@ -2228,7 +2560,7 @@ recognitionRef.current.stop();
           ? "Microphone permission was denied. Allow microphone access or type your reply."
           : event?.error === "audio-capture"
             ? "No microphone was found. Check your microphone or type your reply."
-            : "Speech recognition failed. Try the microphone again or type your reply."
+            : "Speech recognition failed. Try the microphone again or type your reply.",
       );
     };
 
@@ -2244,7 +2576,11 @@ recognitionRef.current.stop();
         warmupSpeakingTimerRef.current = null;
       }
 
-      if (retryAfterSilence && !warmupRequestInFlightRef.current && !warmupHandledRef.current) {
+      if (
+        retryAfterSilence &&
+        !warmupRequestInFlightRef.current &&
+        !warmupHandledRef.current
+      ) {
         setTimeout(() => startWarmupListeningRef.current?.(), 300);
         return;
       }
@@ -2276,14 +2612,16 @@ recognitionRef.current.stop();
                   throw error;
                 }
                 setWarmupVoiceError(
-                  "Audio transcription was unavailable; using the live speech transcript."
+                  "Audio transcription was unavailable; using the live speech transcript.",
                 );
               }
             }
           }
 
           if (!finalTranscript) {
-            throw new Error("No speech was recognized. Try again or type your reply.");
+            throw new Error(
+              "No speech was recognized. Try again or type your reply.",
+            );
           }
 
           setWarmupDraft(finalTranscript);
@@ -2295,7 +2633,7 @@ recognitionRef.current.stop();
           setWarmupVoiceError(
             error?.response?.data?.detail ||
               error?.message ||
-              "Your response could not be processed. Try again or type your reply."
+              "Your response could not be processed. Try again or type your reply.",
           );
         } finally {
           if (mountedRef.current) {
@@ -2316,7 +2654,7 @@ recognitionRef.current.stop();
       setWarmupListening(false);
       setWarmupManualInput(true);
       setWarmupVoiceError(
-        "Microphone could not start. Check permission or type your reply."
+        "Microphone could not start. Check permission or type your reply.",
       );
     }
   }, [finishWarmup, interviewId]);
@@ -2341,7 +2679,7 @@ recognitionRef.current.stop();
       const transcript = await transcribeAnswer(interviewId, audio);
       if (!transcript) {
         throw new Error(
-          "No speech was transcribed. Try recording again or type your reply."
+          "No speech was transcribed. Try recording again or type your reply.",
         );
       }
 
@@ -2353,7 +2691,7 @@ recognitionRef.current.stop();
         setWarmupVoiceError(
           error?.response?.data?.detail ||
             error?.message ||
-            "The recording could not be transcribed. Try again or type your reply."
+            "The recording could not be transcribed. Try again or type your reply.",
         );
       }
     } finally {
@@ -2397,9 +2735,10 @@ recognitionRef.current.stop();
       console.warn("Warm-up microphone permission was not granted:", error);
       setWarmupManualInput(true);
       setWarmupVoiceError(
-        error?.name === "NotAllowedError" || error?.name === "PermissionDeniedError"
+        error?.name === "NotAllowedError" ||
+          error?.name === "PermissionDeniedError"
           ? "Microphone permission was denied. You can type your reply or retry microphone access."
-          : "Microphone access is unavailable. You can type your reply or retry."
+          : "Microphone access is unavailable. You can type your reply or retry.",
       );
     }
 
@@ -2413,7 +2752,7 @@ recognitionRef.current.stop();
     } catch (error) {
       console.error("Warm-up greeting playback failed:", error);
       setWarmupVoiceError(
-        "The greeting could not be played. Retry the greeting or enter your reply below."
+        "The greeting could not be played. Retry the greeting or enter your reply below.",
       );
     } finally {
       if (mountedRef.current) {
@@ -2434,7 +2773,7 @@ recognitionRef.current.stop();
     } catch (error) {
       console.error("Warm-up prompt playback failed:", error);
       setWarmupVoiceError(
-        "The prompt could not be played. You can retry or type your reply."
+        "The prompt could not be played. You can retry or type your reply.",
       );
     }
   }, [speakText, startWarmupListening]);
@@ -2445,64 +2784,437 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const showQuestion =
-    useCallback(
-      (rawQuestion) => {
-        const question =
-          normalizeQuestion(
-            rawQuestion
-          );
+  const showQuestion = useCallback(
+    (rawQuestion) => {
+      const question = normalizeQuestion(rawQuestion);
 
+      if (!question || !question.question) {
+        setError("Invalid question received from server.");
+
+        setProcessing(false);
+
+        return;
+      }
+
+      if (currentQuestionRef.current?.id !== question.id) {
+        interruptionContextRef.current = null;
+        interruptionReplayRef.current = null;
+      }
+
+      console.log("DISPLAYING QUESTION:", question);
+
+      currentQuestionRef.current = question;
+
+      setCurrentQuestion(question);
+
+      setQuestionNumber(Number(question.question_number) || 1);
+
+      if (Number(question.total_questions) > 0) {
+        setTotalQuestions(Number(question.total_questions));
+      }
+
+      acceptingSpeechRef.current = false;
+      bargeInControllerRef.current.invalidate();
+      setInterruptionUnavailable(false);
+      lastSpeechActivityAtRef.current = null;
+      answerValueRef.current = "";
+      setAnswer("");
+
+      latestSpeechRef.current = "";
+      speechBaseRef.current = "";
+      userEditedRef.current = false;
+      recorderRef.current?.cancel();
+      setRecordingActive(false);
+      setTextFallback(false);
+      setCandidateSpeaking(false);
+      processingRef.current = false;
+      processingAttemptRef.current = null;
+      setProcessing(false);
+      setTranscribing(false);
+      setIsListening(false);
+      wantListeningRef.current = false;
+      finishAnswerPendingRef.current = false;
+      answerListeningStartedRef.current = false;
+      if (candidateSpeakingTimerRef.current) {
+        clearTimeout(candidateSpeakingTimerRef.current);
+        candidateSpeakingTimerRef.current = null;
+      }
+      if (mainSilenceTimerRef.current) {
+        clearTimeout(mainSilenceTimerRef.current);
+        mainSilenceTimerRef.current = null;
+      }
+
+      setFollowUpQuestion(null);
+
+      setFollowUpConfirmation(false);
+
+      setError("");
+
+      phaseRef.current = "question";
+      setPhase("question");
+
+      if (recognitionRef.current) {
+        try {
+          wantListeningRef.current = false;
+          recognitionRef.current.stop();
+        } catch {}
+      }
+
+      speakQuestion(question.question);
+    },
+    [speakQuestion],
+  );
+
+  /*
+   * ============================================================
+   * COMPLETE INTERVIEW
+   * ============================================================
+   */
+
+  const completeInterview = useCallback(() => {
+    if (completedRef.current || terminatedRef.current) {
+      return;
+    }
+
+    completedRef.current = true;
+
+    processingRef.current = false;
+
+    flushGazeRef.current?.();
+
+    stopMedia();
+
+    setProcessing(false);
+
+    setPhase("completed");
+
+    // spoken thank-you
+    void speakText(CLOSING_SPEECH).catch((error) => {
+      console.error("Closing speech failed:", error);
+    });
+
+    // Thank-you email + "we will contact you if selected".
+    // The candidate does not get a report or scores.
+    api.post(`/hiring/sessions/${sessionId}/submitted`).catch((err) => {
+      console.warn("Submit confirmation failed:", err);
+    });
+  }, [interviewId, sessionId, navigate, stopMedia, speakText]);
+
+  /*
+   * ============================================================
+   * FOLLOW-UP EXTRACTION
+   * ============================================================
+   */
+
+  const extractFollowUpQuestion = useCallback((data, parameters) => {
+    const candidates = [
+      parameters?.follow_up_question,
+      parameters?.followUpQuestion,
+      parameters?.follow_up_question_text,
+      parameters?.followUpQuestionText,
+      data?.follow_up_question,
+      data?.followUpQuestion,
+      data?.follow_up_question_text,
+      data?.followUpQuestionText,
+      data?.result?.follow_up_question,
+      data?.data?.follow_up_question,
+      data?.response?.follow_up_question,
+    ];
+
+    for (const candidate of candidates) {
+      const normalized = normalizeValue(candidate);
+
+      if (typeof normalized === "string" && normalized.trim()) {
+        return normalized.trim();
+      }
+    }
+
+    return null;
+  }, []);
+
+  /*
+   * ============================================================
+   * NEXT QUESTION EXTRACTION
+   * ============================================================
+   */
+
+  const extractNextQuestion = useCallback((data, parameters) => {
+    const rawNextQuestion =
+      parameters?.next_question ||
+      parameters?.nextQuestion ||
+      data?.next_question ||
+      data?.nextQuestion ||
+      data?.result?.next_question ||
+      data?.result?.nextQuestion ||
+      data?.data?.next_question ||
+      data?.response?.next_question ||
+      null;
+
+    if (rawNextQuestion) {
+      return normalizeQuestion(rawNextQuestion);
+    }
+
+    const directQuestion = parameters?.question || data?.question;
+
+    if (!directQuestion) {
+      return null;
+    }
+
+    return normalizeQuestion({
+      id:
+        parameters?.question_id ||
+        parameters?.questionId ||
+        data?.question_id ||
+        data?.questionId ||
+        null,
+
+      question: directQuestion,
+
+      question_number:
+        parameters?.question_number ??
+        parameters?.questionNumber ??
+        data?.question_number ??
+        data?.questionNumber ??
+        1,
+
+      total_questions:
+        parameters?.total_questions ??
+        parameters?.totalQuestions ??
+        data?.total_questions ??
+        data?.totalQuestions ??
+        null,
+
+      category: parameters?.category || data?.category || "technical",
+
+      difficulty: parameters?.difficulty || data?.difficulty || null,
+
+      question_type:
+        parameters?.question_type ||
+        parameters?.questionType ||
+        data?.question_type ||
+        data?.questionType ||
+        "technical",
+
+      is_follow_up:
+        parameters?.is_follow_up ??
+        parameters?.isFollowUp ??
+        data?.is_follow_up ??
+        data?.isFollowUp ??
+        false,
+
+      parent_question_id:
+        parameters?.parent_question_id ||
+        parameters?.parentQuestionId ||
+        data?.parent_question_id ||
+        data?.parentQuestionId ||
+        null,
+    });
+  }, []);
+
+  /*
+   * ============================================================
+   * HANDLE DIALOGFLOW RESPONSE
+   * ============================================================
+   */
+
+  const handleDialogflowResponse = useCallback(
+    (responseData) => {
+      if (!responseData) {
+        throw new Error("Empty response from backend.");
+      }
+
+      const data =
+        responseData?.data && typeof responseData.data === "object"
+          ? responseData.data
+          : responseData;
+
+      const parameters = getMergedParameters(data);
+
+      const interviewGuard =
+        parameters?.interview_guard ||
+        data?.interview_guard ||
+        null;
+
+      if (interviewGuard) {
+        const activeQuestion = currentQuestionRef.current;
+        const guardQuestionId = String(
+          interviewGuard.question_id || activeQuestion?.id || "",
+        );
         if (
-          !question ||
-          !question.question
+          !activeQuestion?.id ||
+          guardQuestionId !== String(activeQuestion.id)
         ) {
-          setError(
-            "Invalid question received from server."
-          );
+          if (AUDIO_DEBUG) {
+            console.warn("[audio-debug] ignored stale interview guard", {
+              guardQuestionId,
+              activeQuestionId: activeQuestion?.id || null,
+            });
+          }
+          setProcessing(false);
+          return;
+        }
+
+        const context =
+          interruptionContextRef.current ||
+          {
+            generation: ++interruptionGenerationRef.current,
+            question: { ...activeQuestion },
+            questionNumber:
+              interviewGuard.question_number ??
+              activeQuestion.question_number,
+            sessionId,
+            detectedAt: performance.now(),
+          };
+        interruptionContextRef.current = context;
+
+        const category = String(
+          interviewGuard.category || "UNCLEAR",
+        ).toUpperCase();
+        if (AUDIO_DEBUG) {
+          console.info("[audio-debug] unified interview guard decision", {
+            category,
+            questionId: activeQuestion.id,
+            questionNumber: context.questionNumber,
+          });
+        }
+        void speakInterruptionRecovery(
+          String(interviewGuard.response || ""),
+          context,
+          category === "REPEAT_REQUEST",
+        );
+        return;
+      }
+
+      const nextAction = normalizeAction(
+        parameters?.next_action ??
+          parameters?.nextAction ??
+          data?.next_action ??
+          data?.nextAction,
+      );
+
+      console.log("NEXT ACTION:", nextAction);
+
+      /*
+       * COMPLETION
+       */
+
+      const completed =
+        isTrue(parameters?.completed) ||
+        isTrue(parameters?.interview_completed) ||
+        isTrue(parameters?.interviewCompleted) ||
+        isTrue(data?.completed) ||
+        isTrue(data?.interview_completed) ||
+        isTrue(data?.interviewCompleted) ||
+        nextAction === "complete" ||
+        nextAction === "completed";
+
+      if (completed) {
+        completeInterview();
+        return;
+      }
+
+      /*
+       * FOLLOW-UP REQUIRED
+       */
+
+      const followUpRequired =
+        isTrue(parameters?.follow_up_required) ||
+        isTrue(parameters?.followUpRequired) ||
+        isTrue(parameters?.is_follow_up_required) ||
+        isTrue(parameters?.isFollowUpRequired) ||
+        isTrue(data?.follow_up_required) ||
+        isTrue(data?.followUpRequired);
+
+      /*
+       * The candidate is never asked "do you want a follow-up?".
+       * The interviewer's settings decide; a follow-up simply
+       * arrives as the next question (handled below).
+       */
+
+      /*
+       * DIRECT FOLLOW-UP
+       */
+
+      if (
+        nextAction === "follow_up" ||
+        nextAction === "followup" ||
+        nextAction === "ask_follow_up_confirmation" ||
+        nextAction === "follow_up_confirmation"
+      ) {
+        const backendFollowUp = extractFollowUpQuestion(data, parameters);
+
+        if (!backendFollowUp) {
+          setError("Follow-up question was not received from server.");
 
           setProcessing(false);
 
           return;
         }
 
-        console.log(
-          "DISPLAYING QUESTION:",
-          question
-        );
+        const current = currentQuestionRef.current;
 
-        currentQuestionRef.current =
-          question;
+        const followUp = normalizeQuestion({
+          id:
+            parameters?.follow_up_question_id ||
+            parameters?.followUpQuestionId ||
+            data?.follow_up_question_id ||
+            data?.followUpQuestionId ||
+            null,
 
-        setCurrentQuestion(
-          question
-        );
+          question: backendFollowUp,
 
-        setQuestionNumber(
-          Number(
-            question.question_number
-          ) || 1
-        );
+          question_number:
+            parameters?.question_number ??
+            parameters?.questionNumber ??
+            current?.question_number ??
+            questionNumber,
 
-        if (Number(question.total_questions) > 0) {
-          setTotalQuestions(
-            Number(question.total_questions)
-          );
+          total_questions:
+            parameters?.total_questions ??
+            parameters?.totalQuestions ??
+            current?.total_questions ??
+            totalQuestions,
+
+          question_type:
+            parameters?.question_type ||
+            parameters?.questionType ||
+            "follow_up",
+
+          category: parameters?.category || current?.category || "technical",
+
+          difficulty: parameters?.difficulty || current?.difficulty || null,
+
+          is_follow_up: true,
+
+          parent_question_id:
+            parameters?.parent_question_id ||
+            parameters?.parentQuestionId ||
+            current?.id ||
+            null,
+        });
+
+        if (!followUp) {
+          setError("Invalid follow-up question received.");
+
+          setProcessing(false);
+
+          return;
         }
 
-        acceptingSpeechRef.current = false;
-        speculativeRef.current = null;
-        speechSinceSnapshotRef.current = false;
-        answerValueRef.current = "";
-        setAnswer("");
+        currentQuestionRef.current = followUp;
 
+        setCurrentQuestion(followUp);
+
+        setQuestionNumber(Number(followUp.question_number) || questionNumber);
+
+        acceptingSpeechRef.current = false;
+        answerValueRef.current = "";
+        recorderRef.current?.cancel();
+        setAnswer("");
         latestSpeechRef.current = "";
         speechBaseRef.current = "";
         userEditedRef.current = false;
-        recorderRef.current?.cancel();
-        setRecordingActive(false);
         setTextFallback(false);
-        finishAnswerPendingRef.current = false;
         answerListeningStartedRef.current = false;
         if (mainSilenceTimerRef.current) {
           clearTimeout(mainSilenceTimerRef.current);
@@ -2511,538 +3223,69 @@ recognitionRef.current.stop();
 
         setFollowUpQuestion(null);
 
-        setFollowUpConfirmation(
-          false
-        );
+        setFollowUpConfirmation(false);
 
         setError("");
 
         setProcessing(false);
 
+        phaseRef.current = "question";
         setPhase("question");
 
-        if (
-          recognitionRef.current
-        ) {
-          try {
-            wantListeningRef.current = false;
-recognitionRef.current.stop();
-          } catch {}
-        }
+        speakQuestion(followUp.question);
 
-        speakQuestion(
-          question.question
-        );
-      },
-      [speakQuestion]
-    );
-
-  /*
-   * ============================================================
-   * COMPLETE INTERVIEW
-   * ============================================================
-   */
-
-  const completeInterview =
-    useCallback(() => {
-      if (
-        completedRef.current ||
-        terminatedRef.current
-      ) {
         return;
       }
 
-      completedRef.current =
-        true;
+      /*
+       * NEXT MAIN QUESTION
+       */
 
-      processingRef.current =
-        false;
+      const nextQuestion = extractNextQuestion(data, parameters);
 
-      flushGazeRef.current?.();
-
-      stopMedia();
-
-      setProcessing(false);
-
-      setPhase("completed");
-
-      // spoken thank-you
-      void speakText(CLOSING_SPEECH).catch((error) => {
-        console.error("Closing speech failed:", error);
-      });
-
-      // Thank-you email + "we will contact you if selected".
-      // The candidate does not get a report or scores.
-      api
-        .post(
-          `/hiring/sessions/${sessionId}/submitted`
-        )
-        .catch((err) => {
-          console.warn(
-            "Submit confirmation failed:",
-            err
-          );
-        });
-    }, [
-      interviewId,
-      sessionId,
-      navigate,
-      stopMedia,
-      speakText,
-    ]);
-
-  /*
-   * ============================================================
-   * FOLLOW-UP EXTRACTION
-   * ============================================================
-   */
-
-  const extractFollowUpQuestion =
-    useCallback(
-      (
-        data,
-        parameters
-      ) => {
-        const candidates = [
-          parameters?.follow_up_question,
-          parameters?.followUpQuestion,
-          parameters?.follow_up_question_text,
-          parameters?.followUpQuestionText,
-          data?.follow_up_question,
-          data?.followUpQuestion,
-          data?.follow_up_question_text,
-          data?.followUpQuestionText,
-          data?.result?.follow_up_question,
-          data?.data?.follow_up_question,
-          data?.response?.follow_up_question,
-        ];
-
-        for (
-          const candidate of candidates
-        ) {
-          const normalized =
-            normalizeValue(candidate);
-
-          if (
-            typeof normalized ===
-              "string" &&
-            normalized.trim()
-          ) {
-            return normalized.trim();
-          }
-        }
-
-        return null;
-      },
-      []
-    );
-
-  /*
-   * ============================================================
-   * NEXT QUESTION EXTRACTION
-   * ============================================================
-   */
-
-  const extractNextQuestion =
-    useCallback(
-      (
-        data,
-        parameters
-      ) => {
-        const rawNextQuestion =
-          parameters?.next_question ||
-          parameters?.nextQuestion ||
-          data?.next_question ||
-          data?.nextQuestion ||
-          data?.result?.next_question ||
-          data?.result?.nextQuestion ||
-          data?.data?.next_question ||
-          data?.response?.next_question ||
-          null;
-
-        if (rawNextQuestion) {
-          return normalizeQuestion(
-            rawNextQuestion
-          );
-        }
-
-        const directQuestion =
-          parameters?.question ||
-          data?.question;
-
-        if (!directQuestion) {
-          return null;
-        }
-
-        return normalizeQuestion({
-          id:
-            parameters?.question_id ||
-            parameters?.questionId ||
-            data?.question_id ||
-            data?.questionId ||
-            null,
-
-          question:
-            directQuestion,
-
-          question_number:
-            parameters?.question_number ??
-            parameters?.questionNumber ??
-            data?.question_number ??
-            data?.questionNumber ??
-            1,
-
-          total_questions:
-            parameters?.total_questions ??
-            parameters?.totalQuestions ??
-            data?.total_questions ??
-            data?.totalQuestions ??
-            null,
-
-          category:
-            parameters?.category ||
-            data?.category ||
-            "technical",
-
-          difficulty:
-            parameters?.difficulty ||
-            data?.difficulty ||
-            null,
-
-          question_type:
-            parameters?.question_type ||
-            parameters?.questionType ||
-            data?.question_type ||
-            data?.questionType ||
-            "technical",
-
-          is_follow_up:
-            parameters?.is_follow_up ??
-            parameters?.isFollowUp ??
-            data?.is_follow_up ??
-            data?.isFollowUp ??
-            false,
-
-          parent_question_id:
-            parameters?.parent_question_id ||
-            parameters?.parentQuestionId ||
-            data?.parent_question_id ||
-            data?.parentQuestionId ||
-            null,
-        });
-      },
-      []
-    );
-
-  /*
-   * ============================================================
-   * HANDLE DIALOGFLOW RESPONSE
-   * ============================================================
-   */
-
-  const handleDialogflowResponse =
-    useCallback(
-      (responseData) => {
-        if (!responseData) {
-          throw new Error(
-            "Empty response from backend."
-          );
-        }
-
-        const data =
-          responseData?.data &&
-          typeof responseData.data ===
-            "object"
-            ? responseData.data
-            : responseData;
-
-        const parameters =
-          getMergedParameters(data);
-
-        const nextAction =
-          normalizeAction(
-            parameters?.next_action ??
-              parameters?.nextAction ??
-              data?.next_action ??
-              data?.nextAction
-          );
-
-        console.log(
-          "NEXT ACTION:",
-          nextAction
-        );
-
-        /*
-         * COMPLETION
-         */
-
-        const completed =
-          isTrue(
-            parameters?.completed
-          ) ||
-          isTrue(
-            parameters?.interview_completed
-          ) ||
-          isTrue(
-            parameters?.interviewCompleted
-          ) ||
-          isTrue(
-            data?.completed
-          ) ||
-          isTrue(
-            data?.interview_completed
-          ) ||
-          isTrue(
-            data?.interviewCompleted
-          ) ||
-          nextAction === "complete" ||
-          nextAction === "completed";
-
-        if (completed) {
-          completeInterview();
-          return;
-        }
-
-        /*
-         * FOLLOW-UP REQUIRED
-         */
-
-        const followUpRequired =
-          isTrue(
-            parameters?.follow_up_required
-          ) ||
-          isTrue(
-            parameters?.followUpRequired
-          ) ||
-          isTrue(
-            parameters?.is_follow_up_required
-          ) ||
-          isTrue(
-            parameters?.isFollowUpRequired
-          ) ||
-          isTrue(
-            data?.follow_up_required
-          ) ||
-          isTrue(
-            data?.followUpRequired
-          );
-
-        /*
-         * The candidate is never asked "do you want a follow-up?".
-         * The interviewer's settings decide; a follow-up simply
-         * arrives as the next question (handled below).
-         */
-
-        /*
-         * DIRECT FOLLOW-UP
-         */
-
-        if (
-          nextAction ===
-            "follow_up" ||
-          nextAction ===
-            "followup" ||
-          nextAction ===
-            "ask_follow_up_confirmation" ||
-          nextAction ===
-            "follow_up_confirmation"
-        ) {
-          const backendFollowUp =
-            extractFollowUpQuestion(
-              data,
-              parameters
-            );
-
-          if (!backendFollowUp) {
-            setError(
-              "Follow-up question was not received from server."
-            );
-
-            setProcessing(false);
-
-            return;
-          }
-
-          const current =
-            currentQuestionRef.current;
-
-          const followUp =
-            normalizeQuestion({
-              id:
-                parameters?.follow_up_question_id ||
-                parameters?.followUpQuestionId ||
-                data?.follow_up_question_id ||
-                data?.followUpQuestionId ||
-                null,
-
-              question:
-                backendFollowUp,
-
-              question_number:
-                parameters?.question_number ??
-                parameters?.questionNumber ??
-                current?.question_number ??
-                questionNumber,
-
-              total_questions:
-                parameters?.total_questions ??
-                parameters?.totalQuestions ??
-                current?.total_questions ??
-                totalQuestions,
-
-              question_type:
-                parameters?.question_type ||
-                parameters?.questionType ||
-                "follow_up",
-
-              category:
-                parameters?.category ||
-                current?.category ||
-                "technical",
-
-              difficulty:
-                parameters?.difficulty ||
-                current?.difficulty ||
-                null,
-
-              is_follow_up: true,
-
-              parent_question_id:
-                parameters?.parent_question_id ||
-                parameters?.parentQuestionId ||
-                current?.id ||
-                null,
-            });
-
-          if (!followUp) {
-            setError(
-              "Invalid follow-up question received."
-            );
-
-            setProcessing(false);
-
-            return;
-          }
-
-          currentQuestionRef.current =
-            followUp;
-
-          setCurrentQuestion(
-            followUp
-          );
-
-          setQuestionNumber(
-            Number(
-              followUp.question_number
-            ) || questionNumber
-          );
-
-          acceptingSpeechRef.current = false;
-          speculativeRef.current = null;
-          speechSinceSnapshotRef.current = false;
-          answerValueRef.current = "";
-          recorderRef.current?.cancel();
-          setAnswer("");
-          latestSpeechRef.current = "";
-          speechBaseRef.current = "";
-          userEditedRef.current = false;
-          setTextFallback(false);
-          answerListeningStartedRef.current = false;
-          if (mainSilenceTimerRef.current) {
-            clearTimeout(mainSilenceTimerRef.current);
-            mainSilenceTimerRef.current = null;
-          }
-
-          setFollowUpQuestion(null);
-
-          setFollowUpConfirmation(
-            false
-          );
-
-          setError("");
+      if (nextAction === "next_question") {
+        if (!nextQuestion) {
+          setError("Next question was not received from server.");
 
           setProcessing(false);
 
-          setPhase("question");
-
-          speakQuestion(
-            followUp.question
-          );
-
           return;
         }
 
-        /*
-         * NEXT MAIN QUESTION
-         */
+        showQuestion(nextQuestion);
 
-        const nextQuestion =
-          extractNextQuestion(
-            data,
-            parameters
-          );
+        return;
+      }
 
-        if (
-          nextAction ===
-          "next_question"
-        ) {
-          if (!nextQuestion) {
-            setError(
-              "Next question was not received from server."
-            );
+      /*
+       * FALLBACK
+       */
 
-            setProcessing(false);
+      const fallbackText =
+        normalizeValue(parameters?.text) ||
+        normalizeValue(data?.text) ||
+        normalizeValue(data?.fulfillment_text) ||
+        normalizeValue(data?.fulfillmentText);
 
-            return;
-          }
+      if (fallbackText) {
+        console.log("Backend message:", fallbackText);
+      }
 
-          showQuestion(
-            nextQuestion
-          );
+      setError("Unexpected response received from interview server.");
 
-          return;
-        }
-
-        /*
-         * FALLBACK
-         */
-
-        const fallbackText =
-          normalizeValue(
-            parameters?.text
-          ) ||
-          normalizeValue(
-            data?.text
-          ) ||
-          normalizeValue(
-            data?.fulfillment_text
-          ) ||
-          normalizeValue(
-            data?.fulfillmentText
-          );
-
-        if (fallbackText) {
-          console.log(
-            "Backend message:",
-            fallbackText
-          );
-        }
-
-        setError(
-          "Unexpected response received from interview server."
-        );
-
-        setProcessing(false);
-      },
-      [
-        completeInterview,
-        extractFollowUpQuestion,
-        extractNextQuestion,
-        questionNumber,
-        showQuestion,
-        speakQuestion,
-      ]
-    );
+      setProcessing(false);
+    },
+    [
+      completeInterview,
+      extractFollowUpQuestion,
+      extractNextQuestion,
+      questionNumber,
+      sessionId,
+      showQuestion,
+      speakInterruptionRecovery,
+      speakQuestion,
+    ],
+  );
 
   /*
    * ============================================================
@@ -3060,9 +3303,7 @@ recognitionRef.current.stop();
    */
   useEffect(() => {
     introPromiseRef.current = api
-      .get(
-        `/interviews/${interviewId}/company-intro/voice`
-      )
+      .get(`/interviews/${interviewId}/company-intro/voice`)
       .then((res) => {
         const d = res?.data || {};
 
@@ -3076,8 +3317,7 @@ recognitionRef.current.stop();
         // the AI intro usually already describes the role; only add
         // the one-line mention when it does not
         let spoken =
-          role &&
-          !d.text.toLowerCase().includes(role.toLowerCase())
+          role && !d.text.toLowerCase().includes(role.toLowerCase())
             ? `${d.text} Today's interview is for the ${role} role.`
             : d.text;
 
@@ -3113,8 +3353,7 @@ recognitionRef.current.stop();
     };
 
     // resumed interview: the candidate already heard it
-    const alreadyPlayed =
-      getSessionFlag(sessionId, "intro_played");
+    const alreadyPlayed = getSessionFlag(sessionId, "intro_played");
 
     if (alreadyPlayed) {
       return undefined;
@@ -3129,7 +3368,7 @@ recognitionRef.current.stop();
 
       if (text === null) {
         setError(
-          "The company introduction could not be loaded. Retry the connection before starting the interview."
+          "The company introduction could not be loaded. Retry the connection before starting the interview.",
         );
         setPhase("error");
         return;
@@ -3152,7 +3391,7 @@ recognitionRef.current.stop();
             console.error("Company introduction speech failed:", error);
             if (mountedRef.current) {
               setError(
-                "The company introduction could not be played. Retry the interview to try again."
+                "The company introduction could not be played. Retry the interview to try again.",
               );
               setPhase("error");
             }
@@ -3188,10 +3427,7 @@ recognitionRef.current.stop();
       : 800;
 
     const stepMs = 40;
-    const perStep = Math.max(
-      1,
-      Math.ceil(text.length / (totalMs / stepMs))
-    );
+    const perStep = Math.max(1, Math.ceil(text.length / (totalMs / stepMs)));
 
     let shown = 0;
 
@@ -3213,46 +3449,55 @@ recognitionRef.current.stop();
     if (!ready || !introDone) {
       return;
     }
+    if (initializedSessionRef.current === sessionId) {
+      return;
+    }
 
     let cancelled = false;
+    let initialization = interviewInitializationRef.current;
+    if (!initialization || initialization.sessionId !== sessionId) {
+      initialization = {
+        sessionId,
+        promise: api.post("/dialogflow/chat", {
+          session_id: sessionId,
+          text: "start",
+          parameters: {
+            session_id: sessionId,
+            interview_id: interviewId,
+            action: "start",
+          },
+        }),
+      };
+      interviewInitializationRef.current = initialization;
+    }
 
     async function initializeInterview() {
       try {
         setError("");
-
-        const response =
-          await api.post(
-            "/dialogflow/chat",
-            {
-              session_id:
-                sessionId,
-
-              text: "start",
-
-              parameters: {
-                session_id:
-                  sessionId,
-
-                interview_id:
-                  interviewId,
-
-                action: "start",
-              },
-            }
-          );
+        const response = await initialization.promise;
 
         if (
           cancelled ||
-          !mountedRef.current
+          !mountedRef.current ||
+          initializedSessionRef.current === sessionId
         ) {
           return;
         }
+        initializedSessionRef.current = sessionId;
 
-        const data =
-          response?.data;
+        const data = response?.data;
 
-        const parameters =
-          getMergedParameters(data);
+        const parameters = getMergedParameters(data);
+        const savedMainQuestions =
+          parameters?.main_questions || data?.main_questions;
+        if (Array.isArray(savedMainQuestions)) {
+          mainQuestionsRef.current = savedMainQuestions
+            .filter((question) => question?.id && question?.question)
+            .map((question) => ({
+              id: String(question.id),
+              question: String(question.question),
+            }));
+        }
 
         const rawQuestion =
           parameters?.next_question ||
@@ -3263,92 +3508,76 @@ recognitionRef.current.stop();
           data?.question;
 
         if (rawQuestion) {
-          const question =
-            normalizeQuestion(
-              rawQuestion,
-              {
-                id:
-                  parameters?.question_id ||
-                  parameters?.questionId ||
-                  data?.question_id ||
-                  data?.questionId ||
-                  null,
+          const question = normalizeQuestion(rawQuestion, {
+            id:
+              parameters?.question_id ||
+              parameters?.questionId ||
+              data?.question_id ||
+              data?.questionId ||
+              null,
 
-                question_number:
-                  parameters?.question_number ??
-                  parameters?.questionNumber ??
-                  data?.question_number ??
-                  data?.questionNumber ??
-                  1,
+            question_number:
+              parameters?.question_number ??
+              parameters?.questionNumber ??
+              data?.question_number ??
+              data?.questionNumber ??
+              1,
 
-                total_questions:
-                  parameters?.total_questions ??
-                  parameters?.totalQuestions ??
-                  data?.total_questions ??
-                  data?.totalQuestions ??
-                  null,
+            total_questions:
+              parameters?.total_questions ??
+              parameters?.totalQuestions ??
+              data?.total_questions ??
+              data?.totalQuestions ??
+              null,
 
-                category:
-                  parameters?.category ||
-                  data?.category ||
-                  "technical",
+            category: parameters?.category || data?.category || "technical",
 
-                difficulty:
-                  parameters?.difficulty ||
-                  data?.difficulty ||
-                  null,
+            difficulty: parameters?.difficulty || data?.difficulty || null,
 
-                question_type:
-                  parameters?.question_type ||
-                  parameters?.questionType ||
-                  data?.question_type ||
-                  data?.questionType ||
-                  "technical",
+            question_type:
+              parameters?.question_type ||
+              parameters?.questionType ||
+              data?.question_type ||
+              data?.questionType ||
+              "technical",
 
-                is_follow_up:
-                  parameters?.is_follow_up ??
-                  parameters?.isFollowUp ??
-                  data?.is_follow_up ??
-                  data?.isFollowUp ??
-                  false,
+            is_follow_up:
+              parameters?.is_follow_up ??
+              parameters?.isFollowUp ??
+              data?.is_follow_up ??
+              data?.isFollowUp ??
+              false,
 
-                parent_question_id:
-                  parameters?.parent_question_id ||
-                  parameters?.parentQuestionId ||
-                  data?.parent_question_id ||
-                  data?.parentQuestionId ||
-                  null,
-              }
-            );
+            parent_question_id:
+              parameters?.parent_question_id ||
+              parameters?.parentQuestionId ||
+              data?.parent_question_id ||
+              data?.parentQuestionId ||
+              null,
+          });
 
           if (question) {
-            showQuestion(
-              question
-            );
+            showQuestion(question);
 
             return;
           }
         }
 
-        handleDialogflowResponse(
-          data
-        );
+        handleDialogflowResponse(data);
       } catch (err) {
-        console.error(
-          "Interview initialization error:",
-          err
-        );
+        if (interviewInitializationRef.current === initialization) {
+          interviewInitializationRef.current = null;
+        }
+        console.error("Interview initialization error:", err);
 
-        if (
-          !mountedRef.current
-        ) {
+        if (!mountedRef.current) {
           return;
         }
 
         setError(
           err?.response?.data?.detail ||
             err?.message ||
-            "Failed to start interview."
+            "Failed to start interview.",
         );
 
         setPhase("error");
@@ -3391,41 +3620,71 @@ recognitionRef.current.stop();
       return;
     }
 
-    mainSilenceTimerRef.current = setTimeout(() => {
+    const expectedAttempt = {
+      sessionId: currentSessionIdRef.current,
+      questionId: currentQuestionRef.current?.id,
+      generation: answerAttemptGenerationRef.current,
+      requestId: activeAnswerRequestIdRef.current,
+    };
+    mainSilenceTimerRef.current = scheduleAnswerAttemptTimeout(() => {
       mainSilenceTimerRef.current = null;
       finishAfterSilenceRef.current?.();
-    }, 7000);
+    }, SILENCE_SECONDS * 1000, expectedAttempt, () => ({
+      sessionId: currentSessionIdRef.current,
+      questionId: currentQuestionRef.current?.id,
+      generation: answerAttemptGenerationRef.current,
+      requestId: activeAnswerRequestIdRef.current,
+    }), isCurrentAnswerAttempt);
 
-    // start transcribing early while the candidate is quiet
-    if (speculativeTimerRef.current) {
-      clearTimeout(speculativeTimerRef.current);
+  }, []);
+
+  const prefetchNextMainQuestionAudio = useCallback(() => {
+    const currentQuestion = currentQuestionRef.current;
+    const mainQuestions = mainQuestionsRef.current;
+    if (!currentQuestion?.id || !mainQuestions.length) {
+      return;
     }
-    speculativeTimerRef.current = setTimeout(() => {
-      speculativeTimerRef.current = null;
 
-      const snap = recorderRef.current?.snapshot?.();
-      if (
-        !snap ||
-        userEditedRef.current ||
-        processingRef.current ||
-        speculativeRef.current?.count === snap.count
-      ) {
-        return;
-      }
+    const currentMainQuestionId = currentQuestion.is_follow_up
+      ? currentQuestion.parent_question_id
+      : currentQuestion.id;
+    const currentIndex = mainQuestions.findIndex(
+      (question) => String(question.id) === String(currentMainQuestionId),
+    );
+    const nextQuestion =
+      currentIndex >= 0 ? mainQuestions[currentIndex + 1] : null;
+    if (!nextQuestion) {
+      return;
+    }
 
-      speechSinceSnapshotRef.current = false;
-      speculativeRef.current = {
-        count: snap.count,
-        promise: transcribeAnswer(interviewId, snap.blob).catch(
-          () => null
-        ),
-      };
-    }, 2500);
-  }, [interviewId]);
+    const sessionAtStart = currentSessionIdRef.current;
+    const startedAt = performance.now();
+    void questionAudioPrefetcherRef.current
+      .prefetch(nextQuestion)
+      .then((audio) => {
+        if (
+          !audio ||
+          sessionAtStart !== currentSessionIdRef.current ||
+          !AUDIO_DEBUG
+        ) {
+          return;
+        }
+        console.info("[latency] next main-question TTS prefetch completed", {
+          requestId: activeAnswerRequestIdRef.current || null,
+          questionId: nextQuestion.id,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          audioBytes: audio.size,
+        });
+      })
+      .catch((error) => {
+        console.warn("Next-question TTS prefetch failed.", error);
+      });
+  }, []);
+
+  prefetchNextMainQuestionAudioRef.current =
+    prefetchNextMainQuestionAudio;
 
   const noteCandidateSpeechActivity = useCallback(() => {
-    speechSinceSnapshotRef.current = true;
-
     if (
       !wantListeningRef.current ||
       phaseRef.current !== "question" ||
@@ -3436,293 +3695,477 @@ recognitionRef.current.stop();
       return;
     }
 
+    lastSpeechActivityAtRef.current = performance.now();
+    prefetchNextMainQuestionAudioRef.current?.();
     setCandidateSpeaking(true);
     if (candidateSpeakingTimerRef.current) {
       clearTimeout(candidateSpeakingTimerRef.current);
     }
-    candidateSpeakingTimerRef.current = setTimeout(
-      () => setCandidateSpeaking(false),
-      700
+    const expectedAttempt = {
+      sessionId: currentSessionIdRef.current,
+      questionId: currentQuestionRef.current?.id,
+      generation: answerAttemptGenerationRef.current,
+      requestId: activeAnswerRequestIdRef.current,
+    };
+    candidateSpeakingTimerRef.current = scheduleAnswerAttemptTimeout(
+      () => {
+        candidateSpeakingTimerRef.current = null;
+        setCandidateSpeaking(false);
+      },
+      700,
+      expectedAttempt,
+      () => ({
+        sessionId: currentSessionIdRef.current,
+        questionId: currentQuestionRef.current?.id,
+        generation: answerAttemptGenerationRef.current,
+        requestId: activeAnswerRequestIdRef.current,
+      }),
+      isCurrentAnswerAttempt,
     );
     resetAnswerSilenceTimer();
   }, [resetAnswerSilenceTimer]);
 
   speechActivityRef.current = noteCandidateSpeechActivity;
 
-  const submitAnswerWithText =
-    useCallback(
-      async (answerText) => {
-        if (
-          processingRef.current ||
-          completedRef.current ||
-          terminatedRef.current
-        ) {
+  const submitAnswerWithText = useCallback(
+    async (answerText) => {
+      if (
+        processingRef.current ||
+        completedRef.current ||
+        terminatedRef.current
+      ) {
+        return;
+      }
+
+      const requestId =
+        activeAnswerRequestIdRef.current || createAnswerRequestId();
+      activeAnswerRequestIdRef.current = requestId;
+      const submittedSessionId = currentSessionIdRef.current;
+      const submittedQuestionId = currentQuestionRef.current?.id;
+      const submittedAttemptGeneration = answerAttemptGenerationRef.current;
+      const userEditedAtStart = userEditedRef.current;
+      const hasRecordingAtStart = Boolean(recorderRef.current?.hasRecording());
+      answerSubmissionStartedAtRef.current = performance.now();
+      const answerProcessingStartedAt = performance.now();
+      const silenceWaitMs =
+        lastSpeechActivityAtRef.current === null
+          ? null
+          : Math.round(
+              answerProcessingStartedAt - lastSpeechActivityAtRef.current,
+            );
+      if (AUDIO_DEBUG) {
+        console.info("[latency] silence wait completed", {
+          requestId,
+          elapsedMs: silenceWaitMs,
+        });
+      }
+      const expectedAttempt = {
+        sessionId: submittedSessionId,
+        questionId: submittedQuestionId,
+        generation: submittedAttemptGeneration,
+        requestId,
+      };
+      const isCurrentAttempt = () =>
+        mountedRef.current &&
+        isCurrentAnswerAttempt(expectedAttempt, {
+          sessionId: currentSessionIdRef.current,
+          questionId: currentQuestionRef.current?.id,
+          generation: answerAttemptGenerationRef.current,
+          requestId: activeAnswerRequestIdRef.current,
+        });
+
+      if (mainSilenceTimerRef.current) {
+        clearTimeout(mainSilenceTimerRef.current);
+        mainSilenceTimerRef.current = null;
+      }
+      if (recognitionRestartTimerRef.current) {
+        clearTimeout(recognitionRestartTimerRef.current);
+        recognitionRestartTimerRef.current = null;
+      }
+      if (followUpRecognitionRetryTimerRef.current) {
+        clearTimeout(followUpRecognitionRetryTimerRef.current);
+        followUpRecognitionRetryTimerRef.current = null;
+      }
+
+      /*
+       * Lock the screen while the recording is transcribed so
+       * the answer cannot be sent twice.
+       */
+      processingRef.current = true;
+      processingAttemptRef.current = expectedAttempt;
+      const currentFlow = bargeInControllerRef.current.getState();
+      bargeInControllerRef.current.transition(
+        "processing",
+        currentFlow.token,
+        { armed: false },
+      );
+      setProcessing(true);
+
+      try {
+      let finalText = String(answerText || "");
+      const interruptionContext = interruptionContextRef.current;
+      const interruptionIsCurrent = () =>
+        Boolean(
+          interruptionContext &&
+            interruptionContext.sessionId === currentSessionIdRef.current &&
+            currentQuestionRef.current?.id ===
+              interruptionContext.question.id &&
+            interruptionContextRef.current?.generation ===
+              interruptionContext.generation,
+        );
+
+      // text is captured above; ignore any late recognition results
+      acceptingSpeechRef.current = false;
+
+
+      /*
+       * ACCURATE TRANSCRIPT: the browser's live recognition
+       * (preview only) misses words. If the answer was spoken,
+       * transcribe the complete recording on the server and use
+       * that text. If the candidate typed / edited the answer
+       * by hand, the typed text is used as it is.
+       */
+      if (hasRecordingAtStart) {
+        wantListeningRef.current = false;
+
+        try {
+          recognitionRef.current?.stop();
+        } catch {}
+
+        setTranscribing(true);
+
+        const recordingFinalizeStarted = performance.now();
+        let blob = null;
+        try {
+          blob = await recorderRef.current.stop();
+        } catch (stopError) {
+          console.error("Answer recording could not be finalized:", stopError);
+        }
+        if (!isCurrentAttempt()) {
           return;
         }
-
-        if (mainSilenceTimerRef.current) {
-          clearTimeout(mainSilenceTimerRef.current);
-          mainSilenceTimerRef.current = null;
+        answerFinalizedAtRef.current = blob ? performance.now() : null;
+        if (AUDIO_DEBUG) {
+          console.info("[audio-debug] answer recording finalized", {
+            requestId,
+            elapsedMs: Math.round(performance.now() - recordingFinalizeStarted),
+            answerProcessingElapsedMs: Math.round(
+              performance.now() - answerProcessingStartedAt,
+            ),
+            sinceLastSpeechActivityMs: silenceWaitMs,
+            bytes: blob?.size || 0,
+            mimeType: blob?.type || "",
+            questionId: currentQuestionRef.current?.id || null,
+          });
         }
+        setRecordingActive(false);
 
-        /*
-         * Lock the screen while the recording is transcribed so
-         * the answer cannot be sent twice.
-         */
-        processingRef.current =
-          true;
-
-        setProcessing(true);
-
-        let finalText =
-          String(
-            answerText || ""
-          );
-
-        // text is captured above; ignore any late recognition results
-        acceptingSpeechRef.current = false;
-
-        if (speculativeTimerRef.current) {
-          clearTimeout(speculativeTimerRef.current);
-          speculativeTimerRef.current = null;
-        }
-
-        /*
-         * ACCURATE TRANSCRIPT: the browser's live recognition
-         * (preview only) misses words. If the answer was spoken,
-         * transcribe the complete recording on the server and use
-         * that text. If the candidate typed / edited the answer
-         * by hand, the typed text is used as it is.
-         */
-        if (recorderRef.current?.hasRecording()) {
-          wantListeningRef.current = false;
-
+        if (blob && !userEditedAtStart) {
           try {
-            recognitionRef.current?.stop();
-          } catch {}
-
-          setTranscribing(true);
-
-          const blob =
-            await recorderRef.current.stop();
-          setRecordingActive(false);
-
-          if (
-            blob &&
-            !userEditedRef.current
-          ) {
-            try {
-              const speculative =
-                speculativeRef.current;
-
-              const reusable =
-                speculative &&
-                !speechSinceSnapshotRef.current;
-
-              let serverText = null;
-
-              if (reusable) {
-                serverText =
-                  await speculative.promise;
-              }
-
-              if (serverText === null) {
-                serverText =
-                  await transcribeAnswer(
-                    interviewId,
-                    blob
-                  );
-              }
-
-              // server text wins unless it looped / lost words
-              const accurate =
-                pickBestTranscript(
-                  finalText,
-                  serverText
-                );
-
-              if (accurate) {
-                finalText =
-                  accurate;
-
-                if (
-                  mountedRef.current
-                ) {
-                  setAnswer(accurate);
-                }
-              }
-            } catch (transcribeError) {
-              // keep the live text so the answer is never lost
-              console.error(
-                "Server transcription failed, using live text:",
-                transcribeError
-              );
+            const transcriptionStartedAt = performance.now();
+            const serverText = await transcribeAnswer(
+              interviewId,
+              blob,
+              requestId,
+            );
+            if (!isCurrentAttempt()) {
+              return;
             }
-          }
-
-          if (mountedRef.current) {
+            if (!serverText) {
+              throw new Error("No speech was transcribed.");
+            }
+            finalText = serverText;
+            if (mountedRef.current) {
+              setAnswer(serverText);
+            }
+            if (AUDIO_DEBUG) {
+              console.info("[latency] answer transcription stage completed", {
+                requestId,
+                elapsedMs: Math.round(
+                  performance.now() - transcriptionStartedAt,
+                ),
+                transcriptCharacters: String(serverText || "").length,
+              });
+            }
+          } catch (transcribeError) {
+            console.error("Final answer transcription failed:", transcribeError);
+            if (!isCurrentAttempt()) {
+              return;
+            }
             setTranscribing(false);
             setIsListening(false);
+            if (interruptionContext && interruptionIsCurrent()) {
+              void speakInterruptionRecovery(
+                "I couldn't hear that clearly. Please repeat your answer, and I'll return to the interview question.",
+                interruptionContext,
+              );
+            } else {
+              processingRef.current = false;
+              finishAnswerPendingRef.current = false;
+              acceptingSpeechRef.current = false;
+              wantListeningRef.current = false;
+              answerAttemptGenerationRef.current += 1;
+              activeAnswerRequestIdRef.current = createAnswerRequestId();
+              answerValueRef.current = "";
+              latestSpeechRef.current = "";
+              speechBaseRef.current = "";
+              userEditedRef.current = false;
+              setAnswer("");
+              setProcessing(false);
+              setTextFallback(true);
+              setError(
+                "I couldn't transcribe that recording. Your question is unchanged; please retry the microphone or enter your answer.",
+              );
+            }
+            return;
           }
-        }
-
-        const cleanAnswer =
-          finalText.trim();
-
-        if (!cleanAnswer) {
-          processingRef.current =
-            false;
-
-          if (mountedRef.current) {
+        } else if (!userEditedAtStart) {
+          if (isCurrentAttempt()) {
+            processingRef.current = false;
+            finishAnswerPendingRef.current = false;
+            setTranscribing(false);
+            setIsListening(false);
+            acceptingSpeechRef.current = false;
+            wantListeningRef.current = false;
+            answerAttemptGenerationRef.current += 1;
+            activeAnswerRequestIdRef.current = createAnswerRequestId();
+            answerValueRef.current = "";
+            latestSpeechRef.current = "";
+            speechBaseRef.current = "";
+            setAnswer("");
             setProcessing(false);
             setTextFallback(true);
             setError(
-              "No speech was recognized. Retry the microphone or enter your answer below."
+              "Your recording could not be finalized. Your question is unchanged; please retry the microphone or enter your answer.",
             );
           }
-
           return;
         }
 
-        const question =
-          currentQuestionRef.current;
+        if (mountedRef.current) {
+          setTranscribing(false);
+          setIsListening(false);
+        }
+      }
 
-        if (!question?.id) {
-          processingRef.current =
-            false;
+      if (!hasRecordingAtStart && !userEditedAtStart && canRecordAudio()) {
+        if (interruptionContext && interruptionIsCurrent()) {
+          void speakInterruptionRecovery(
+            "I couldn't hear that clearly. Please repeat your answer, and I'll return to the interview question.",
+            interruptionContext,
+          );
+        } else if (isCurrentAttempt()) {
+          processingRef.current = false;
+          finishAnswerPendingRef.current = false;
+          acceptingSpeechRef.current = false;
+          wantListeningRef.current = false;
+          answerAttemptGenerationRef.current += 1;
+          activeAnswerRequestIdRef.current = createAnswerRequestId();
+          setAnswer("");
+          answerValueRef.current = "";
+          latestSpeechRef.current = "";
+          speechBaseRef.current = "";
+          setProcessing(false);
+          setTextFallback(true);
+          setError(
+            "No complete recording was available. Your question is unchanged; retry the microphone or enter your answer.",
+          );
+        }
+        return;
+      }
 
+      if (!isCurrentAttempt()) {
+        return;
+      }
+
+      const cleanAnswer = resolveFinalAnswerText({
+        hasRecordedAudio: hasRecordingAtStart,
+        userEdited: userEditedAtStart,
+        typedText: answerText,
+        serverText: finalText,
+        liveText: answerText,
+        allowLiveFallback: !canRecordAudio(),
+      });
+
+      if (!cleanAnswer) {
+        if (interruptionContext) {
+          void speakInterruptionRecovery(
+            "I couldn't hear that clearly. Please repeat what you need, and I'll return to the interview question.",
+            interruptionContext,
+          );
+          return;
+        }
+
+        processingRef.current = false;
+
+        if (mountedRef.current) {
+          setProcessing(false);
+          setTextFallback(true);
+          setError(
+            "No speech was recognized. Retry the microphone or enter your answer below.",
+          );
+        }
+
+        return;
+      }
+
+      const question = currentQuestionRef.current;
+
+      if (!question?.id) {
+        processingRef.current = false;
+
+        if (mountedRef.current) {
+          setProcessing(false);
+
+          setError("Current question is missing.");
+        }
+
+        return;
+      }
+
+      if (interruptionContext) {
+        if (
+          !interruptionIsCurrent() ||
+          question.id !== interruptionContext.question.id
+        ) {
+          interruptionContextRef.current = null;
+          processingRef.current = false;
           if (mountedRef.current) {
             setProcessing(false);
-
             setError(
-              "Current question is missing."
+              "The interview question changed before the interruption could be processed. Please continue with the displayed question.",
             );
           }
+          return;
+        }
+      }
 
+      setError("");
+
+      if (recognitionRef.current) {
+        try {
+          wantListeningRef.current = false;
+          recognitionRef.current.stop();
+        } catch {}
+      }
+
+      cancelSpeech();
+
+      try {
+        const interruptionGeneration = interruptionContext?.generation ?? null;
+        const payload = {
+          interview_id: interviewId,
+
+          session_id: submittedSessionId,
+
+          question_id: question.id,
+
+          current_question_id: question.id,
+
+          candidate_answer: cleanAnswer,
+
+          parent_question_id: question.parent_question_id || null,
+
+          is_follow_up: Boolean(question.is_follow_up),
+
+          question_number: question.question_number,
+
+          question_type:
+            question.question_type ||
+            (question.is_follow_up ? "follow_up" : "main"),
+        };
+
+        if (AUDIO_DEBUG) {
+          console.info("[audio-debug] submitting final answer", {
+            questionId: question.id,
+            questionNumber: question.question_number,
+            answerWordCount: cleanAnswer.split(/\s+/).length,
+          });
+        }
+
+        const response = await api.post(
+          "/dialogflow/chat",
+          {
+            session_id: submittedSessionId,
+            text: cleanAnswer,
+            parameters: payload,
+          },
+          {
+            headers: { "X-Answer-Request-ID": requestId },
+          },
+        );
+        if (AUDIO_DEBUG) {
+          console.info("[latency] answer submission response received", {
+            requestId,
+            elapsedMs: Math.round(
+              performance.now() - answerSubmissionStartedAtRef.current,
+            ),
+          });
+        }
+
+        if (!isCurrentAttempt() || terminatedRef.current) {
           return;
         }
 
-        setError("");
+        if (
+          currentSessionIdRef.current !== submittedSessionId ||
+          currentQuestionRef.current?.id !== submittedQuestionId ||
+          (interruptionGeneration !== null &&
+            interruptionContextRef.current?.generation !==
+              interruptionGeneration)
+        ) {
+          if (AUDIO_DEBUG) {
+            console.warn("[audio-debug] ignored stale answer response", {
+              submittedQuestionId,
+              currentQuestionId: currentQuestionRef.current?.id || null,
+            });
+          }
+          return;
+        }
+
+        handleDialogflowResponse(response?.data);
+      } catch (err) {
+        console.error("Answer submission error:", err);
+
+        if (!mountedRef.current || terminatedRef.current) {
+          return;
+        }
+
+        setError(
+          err?.response?.data?.detail ||
+            err?.message ||
+            "Failed to process answer.",
+        );
+        setTextFallback(true);
+
+        setProcessing(false);
+      }
+      } finally {
+        const ownsProcessing =
+          processingAttemptRef.current === expectedAttempt;
+        if (ownsProcessing) {
+          processingAttemptRef.current = null;
+          processingRef.current = false;
+        }
 
         if (
-          recognitionRef.current
+          ownsProcessing &&
+          mountedRef.current &&
+          !terminatedRef.current
         ) {
-          try {
-            wantListeningRef.current = false;
-recognitionRef.current.stop();
-          } catch {}
-        }
-
-        cancelSpeech();
-
-        try {
-          const payload = {
-            interview_id:
-              interviewId,
-
-            session_id:
-              sessionId,
-
-            question_id:
-              question.id,
-
-            current_question_id:
-              question.id,
-
-            candidate_answer:
-              cleanAnswer,
-
-            parent_question_id:
-              question.parent_question_id ||
-              null,
-
-            is_follow_up:
-              Boolean(
-                question.is_follow_up
-              ),
-
-            question_number:
-              question.question_number,
-
-            question_type:
-              question.question_type ||
-              (
-                question.is_follow_up
-                  ? "follow_up"
-                  : "main"
-              ),
-          };
-
-          console.log(
-            "SUBMIT ANSWER PAYLOAD:",
-            payload
-          );
-
-          const response =
-            await api.post(
-              "/dialogflow/chat",
-              {
-                session_id:
-                  sessionId,
-
-                text:
-                  cleanAnswer,
-
-                parameters:
-                  payload,
-              }
-            );
-
-          if (
-            !mountedRef.current ||
-            terminatedRef.current
-          ) {
-            return;
-          }
-
-          handleDialogflowResponse(
-            response?.data
-          );
-        } catch (err) {
-          console.error(
-            "Answer submission error:",
-            err
-          );
-
-          if (
-            !mountedRef.current ||
-            terminatedRef.current
-          ) {
-            return;
-          }
-
-          setError(
-            err?.response?.data?.detail ||
-              err?.message ||
-              "Failed to process answer."
-          );
-          setTextFallback(true);
-
           setProcessing(false);
-        } finally {
-          processingRef.current =
-            false;
-
-          if (
-            mountedRef.current &&
-            !terminatedRef.current
-          ) {
-            setProcessing(false);
-          }
+          setTranscribing(false);
         }
-      },
-      [
-        cancelSpeech,
-        interviewId,
-        sessionId,
-        handleDialogflowResponse,
-      ]
-    );
+      }
+    },
+    [
+      cancelSpeech,
+      interviewId,
+      sessionId,
+      handleDialogflowResponse,
+      speakInterruptionRecovery,
+    ],
+  );
 
   const finishAnswerAfterSilence = useCallback(async () => {
     if (
@@ -3738,6 +4181,10 @@ recognitionRef.current.stop();
     finishAnswerPendingRef.current = true;
     wantListeningRef.current = false;
     setTranscribing(true);
+    const flow = bargeInControllerRef.current.getState();
+    bargeInControllerRef.current.transition("finalizing", flow.token, {
+      armed: false,
+    });
 
     if (mainSilenceTimerRef.current) {
       clearTimeout(mainSilenceTimerRef.current);
@@ -3774,13 +4221,10 @@ recognitionRef.current.stop();
 
       const finalTranscript =
         answerValueRef.current || latestSpeechRef.current || "";
-      if (
-        !finalTranscript.trim() &&
-        !recorderRef.current?.hasRecording()
-      ) {
+      if (!finalTranscript.trim() && !recorderRef.current?.hasRecording()) {
         setTextFallback(true);
         setError(
-          "No speech was recognized. Retry the microphone or enter your answer below."
+          "No speech was recognized. Retry the microphone or enter your answer below.",
         );
         return;
       }
@@ -3798,8 +4242,7 @@ recognitionRef.current.stop();
     finishAfterSilenceRef.current = finishAnswerAfterSilence;
   }, [finishAnswerAfterSilence]);
 
-  submitAnswerRef.current =
-    submitAnswerWithText;
+  submitAnswerRef.current = submitAnswerWithText;
 
   phaseRef.current = phase;
 
@@ -3811,108 +4254,96 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const handleFollowUpYes =
-    async () => {
-      if (
-        processingRef.current ||
-        completedRef.current ||
-        terminatedRef.current
-      ) {
+  const stopFollowUpOffer = () => {
+    const prompt = bargeInControllerRef.current.getState();
+    if (prompt.promptType !== "follow-up-offer") {
+      return;
+    }
+    bargeInControllerRef.current.invalidate();
+    cancelSpeech();
+    recorderRef.current?.cancel();
+    setRecordingActive(false);
+    setInterruptionUnavailable(false);
+    wantListeningRef.current = false;
+    acceptingSpeechRef.current = false;
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+  };
+
+  const handleFollowUpYes = async () => {
+    if (
+      processingRef.current ||
+      completedRef.current ||
+      terminatedRef.current
+    ) {
+      return;
+    }
+
+    const question = currentQuestionRef.current;
+
+    if (!question?.id) {
+      setError("Current question is missing.");
+
+      return;
+    }
+
+    stopFollowUpOffer();
+    processingRef.current = true;
+
+    setProcessing(true);
+
+    setError("");
+
+    try {
+      const response = await api.post("/dialogflow/chat", {
+        session_id: sessionId,
+
+        text: "yes",
+
+        parameters: {
+          session_id: sessionId,
+
+          interview_id: interviewId,
+
+          question_id: question.id,
+
+          current_question_id: question.id,
+
+          candidate_answer: "yes",
+
+          follow_up_confirmation: "yes",
+          // FIX: tells the backend this is a YES/NO answer to the
+          // follow-up offer, not an answer to the interview question.
+          follow_up_confirmation_required: true,
+
+          is_follow_up: false,
+
+          question_number: question.question_number,
+        },
+      });
+
+      if (!mountedRef.current || terminatedRef.current) {
         return;
       }
 
-      const question =
-        currentQuestionRef.current;
-
-      if (!question?.id) {
+      handleDialogflowResponse(response?.data);
+    } catch (err) {
+      if (mountedRef.current) {
         setError(
-          "Current question is missing."
+          err?.response?.data?.detail ||
+            err?.message ||
+            "Unable to generate follow-up question.",
         );
-
-        return;
       }
+    } finally {
+      processingRef.current = false;
 
-      processingRef.current =
-        true;
-
-      setProcessing(true);
-
-      setError("");
-
-      try {
-        const response =
-          await api.post(
-            "/dialogflow/chat",
-            {
-              session_id:
-                sessionId,
-
-              text: "yes",
-
-              parameters: {
-                session_id:
-                  sessionId,
-
-                interview_id:
-                  interviewId,
-
-                question_id:
-                  question.id,
-
-                current_question_id:
-                  question.id,
-
-                candidate_answer:
-                  "yes",
-
-                follow_up_confirmation:
-                  "yes",
-                // FIX: tells the backend this is a YES/NO answer to the
-                // follow-up offer, not an answer to the interview question.
-                follow_up_confirmation_required:
-                  true,
-
-                is_follow_up:
-                  false,
-
-                question_number:
-                  question.question_number,
-              },
-            }
-          );
-
-        if (
-          !mountedRef.current ||
-          terminatedRef.current
-        ) {
-          return;
-        }
-
-        handleDialogflowResponse(
-          response?.data
-        );
-      } catch (err) {
-        if (
-          mountedRef.current
-        ) {
-          setError(
-            err?.response?.data?.detail ||
-              err?.message ||
-              "Unable to generate follow-up question."
-          );
-        }
-      } finally {
-        processingRef.current =
-          false;
-
-        if (
-          mountedRef.current &&
-          !terminatedRef.current
-        ) {
-          setProcessing(false);
-        }
+      if (mountedRef.current && !terminatedRef.current) {
+        setProcessing(false);
       }
-    };
+    }
+  };
 
   /*
    * ============================================================
@@ -3920,114 +4351,83 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const handleFollowUpNo =
-    async () => {
-      if (
-        processingRef.current ||
-        completedRef.current ||
-        terminatedRef.current
-      ) {
+  const handleFollowUpNo = async () => {
+    if (
+      processingRef.current ||
+      completedRef.current ||
+      terminatedRef.current
+    ) {
+      return;
+    }
+
+    const question = currentQuestionRef.current;
+
+    if (!question?.id) {
+      setError("Current question is missing.");
+
+      return;
+    }
+
+    stopFollowUpOffer();
+    processingRef.current = true;
+
+    setProcessing(true);
+
+    setError("");
+
+    try {
+      const response = await api.post("/dialogflow/chat", {
+        session_id: sessionId,
+
+        text: "no",
+
+        parameters: {
+          session_id: sessionId,
+
+          interview_id: interviewId,
+
+          question_id: question.id,
+
+          current_question_id: question.id,
+
+          candidate_answer: "no",
+
+          follow_up_confirmation: "no",
+          // FIX: tells the backend this is a YES/NO answer to the
+          // follow-up offer, not an answer to the interview question.
+          follow_up_confirmation_required: true,
+
+          is_follow_up: false,
+
+          question_number: question.question_number,
+        },
+      });
+
+      if (!mountedRef.current || terminatedRef.current) {
         return;
       }
 
-      const question =
-        currentQuestionRef.current;
-
-      if (!question?.id) {
+      handleDialogflowResponse(response?.data);
+    } catch (err) {
+      if (mountedRef.current) {
         setError(
-          "Current question is missing."
+          err?.response?.data?.detail ||
+            err?.message ||
+            "Unable to move to next question.",
         );
-
-        return;
       }
+    } finally {
+      processingRef.current = false;
 
-      processingRef.current =
-        true;
-
-      setProcessing(true);
-
-      setError("");
-
-      try {
-        const response =
-          await api.post(
-            "/dialogflow/chat",
-            {
-              session_id:
-                sessionId,
-
-              text: "no",
-
-              parameters: {
-                session_id:
-                  sessionId,
-
-                interview_id:
-                  interviewId,
-
-                question_id:
-                  question.id,
-
-                current_question_id:
-                  question.id,
-
-                candidate_answer:
-                  "no",
-
-                follow_up_confirmation:
-                  "no",
-                // FIX: tells the backend this is a YES/NO answer to the
-                // follow-up offer, not an answer to the interview question.
-                follow_up_confirmation_required:
-                  true,
-
-                is_follow_up:
-                  false,
-
-                question_number:
-                  question.question_number,
-              },
-            }
-          );
-
-        if (
-          !mountedRef.current ||
-          terminatedRef.current
-        ) {
-          return;
-        }
-
-        handleDialogflowResponse(
-          response?.data
-        );
-      } catch (err) {
-        if (
-          mountedRef.current
-        ) {
-          setError(
-            err?.response?.data?.detail ||
-              err?.message ||
-              "Unable to move to next question."
-          );
-        }
-      } finally {
-        processingRef.current =
-          false;
-
-        if (
-          mountedRef.current &&
-          !terminatedRef.current
-        ) {
-          setProcessing(false);
-        }
+      if (mountedRef.current && !terminatedRef.current) {
+        setProcessing(false);
       }
-    };
+    }
+  };
 
-  followUpYesRef.current =
-    handleFollowUpYes;
+  followUpYesRef.current = handleFollowUpYes;
 
-  followUpNoRef.current =
-    handleFollowUpNo;
+  followUpNoRef.current = handleFollowUpNo;
 
   /*
    * ============================================================
@@ -4037,8 +4437,7 @@ recognitionRef.current.stop();
 
   useEffect(() => {
     const SpeechRecognition =
-      window.SpeechRecognition ||
-      window.webkitSpeechRecognition;
+      window.SpeechRecognition || window.webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
       // no live preview in this browser, but audio recording + server
@@ -4049,17 +4448,34 @@ recognitionRef.current.stop();
 
     setVoiceSupported(true);
 
-    const recognition =
-      new SpeechRecognition();
+    const recognition = new SpeechRecognition();
+    const recognitionQuestionId = currentQuestionRef.current?.id ?? null;
+    const recognitionSessionId = sessionId;
+    const isCurrentRecognition = () =>
+      recognitionRef.current === recognition &&
+      currentSessionIdRef.current === recognitionSessionId &&
+      currentQuestionRef.current?.id === recognitionQuestionId;
+    const isCurrentRecognitionEvent = (event) => {
+      if (!isCurrentRecognition()) {
+        return false;
+      }
+      let eventTimestamp = Number(event?.timeStamp);
+      if (!Number.isFinite(eventTimestamp) || eventTimestamp <= 0) {
+        return true;
+      }
+      if (eventTimestamp > 1e12) {
+        eventTimestamp -=
+          performance.timeOrigin || Date.now() - performance.now();
+      }
+      return eventTimestamp + 5 >= recognitionAttemptStartedAtRef.current;
+    };
 
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.lang = "en-US";
 
-    recognition.onstart = () => {
-      if (
-        mountedRef.current
-      ) {
+    recognition.onstart = (event) => {
+      if (mountedRef.current && isCurrentRecognitionEvent(event)) {
         setIsListening(true);
         setCandidateSpeaking(false);
         setError("");
@@ -4071,58 +4487,41 @@ recognitionRef.current.stop();
       }
     };
 
-    recognition.onresult = (
-      event
-    ) => {
-      let transcript = "";
-
-      for (
-        let i =
-          event.resultIndex;
-        i <
-        event.results.length;
-        i++
-      ) {
-        transcript +=
-          event.results[i][0]
-            .transcript;
+    recognition.onresult = (event) => {
+      if (!isCurrentRecognitionEvent(event)) {
+        return;
       }
 
-      transcript =
-        transcript.trim();
+      let transcript = "";
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+
+      transcript = transcript.trim();
 
       /*
        * FOLLOW-UP OFFER: the candidate is answering YES / NO,
        * not answering an interview question.
        */
-      if (
-        phaseRef.current ===
-        "followup-confirmation"
-      ) {
-        const lastChunk =
-          event.results[
-            event.results.length - 1
-          ];
+      if (phaseRef.current === "followup-confirmation") {
+        const lastChunk = event.results[event.results.length - 1];
 
         if (
           lastChunk?.isFinal &&
           mountedRef.current &&
           !processingRef.current
         ) {
-          const decision =
-            parseYesNo(transcript);
+          const decision = parseYesNo(transcript);
 
           if (decision === "yes") {
             followUpYesRef.current?.();
-          } else if (
-            decision === "no"
-          ) {
+          } else if (decision === "no") {
             followUpNoRef.current?.();
           } else {
             speakThenRef.current?.(
               "Sorry, I did not catch that. Please say yes or no.",
-              () =>
-                startListeningRef.current?.()
+              () => startListeningRef.current?.(),
             );
           }
         }
@@ -4141,58 +4540,40 @@ recognitionRef.current.stop();
 
       let spoken = "";
 
-      for (
-        let i = 0;
-        i < event.results.length;
-        i++
-      ) {
-        spoken +=
-          event.results[i][0]
-            .transcript;
+      for (let i = 0; i < event.results.length; i++) {
+        spoken += event.results[i][0].transcript;
       }
 
       spoken = spoken.trim();
 
-      if (
-        spoken &&
-        mountedRef.current
-      ) {
+      if (spoken && mountedRef.current) {
         noteCandidateSpeechActivity();
 
-        const base =
-          speechBaseRef.current;
+        const base = speechBaseRef.current;
 
-        const full = (
-          base
-            ? base + " " + spoken
-            : spoken
-        ).trim();
+        const full = (base ? base + " " + spoken : spoken).trim();
 
-        latestSpeechRef.current =
-          full;
+        latestSpeechRef.current = full;
         answerValueRef.current = full;
 
         setAnswer(full);
       }
     };
 
-    recognition.onerror = (
-      event
-    ) => {
+    recognition.onerror = (event) => {
+      if (!isCurrentRecognitionEvent(event)) {
+        return;
+      }
+
       if (event?.error === "aborted") {
         return;
       }
 
-      console.error(
-        "Speech recognition error:",
-        event
-      );
+      console.error("Speech recognition error:", event);
 
       if (
-        event?.error ===
-          "not-allowed" ||
-        event?.error ===
-          "service-not-allowed"
+        event?.error === "not-allowed" ||
+        event?.error === "service-not-allowed"
       ) {
         wantListeningRef.current = false;
         recorderRef.current?.cancel();
@@ -4200,11 +4581,10 @@ recognitionRef.current.stop();
         setIsListening(false);
         setTextFallback(true);
         setError(
-          "Microphone permission was denied. Allow microphone access or enter your answer below."
+          "Microphone permission was denied. Allow microphone access or enter your answer below.",
         );
       } else if (mountedRef.current) {
-        const recordingContinues =
-          Boolean(recorderRef.current?.isActive());
+        const recordingContinues = Boolean(recorderRef.current?.isActive());
         setRecordingActive(recordingContinues);
         wantListeningRef.current = recordingContinues;
         setTextFallback(!recordingContinues);
@@ -4223,8 +4603,8 @@ recognitionRef.current.stop();
         }
         setError(
           recordingContinues
-            ? "Speech recognition stopped. Your recording will be submitted automatically after 10 seconds of silence, or enter your answer below."
-            : "Speech recognition stopped. Retry the microphone or enter your answer below."
+            ? "Speech recognition stopped. Your recording will be submitted automatically after 7 seconds of silence, or enter your answer below."
+            : "Speech recognition stopped. Retry the microphone or enter your answer below.",
         );
       }
 
@@ -4238,12 +4618,14 @@ recognitionRef.current.stop();
       }
     };
 
-    recognition.onend = () => {
+    recognition.onend = (event) => {
+      if (!isCurrentRecognitionEvent(event)) {
+        return;
+      }
+
       recognitionStopResolverRef.current?.();
 
-      if (
-        mountedRef.current
-      ) {
+      if (mountedRef.current) {
         setIsListening(false);
       }
 
@@ -4255,8 +4637,7 @@ recognitionRef.current.stop();
       if (
         mountedRef.current &&
         wantListeningRef.current &&
-        phaseRef.current ===
-          "question" &&
+        phaseRef.current === "question" &&
         !processingRef.current &&
         !completedRef.current &&
         !terminatedRef.current &&
@@ -4264,16 +4645,18 @@ recognitionRef.current.stop();
         !window.speechSynthesis?.speaking
       ) {
         speechBaseRef.current =
-          answerValueRef.current ||
-          latestSpeechRef.current ||
-          "";
+          answerValueRef.current || latestSpeechRef.current || "";
 
-        setTimeout(() => {
+        if (recognitionRestartTimerRef.current) {
+          clearTimeout(recognitionRestartTimerRef.current);
+        }
+        recognitionRestartTimerRef.current = setTimeout(() => {
+          recognitionRestartTimerRef.current = null;
           if (
+            isCurrentRecognition() &&
             mountedRef.current &&
             wantListeningRef.current &&
-            phaseRef.current ===
-              "question" &&
+            phaseRef.current === "question" &&
             !processingRef.current &&
             !terminatedRef.current
           ) {
@@ -4288,8 +4671,7 @@ recognitionRef.current.stop();
       // listen again a few times.
       if (
         mountedRef.current &&
-        phaseRef.current ===
-          "followup-confirmation" &&
+        phaseRef.current === "followup-confirmation" &&
         !processingRef.current &&
         !terminatedRef.current &&
         !speechCancelRef.current &&
@@ -4298,11 +4680,15 @@ recognitionRef.current.stop();
       ) {
         confirmRetryRef.current += 1;
 
-        setTimeout(() => {
+        if (followUpRecognitionRetryTimerRef.current) {
+          clearTimeout(followUpRecognitionRetryTimerRef.current);
+        }
+        followUpRecognitionRetryTimerRef.current = setTimeout(() => {
+          followUpRecognitionRetryTimerRef.current = null;
           if (
+            isCurrentRecognition() &&
             mountedRef.current &&
-            phaseRef.current ===
-              "followup-confirmation" &&
+            phaseRef.current === "followup-confirmation" &&
             !processingRef.current
           ) {
             startListeningRef.current?.();
@@ -4311,10 +4697,12 @@ recognitionRef.current.stop();
       }
     };
 
-    recognitionRef.current =
-      recognition;
+    recognitionRef.current = recognition;
 
     return () => {
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+      }
       try {
         recognition.stop();
       } catch {}
@@ -4323,11 +4711,21 @@ recognitionRef.current.stop();
         clearTimeout(candidateSpeakingTimerRef.current);
         candidateSpeakingTimerRef.current = null;
       }
-
-      recognitionRef.current =
-        null;
+      if (recognitionRestartTimerRef.current) {
+        clearTimeout(recognitionRestartTimerRef.current);
+        recognitionRestartTimerRef.current = null;
+      }
+      if (followUpRecognitionRetryTimerRef.current) {
+        clearTimeout(followUpRecognitionRetryTimerRef.current);
+        followUpRecognitionRetryTimerRef.current = null;
+      }
     };
-  }, [noteCandidateSpeechActivity, resetAnswerSilenceTimer]);
+  }, [
+    currentQuestion?.id,
+    noteCandidateSpeechActivity,
+    resetAnswerSilenceTimer,
+    sessionId,
+  ]);
 
   /*
    * ============================================================
@@ -4335,114 +4733,132 @@ recognitionRef.current.stop();
    * ============================================================
    */
 
-  const startListening =
-    async () => {
-      if (
-        (!recognitionRef.current &&
-          !canRecordAudio()) ||
-        speechCancelRef.current ||
-        window.speechSynthesis?.speaking ||
-        processingRef.current ||
-        completedRef.current ||
-        terminatedRef.current
-      ) {
-        return;
+  const startListening = async () => {
+    const promptState = bargeInControllerRef.current.getState();
+    if (
+      (!recognitionRef.current && !canRecordAudio()) ||
+      (promptState.phase === "speaking" &&
+        !promptState.interrupted &&
+        (speechCancelRef.current || window.speechSynthesis?.speaking)) ||
+      processingRef.current ||
+      completedRef.current ||
+      terminatedRef.current
+    ) {
+      return;
+    }
+
+    if (recognitionRestartTimerRef.current) {
+      clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
+    }
+    if (followUpRecognitionRetryTimerRef.current) {
+      clearTimeout(followUpRecognitionRetryTimerRef.current);
+      followUpRecognitionRetryTimerRef.current = null;
+    }
+    recognitionAttemptStartedAtRef.current = performance.now();
+
+    if (phaseRef.current === "question") {
+      prefetchNextMainQuestionAudioRef.current?.();
+      answerListeningStartedRef.current = false;
+      answerValueRef.current = "";
+      latestSpeechRef.current = "";
+      speechBaseRef.current = "";
+      lastSpeechActivityAtRef.current = null;
+      setAnswer("");
+      if (!activeAnswerRequestIdRef.current) {
+        activeAnswerRequestIdRef.current = createAnswerRequestId();
       }
+      answerSubmissionStartedAtRef.current = null;
+      bargeInControllerRef.current.transition(
+        "listening",
+        promptState.token,
+        { armed: false },
+      );
+    }
 
-      if (phaseRef.current === "question") {
-        answerListeningStartedRef.current = false;
-      }
+    setError("");
+    setCandidateSpeaking(false);
+    wantListeningRef.current = phaseRef.current === "question";
 
-      setError("");
-      setCandidateSpeaking(false);
-      wantListeningRef.current =
-        phaseRef.current ===
-        "question";
+    // record the whole answer as audio (accurate transcript later)
+    if (phaseRef.current === "question") {
+      userEditedRef.current = false;
 
-      // record the whole answer as audio (accurate transcript later)
-      if (phaseRef.current === "question") {
-        userEditedRef.current = false;
+      if (canRecordAudio()) {
+        const recordingStarted = await recorderRef.current.start({
+          onVoiceActivity: () => speechActivityRef.current?.(),
+          onStateChange: (active) => {
+            if (mountedRef.current) {
+              setRecordingActive(active);
+            }
+          },
+          onRecordingInterruption: () => {
+            if (mountedRef.current) {
+              setRecordingActive(false);
+              setError(
+                "Microphone recording was interrupted. Processing will continue with the captured speech.",
+              );
+            }
+          },
+        });
+        setRecordingActive(recordingStarted);
 
-        if (canRecordAudio()) {
-          const recordingStarted =
-            await recorderRef.current.start({
-              onVoiceActivity: () =>
-                speechActivityRef.current?.(),
-              onRecordingInterruption: () => {
-                if (mountedRef.current) {
-                  setRecordingActive(false);
-                  setError(
-                    "Microphone recording was interrupted. Processing will continue with the captured speech."
-                  );
-                }
-              },
-            });
-          setRecordingActive(recordingStarted);
-
-          if (!recordingStarted && !recognitionRef.current) {
-            setTextFallback(true);
-            setError(
-              "Microphone recording could not start. Check microphone permission or enter your answer below."
-            );
-            return;
-          }
-
-          if (!recordingStarted) {
-            setTextFallback(true);
-            setError(
-              "Audio recording is unavailable. You can continue with live speech recognition or enter your answer below."
-            );
-          } else if (!recognitionRef.current) {
-            setError("");
-            setIsListening(true);
-            setTextFallback(false);
-            answerListeningStartedRef.current = true;
-            resetAnswerSilenceTimer();
-          } else if (recordingStarted) {
-            answerListeningStartedRef.current = true;
-            resetAnswerSilenceTimer();
-          }
-        }
-      }
-
-      if (!recognitionRef.current) {
-        return;
-      }
-
-      speechBaseRef.current =
-        answerValueRef.current ||
-        "";
-
-      latestSpeechRef.current =
-        "";
-
-      acceptingSpeechRef.current = true;
-
-      // yes/no follow-up offer needs a short single phrase
-      recognitionRef.current.continuous =
-        phaseRef.current !==
-        "followup-confirmation";
-
-      try {
-        recognitionRef.current.start();
-      } catch (error) {
-        console.warn(
-          "Speech recognition could not start:",
-          error
-        );
-        if (recorderRef.current?.isActive()) {
-          setTextFallback(false);
-          setIsListening(true);
-          resetAnswerSilenceTimer();
+        if (!recordingStarted && !recognitionRef.current) {
+          setTextFallback(true);
           setError(
-            "Speech recognition could not start. Audio recording is active and will be transcribed automatically."
+            "Microphone recording could not start. Check microphone permission or enter your answer below.",
           );
+          return;
+        }
+
+        if (!recordingStarted) {
+          setTextFallback(true);
+          setError(
+            "Audio recording is unavailable. You can continue with live speech recognition or enter your answer below.",
+          );
+        } else if (!recognitionRef.current) {
+          setError("");
+          setIsListening(true);
+          setTextFallback(false);
+          answerListeningStartedRef.current = true;
+          resetAnswerSilenceTimer();
+        } else if (recordingStarted) {
+          answerListeningStartedRef.current = true;
+          resetAnswerSilenceTimer();
         }
       }
-    };
+    }
 
-  startListeningRef.current =
-    startListening;
+    if (!recognitionRef.current) {
+      return;
+    }
+
+    speechBaseRef.current = answerValueRef.current || "";
+
+    latestSpeechRef.current = "";
+
+    acceptingSpeechRef.current = true;
+
+    // yes/no follow-up offer needs a short single phrase
+    recognitionRef.current.continuous =
+      phaseRef.current !== "followup-confirmation";
+
+    try {
+      recognitionRef.current.start();
+    } catch (error) {
+      console.warn("Speech recognition could not start:", error);
+      if (recorderRef.current?.isActive()) {
+        setTextFallback(false);
+        setIsListening(true);
+        resetAnswerSilenceTimer();
+        setError(
+          "Speech recognition could not start. Audio recording is active and will be transcribed automatically.",
+        );
+      }
+    }
+  };
+
+  startListeningRef.current = startListening;
 
   /*
    * ============================================================
@@ -4455,11 +4871,30 @@ recognitionRef.current.stop();
       recognitionRef.current?.stop();
     } catch {}
 
-    const speech = speakText(text);
     const generation = speechGenerationRef.current;
+    const isFollowUpOffer = phaseRef.current === "followup-confirmation";
 
-    void speech
-      .then(() => {
+    void (async () => {
+      const armedPrompt = isFollowUpOffer
+        ? await armPrompt("follow-up-offer")
+        : null;
+      if (
+        armedPrompt?.stale ||
+        (armedPrompt &&
+          bargeInControllerRef.current.getState().interrupted)
+      ) {
+        return;
+      }
+      await speakText(text);
+      if (armedPrompt) {
+        bargeInControllerRef.current.disarmPrompt(
+          armedPrompt.token,
+          "listening",
+        );
+        setInterruptionUnavailable(false);
+        recorderRef.current?.cancel();
+        setRecordingActive(false);
+      }
         if (
           mountedRef.current &&
           generation === speechGenerationRef.current &&
@@ -4468,14 +4903,12 @@ recognitionRef.current.stop();
         ) {
           onDone?.();
         }
-      })
-      .catch((error) => {
-        console.error("Follow-up prompt speech failed:", error);
-      });
+    })().catch((error) => {
+      console.error("Follow-up prompt speech failed:", error);
+    });
   };
 
-  speakThenRef.current =
-    speakThen;
+  speakThenRef.current = speakThen;
 
   /*
    * ============================================================
@@ -4486,9 +4919,7 @@ recognitionRef.current.stop();
    * just say "yes" or "no". Buttons still work.
    */
   useEffect(() => {
-    if (
-      phase !== "followup-confirmation"
-    ) {
+    if (phase !== "followup-confirmation") {
       return undefined;
     }
 
@@ -4500,14 +4931,10 @@ recognitionRef.current.stop();
       speakThenRef.current?.(
         "Would you like a follow-up question? Please say yes or no.",
         () => {
-          if (
-            !cancelled &&
-            phaseRef.current ===
-              "followup-confirmation"
-          ) {
+          if (!cancelled && phaseRef.current === "followup-confirmation") {
             startListeningRef.current?.();
           }
-        }
+        },
       );
     }, 500);
 
@@ -4517,7 +4944,7 @@ recognitionRef.current.stop();
 
       try {
         wantListeningRef.current = false;
-recognitionRef.current?.stop();
+        recognitionRef.current?.stop();
       } catch {}
     };
   }, [phase]);
@@ -4539,125 +4966,93 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const startCamera =
-    useCallback(
-      async () => {
-        if (
-          completedRef.current ||
-          terminatedRef.current
-        ) {
-          return false;
-        }
+  const startCamera = useCallback(async () => {
+    if (completedRef.current || terminatedRef.current) {
+      return false;
+    }
 
-        if (
-          !navigator.mediaDevices ||
-          !navigator.mediaDevices
-            .getUserMedia
-        ) {
-          setError(
-            "Camera is not supported by this browser."
-          );
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setError("Camera is not supported by this browser.");
 
-          return false;
-        }
+      return false;
+    }
 
-        /*
-         * Already running
-         */
-        if (streamRef.current) {
-          setCameraEnabled(true);
+    /*
+     * Already running
+     */
+    if (streamRef.current) {
+      setCameraEnabled(true);
 
-          return true;
-        }
+      return true;
+    }
 
-        try {
-          console.log(
-            "Starting camera..."
-          );
+    try {
+      console.log("Starting camera...");
 
-          const stream =
-            await navigator.mediaDevices.getUserMedia(
-              {
-                video: {
-                  facingMode:
-                    "user",
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
 
-                  width: {
-                    ideal: 640,
-                  },
+          width: {
+            ideal: 640,
+          },
 
-                  height: {
-                    ideal: 480,
-                  },
+          height: {
+            ideal: 480,
+          },
 
-                  frameRate: {
-                    ideal: 30,
-                    max: 30,
-                  },
-                },
+          frameRate: {
+            ideal: 30,
+            max: 30,
+          },
+        },
 
-                audio: false,
-              }
-            );
+        audio: false,
+      });
 
-          if (
-            !mountedRef.current ||
-            completedRef.current ||
-            terminatedRef.current
-          ) {
-            stream
-              .getTracks()
-              .forEach(
-                (track) => {
-                  try {
-                    track.stop();
-                  } catch {}
-                }
-              );
+      if (
+        !mountedRef.current ||
+        completedRef.current ||
+        terminatedRef.current
+      ) {
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {}
+        });
 
-            return false;
-          }
+        return false;
+      }
 
-          streamRef.current =
-            stream;
+      streamRef.current = stream;
 
-          console.log(
-            "Camera stream started:",
-            stream
-          );
+      console.log("Camera stream started:", stream);
 
-          /*
-           * IMPORTANT:
-           *
-           * Video element will be attached
-           * by the useEffect below.
-           */
-          setCameraEnabled(true);
+      /*
+       * IMPORTANT:
+       *
+       * Video element will be attached
+       * by the useEffect below.
+       */
+      setCameraEnabled(true);
 
-          return true;
-        } catch (err) {
-          console.error(
-            "Camera error:",
-            err
-          );
+      return true;
+    } catch (err) {
+      console.error("Camera error:", err);
 
-          setError(
-            err?.name ===
-              "NotAllowedError"
-              ? "Camera permission was denied. Please allow camera access in the browser."
-              : err?.name ===
-                "NotFoundError"
-              ? "No camera was found on this device."
-              : "Camera access could not be started."
-          );
+      setError(
+        err?.name === "NotAllowedError"
+          ? "Camera permission was denied. Please allow camera access in the browser."
+          : err?.name === "NotFoundError"
+            ? "No camera was found on this device."
+            : "Camera access could not be started.",
+      );
 
-          setCameraEnabled(false);
+      setCameraEnabled(false);
 
-          return false;
-        }
-      },
-      []
-    );
+      return false;
+    }
+  }, []);
 
   /*
    * ============================================================
@@ -4678,82 +5073,55 @@ recognitionRef.current?.stop();
       return;
     }
 
-    const video =
-      videoRef.current;
+    const video = videoRef.current;
 
-    const stream =
-      streamRef.current;
+    const stream = streamRef.current;
 
     if (!video) {
-      console.warn(
-        "Video element not ready yet."
-      );
+      console.warn("Video element not ready yet.");
 
       return;
     }
 
     if (!stream) {
-      console.warn(
-        "Camera stream not available."
-      );
+      console.warn("Camera stream not available.");
 
       return;
     }
 
-    console.log(
-      "Attaching camera stream to video element..."
-    );
+    console.log("Attaching camera stream to video element...");
 
-    if (
-      video.srcObject !== stream
-    ) {
+    if (video.srcObject !== stream) {
       video.srcObject = stream;
     }
 
-    const playVideo =
-      async () => {
-        try {
-          await video.play();
+    const playVideo = async () => {
+      try {
+        await video.play();
 
-          console.log(
-            "Camera video playback started."
-          );
-        } catch (err) {
-          console.warn(
-            "Video playback failed:",
-            err
-          );
-        }
-      };
+        console.log("Camera video playback started.");
+      } catch (err) {
+        console.warn("Video playback failed:", err);
+      }
+    };
 
     /*
      * Sometimes metadata needs to load
      * before play().
      */
-    if (
-      video.readyState >=
-      HTMLMediaElement.HAVE_METADATA
-    ) {
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
       playVideo();
     } else {
-      const handleLoadedMetadata =
-        () => {
-          playVideo();
-        };
+      const handleLoadedMetadata = () => {
+        playVideo();
+      };
 
-      video.addEventListener(
-        "loadedmetadata",
-        handleLoadedMetadata,
-        {
-          once: true,
-        }
-      );
+      video.addEventListener("loadedmetadata", handleLoadedMetadata, {
+        once: true,
+      });
 
       return () => {
-        video.removeEventListener(
-          "loadedmetadata",
-          handleLoadedMetadata
-        );
+        video.removeEventListener("loadedmetadata", handleLoadedMetadata);
       };
     }
   }, [cameraEnabled, phase]);
@@ -4764,85 +5132,62 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const disableCamera =
-    useCallback(() => {
-      console.log(
-        "Disabling camera..."
-      );
+  const disableCamera = useCallback(() => {
+    console.log("Disabling camera...");
 
-      if (streamRef.current) {
-        streamRef.current
-          .getTracks()
-          .forEach((track) => {
-            try {
-              track.stop();
-            } catch {}
-          });
-
-        streamRef.current =
-          null;
-      }
-
-      if (videoRef.current) {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => {
         try {
-          videoRef.current.pause();
+          track.stop();
         } catch {}
+      });
 
-        videoRef.current.srcObject =
-          null;
-      }
+      streamRef.current = null;
+    }
 
-      /*
-       * Camera OFF automatically
-       * disables Face + Eye/Gaze.
-       */
+    if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {}
 
-      setCameraEnabled(false);
+      videoRef.current.srcObject = null;
+    }
 
-      setFaceDetectionEnabled(
-        false
-      );
+    /*
+     * Camera OFF automatically
+     * disables Face + Eye/Gaze.
+     */
 
-      setEyeGazeEnabled(false);
+    setCameraEnabled(false);
 
-      setFaceStatus(
-        "Face detection OFF"
-      );
+    setFaceDetectionEnabled(false);
 
-      setEyeStatus(
-        "Eye/Gaze detection OFF"
-      );
+    setEyeGazeEnabled(false);
 
-      /*
-       * Stop monitoring loop
-       */
+    setFaceStatus("Face detection OFF");
 
-      monitoringRunningRef.current =
-        false;
+    setEyeStatus("Eye/Gaze detection OFF");
 
-      if (
-        monitoringFrameRef.current
-      ) {
-        cancelAnimationFrame(
-          monitoringFrameRef.current
-        );
+    /*
+     * Stop monitoring loop
+     */
 
-        monitoringFrameRef.current =
-          null;
-      }
+    monitoringRunningRef.current = false;
 
-      noFaceSinceRef.current =
-        null;
+    if (monitoringFrameRef.current) {
+      cancelAnimationFrame(monitoringFrameRef.current);
 
-      multipleFaceSinceRef.current =
-        null;
+      monitoringFrameRef.current = null;
+    }
 
-      eyesClosedSinceRef.current =
-        null;
+    noFaceSinceRef.current = null;
 
-      lookingAwaySinceRef.current =
-        null;
-    }, []);
+    multipleFaceSinceRef.current = null;
+
+    eyesClosedSinceRef.current = null;
+
+    lookingAwaySinceRef.current = null;
+  }, []);
 
   /*
    * ============================================================
@@ -4850,15 +5195,14 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const toggleCamera =
-    async () => {
-      if (cameraEnabled) {
-        disableCamera();
-        return;
-      }
+  const toggleCamera = async () => {
+    if (cameraEnabled) {
+      disableCamera();
+      return;
+    }
 
-      await startCamera();
-    };
+    await startCamera();
+  };
 
   /*
    * ============================================================
@@ -4866,39 +5210,27 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const enableFaceDetection =
-    useCallback(
-      async () => {
-        /*
-         * Camera required
-         */
-        if (!cameraEnabled) {
-          const started =
-            await startCamera();
+  const enableFaceDetection = useCallback(async () => {
+    /*
+     * Camera required
+     */
+    if (!cameraEnabled) {
+      const started = await startCamera();
 
-          if (!started) {
-            return;
-          }
-        }
+      if (!started) {
+        return;
+      }
+    }
 
-        /*
-         * MediaPipe will initialize
-         * through the effect below.
-         */
+    /*
+     * MediaPipe will initialize
+     * through the effect below.
+     */
 
-        setFaceDetectionEnabled(
-          true
-        );
+    setFaceDetectionEnabled(true);
 
-        setFaceStatus(
-          "Starting face detection..."
-        );
-      },
-      [
-        cameraEnabled,
-        startCamera,
-      ]
-    );
+    setFaceStatus("Starting face detection...");
+  }, [cameraEnabled, startCamera]);
 
   /*
    * ============================================================
@@ -4906,38 +5238,27 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const disableFaceDetection =
-    useCallback(() => {
-      setFaceDetectionEnabled(
-        false
-      );
+  const disableFaceDetection = useCallback(() => {
+    setFaceDetectionEnabled(false);
 
-      /*
-       * Eye/Gaze requires face.
-       */
+    /*
+     * Eye/Gaze requires face.
+     */
 
-      setEyeGazeEnabled(false);
+    setEyeGazeEnabled(false);
 
-      setFaceStatus(
-        "Face detection OFF"
-      );
+    setFaceStatus("Face detection OFF");
 
-      setEyeStatus(
-        "Eye/Gaze detection OFF"
-      );
+    setEyeStatus("Eye/Gaze detection OFF");
 
-      noFaceSinceRef.current =
-        null;
+    noFaceSinceRef.current = null;
 
-      multipleFaceSinceRef.current =
-        null;
+    multipleFaceSinceRef.current = null;
 
-      eyesClosedSinceRef.current =
-        null;
+    eyesClosedSinceRef.current = null;
 
-      lookingAwaySinceRef.current =
-        null;
-    }, []);
+    lookingAwaySinceRef.current = null;
+  }, []);
 
   /*
    * ============================================================
@@ -4945,18 +5266,15 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const toggleFaceDetection =
-    async () => {
-      if (
-        faceDetectionEnabled
-      ) {
-        disableFaceDetection();
+  const toggleFaceDetection = async () => {
+    if (faceDetectionEnabled) {
+      disableFaceDetection();
 
-        return;
-      }
+      return;
+    }
 
-      await enableFaceDetection();
-    };
+    await enableFaceDetection();
+  };
 
   /*
    * ============================================================
@@ -4964,48 +5282,33 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const enableEyeGaze =
-    useCallback(
-      async () => {
-        /*
-         * Camera required
-         */
+  const enableEyeGaze = useCallback(async () => {
+    /*
+     * Camera required
+     */
 
-        if (!cameraEnabled) {
-          const started =
-            await startCamera();
+    if (!cameraEnabled) {
+      const started = await startCamera();
 
-          if (!started) {
-            return;
-          }
-        }
+      if (!started) {
+        return;
+      }
+    }
 
-        /*
-         * Face required
-         */
+    /*
+     * Face required
+     */
 
-        if (!faceDetectionEnabled) {
-          setFaceDetectionEnabled(
-            true
-          );
+    if (!faceDetectionEnabled) {
+      setFaceDetectionEnabled(true);
 
-          setFaceStatus(
-            "Starting face detection..."
-          );
-        }
+      setFaceStatus("Starting face detection...");
+    }
 
-        setEyeGazeEnabled(true);
+    setEyeGazeEnabled(true);
 
-        setEyeStatus(
-          "Starting eye/gaze detection..."
-        );
-      },
-      [
-        cameraEnabled,
-        faceDetectionEnabled,
-        startCamera,
-      ]
-    );
+    setEyeStatus("Starting eye/gaze detection...");
+  }, [cameraEnabled, faceDetectionEnabled, startCamera]);
 
   /*
    * ============================================================
@@ -5013,20 +5316,15 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const disableEyeGaze =
-    useCallback(() => {
-      setEyeGazeEnabled(false);
+  const disableEyeGaze = useCallback(() => {
+    setEyeGazeEnabled(false);
 
-      setEyeStatus(
-        "Eye/Gaze detection OFF"
-      );
+    setEyeStatus("Eye/Gaze detection OFF");
 
-      eyesClosedSinceRef.current =
-        null;
+    eyesClosedSinceRef.current = null;
 
-      lookingAwaySinceRef.current =
-        null;
-    }, []);
+    lookingAwaySinceRef.current = null;
+  }, []);
 
   /*
    * ============================================================
@@ -5034,16 +5332,15 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const toggleEyeGaze =
-    async () => {
-      if (eyeGazeEnabled) {
-        disableEyeGaze();
+  const toggleEyeGaze = async () => {
+    if (eyeGazeEnabled) {
+      disableEyeGaze();
 
-        return;
-      }
+      return;
+    }
 
-      await enableEyeGaze();
-    };
+    await enableEyeGaze();
+  };
 
   /*
    * ============================================================
@@ -5063,35 +5360,20 @@ recognitionRef.current?.stop();
         const fetchPolicy = async () => {
           let lastError;
 
-          for (
-            let attempt = 0;
-            attempt < 3;
-            attempt += 1
-          ) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
             try {
-              return await api.get(
-                `/interviews/${interviewId}/configuration`
-              );
+              return await api.get(`/interviews/${interviewId}/configuration`);
             } catch (err) {
               lastError = err;
 
-              const code =
-                err?.response?.status;
+              const code = err?.response?.status;
 
-              if (
-                code === 401 ||
-                code === 403 ||
-                code === 404
-              ) {
+              if (code === 401 || code === 403 || code === 404) {
                 throw err;
               }
 
-              await new Promise(
-                (resolve) =>
-                  setTimeout(
-                    resolve,
-                    700 * (attempt + 1)
-                  )
+              await new Promise((resolve) =>
+                setTimeout(resolve, 700 * (attempt + 1)),
               );
 
               if (cancelled) {
@@ -5103,36 +5385,23 @@ recognitionRef.current?.stop();
           throw lastError;
         };
 
-        const response =
-          await fetchPolicy();
+        const response = await fetchPolicy();
 
         if (cancelled) {
           return;
         }
 
-        const raw =
-          response.data
-            ?.extra_config
-            ?.proctoring || {};
+        const raw = response.data?.extra_config?.proctoring || {};
 
-        const enabled =
-          Boolean(raw.enabled);
+        const enabled = Boolean(raw.enabled);
 
-        const face =
-          enabled &&
-          Boolean(raw.face);
+        const face = enabled && Boolean(raw.face);
 
-        const eye =
-          face &&
-          Boolean(raw.eye);
+        const eye = face && Boolean(raw.eye);
 
-        const phone =
-          enabled &&
-          Boolean(raw.phone);
+        const phone = enabled && Boolean(raw.phone);
 
-        gazeTrackerRef.current?.setLevel(
-          raw.gaze_level
-        );
+        gazeTrackerRef.current?.setLevel(raw.gaze_level);
 
         setPolicy({
           loaded: true,
@@ -5145,7 +5414,7 @@ recognitionRef.current?.stop();
         console.warn(
           "Monitoring policy could not be loaded. " +
             "Continuing without monitoring.",
-          err
+          err,
         );
 
         if (!cancelled) {
@@ -5167,68 +5436,42 @@ recognitionRef.current?.stop();
     };
   }, [interviewId]);
 
-  const startMonitoring =
-    useCallback(
-      async () => {
-        if (
-          completedRef.current ||
-          terminatedRef.current
-        ) {
-          return;
-        }
+  const startMonitoring = useCallback(async () => {
+    if (completedRef.current || terminatedRef.current) {
+      return;
+    }
 
-        setCameraBlocked(false);
+    setCameraBlocked(false);
 
-        const started =
-          await startCamera();
+    const started = await startCamera();
 
-        if (!started) {
-          setCameraBlocked(true);
+    if (!started) {
+      setCameraBlocked(true);
 
-          api
-            .post(
-              `/hiring/sessions/${sessionId}/monitoring-event`,
-              {
-                type:
-                  "camera_denied",
-              }
-            )
-            .catch(() => {});
+      api
+        .post(`/hiring/sessions/${sessionId}/monitoring-event`, {
+          type: "camera_denied",
+        })
+        .catch(() => {});
 
-          return;
-        }
+      return;
+    }
 
-        if (policy.face) {
-          setFaceDetectionEnabled(
-            true
-          );
+    if (policy.face) {
+      setFaceDetectionEnabled(true);
 
-          setFaceStatus(
-            "Starting face detection..."
-          );
-        }
+      setFaceStatus("Starting face detection...");
+    }
 
-        if (policy.eye) {
-          setEyeGazeEnabled(true);
+    if (policy.eye) {
+      setEyeGazeEnabled(true);
 
-          setEyeStatus(
-            "Starting eye/gaze detection..."
-          );
-        }
-      },
-      [
-        policy,
-        sessionId,
-        startCamera,
-      ]
-    );
+      setEyeStatus("Starting eye/gaze detection...");
+    }
+  }, [policy, sessionId, startCamera]);
 
   useEffect(() => {
-    if (
-      !policy.loaded ||
-      !policy.enabled ||
-      autoStartedRef.current
-    ) {
+    if (!policy.loaded || !policy.enabled || autoStartedRef.current) {
       return;
     }
 
@@ -5244,9 +5487,7 @@ recognitionRef.current?.stop();
    */
 
   useEffect(() => {
-    const needsFaceModel =
-      faceDetectionEnabled ||
-      eyeGazeEnabled;
+    const needsFaceModel = faceDetectionEnabled || eyeGazeEnabled;
 
     if (!needsFaceModel) {
       setMonitoringReady(false);
@@ -5255,33 +5496,24 @@ recognitionRef.current?.stop();
        * Stop existing loop
        */
 
-      monitoringRunningRef.current =
-        false;
+      monitoringRunningRef.current = false;
 
-      if (
-        monitoringFrameRef.current
-      ) {
-        cancelAnimationFrame(
-          monitoringFrameRef.current
-        );
+      if (monitoringFrameRef.current) {
+        cancelAnimationFrame(monitoringFrameRef.current);
 
-        monitoringFrameRef.current =
-          null;
+        monitoringFrameRef.current = null;
       }
 
       /*
        * Close existing model
        */
 
-      if (
-        faceLandmarkerRef.current
-      ) {
+      if (faceLandmarkerRef.current) {
         try {
           faceLandmarkerRef.current.close();
         } catch {}
 
-        faceLandmarkerRef.current =
-          null;
+        faceLandmarkerRef.current = null;
       }
 
       return;
@@ -5294,87 +5526,61 @@ recognitionRef.current?.stop();
        * Reuse model
        */
 
-      if (
-        faceLandmarkerRef.current
-      ) {
+      if (faceLandmarkerRef.current) {
         if (!cancelled) {
-          setMonitoringReady(
-            true
-          );
+          setMonitoringReady(true);
         }
 
         return;
       }
 
       try {
-        setFaceStatus(
-          "Loading face detection..."
-        );
+        setFaceStatus("Loading face detection...");
 
-        console.log(
-          "Loading MediaPipe..."
-        );
+        console.log("Loading MediaPipe...");
 
         // Loaded only now (and only when the interviewer turned
         // monitoring on) - it is a big library.
-        const { FaceLandmarker, FilesetResolver } = await import(
-          "@mediapipe/tasks-vision"
-        );
+        const { FaceLandmarker, FilesetResolver } =
+          await import("@mediapipe/tasks-vision");
 
-        const vision =
-          await FilesetResolver.forVisionTasks(
-            MEDIAPIPE_WASM_URL
-          );
+        const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
 
         if (cancelled) {
           return;
         }
 
-        console.log(
-          "MediaPipe WASM loaded."
-        );
+        console.log("MediaPipe WASM loaded.");
 
-        const faceLandmarker =
-          await FaceLandmarker.createFromOptions(
-            vision,
-            {
-              baseOptions: {
-                modelAssetPath:
-                  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+        const faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
 
-                /*
-                 * GPU can fail on some systems.
-                 * CPU is more compatible.
-                 */
-                delegate: "CPU",
-              },
+            /*
+             * GPU can fail on some systems.
+             * CPU is more compatible.
+             */
+            delegate: "CPU",
+          },
 
-              runningMode: "VIDEO",
+          runningMode: "VIDEO",
 
-              numFaces: 2,
+          numFaces: 2,
 
-              minFaceDetectionConfidence:
-                0.5,
+          minFaceDetectionConfidence: 0.5,
 
-              minFacePresenceConfidence:
-                0.5,
+          minFacePresenceConfidence: 0.5,
 
-              minTrackingConfidence:
-                0.5,
+          minTrackingConfidence: 0.5,
 
-              // needed for the "looking down" check
-              outputFaceBlendshapes:
-                true,
+          // needed for the "looking down" check
+          outputFaceBlendshapes: true,
 
-              outputFacialTransformationMatrixes:
-                false,
-            }
-          );
+          outputFacialTransformationMatrixes: false,
+        });
 
-        if (
-          cancelled ||
-          !mountedRef.current
-        ) {
+        if (cancelled || !mountedRef.current) {
           try {
             faceLandmarker.close();
           } catch {}
@@ -5382,22 +5588,15 @@ recognitionRef.current?.stop();
           return;
         }
 
-        faceLandmarkerRef.current =
-          faceLandmarker;
+        faceLandmarkerRef.current = faceLandmarker;
 
         setMonitoringReady(true);
 
-        logMonitoringEventRef.current?.(
-          "monitoring_started"
-        );
+        logMonitoringEventRef.current?.("monitoring_started");
 
-        setFaceStatus(
-          "Face detection ready"
-        );
+        setFaceStatus("Face detection ready");
 
-        console.log(
-          "MediaPipe FaceLandmarker ready."
-        );
+        console.log("MediaPipe FaceLandmarker ready.");
 
         /*
          * Camera should already exist,
@@ -5408,36 +5607,24 @@ recognitionRef.current?.stop();
           await startCamera();
         }
       } catch (err) {
-        console.error(
-          "MediaPipe initialization failed:",
-          err
-        );
+        console.error("MediaPipe initialization failed:", err);
 
-        if (
-          cancelled ||
-          !mountedRef.current
-        ) {
+        if (cancelled || !mountedRef.current) {
           return;
         }
 
         setMonitoringReady(false);
 
-        setFaceDetectionEnabled(
-          false
-        );
+        setFaceDetectionEnabled(false);
 
         setEyeGazeEnabled(false);
 
-        setFaceStatus(
-          "Face detection unavailable"
-        );
+        setFaceStatus("Face detection unavailable");
 
-        setEyeStatus(
-          "Eye/Gaze detection OFF"
-        );
+        setEyeStatus("Eye/Gaze detection OFF");
 
         setError(
-          "Face detection could not be started. Please check your camera and browser."
+          "Face detection could not be started. Please check your camera and browser.",
         );
       }
     }
@@ -5447,11 +5634,7 @@ recognitionRef.current?.stop();
     return () => {
       cancelled = true;
     };
-  }, [
-    faceDetectionEnabled,
-    eyeGazeEnabled,
-    startCamera,
-  ]);
+  }, [faceDetectionEnabled, eyeGazeEnabled, startCamera]);
 
   /*
    * ============================================================
@@ -5470,18 +5653,12 @@ recognitionRef.current?.stop();
       !faceLandmarkerRef.current ||
       !cameraEnabled
     ) {
-      monitoringRunningRef.current =
-        false;
+      monitoringRunningRef.current = false;
 
-      if (
-        monitoringFrameRef.current
-      ) {
-        cancelAnimationFrame(
-          monitoringFrameRef.current
-        );
+      if (monitoringFrameRef.current) {
+        cancelAnimationFrame(monitoringFrameRef.current);
 
-        monitoringFrameRef.current =
-          null;
+        monitoringFrameRef.current = null;
       }
 
       return;
@@ -5489,672 +5666,454 @@ recognitionRef.current?.stop();
 
     let cancelled = false;
 
-    const monitor =
-      () => {
-        if (
-          cancelled ||
-          !mountedRef.current ||
-          completedRef.current ||
-          terminatedRef.current ||
-          !faceDetectionEnabled ||
-          !cameraEnabled
-        ) {
-          return;
-        }
+    const monitor = () => {
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        completedRef.current ||
+        terminatedRef.current ||
+        !faceDetectionEnabled ||
+        !cameraEnabled
+      ) {
+        return;
+      }
 
-        // run the heavy detector ~10x/second, not on every frame
-        const tickNow = performance.now();
+      // run the heavy detector ~10x/second, not on every frame
+      const tickNow = performance.now();
 
-        if (
-          tickNow - lastMonitorTickRef.current <
-          MONITOR_INTERVAL_MS
-        ) {
-          monitoringFrameRef.current =
-            requestAnimationFrame(
-              monitor
-            );
+      if (tickNow - lastMonitorTickRef.current < MONITOR_INTERVAL_MS) {
+        monitoringFrameRef.current = requestAnimationFrame(monitor);
 
-          return;
-        }
+        return;
+      }
 
-        lastMonitorTickRef.current =
-          tickNow;
+      lastMonitorTickRef.current = tickNow;
 
-        const video =
-          videoRef.current;
+      const video = videoRef.current;
 
-        const landmarker =
-          faceLandmarkerRef.current;
+      const landmarker = faceLandmarkerRef.current;
+
+      /*
+       * Video must have actual data
+       */
+
+      if (
+        !video ||
+        !landmarker ||
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
+      ) {
+        monitoringFrameRef.current = requestAnimationFrame(monitor);
+
+        return;
+      }
+
+      /*
+       * Make sure video is actually playing
+       */
+
+      if (video.paused) {
+        video.play().catch(() => {});
+      }
+
+      try {
+        const now = performance.now();
+
+        const result = landmarker.detectForVideo(video, now);
+
+        const faces = result?.faceLandmarks || [];
+
+        // filled below, then handed to the gaze report
+        const pose = faces.length === 1 ? computeHeadPose(faces[0]) : null;
+
+        const gazeFrame = {
+          faces: faces.length,
+          irisX: null,
+          away: false,
+          down: false,
+          closed: false,
+          yaw: pose ? pose.yaw : null,
+          pitch: pose ? pose.pitch : null,
+          eyeDown: null,
+          phone: phoneVisibleRef.current,
+        };
 
         /*
-         * Video must have actual data
+         * ==================================================
+         * FACE DETECTION
+         * ==================================================
          */
 
-        if (
-          !video ||
-          !landmarker ||
-          video.readyState <
-            HTMLMediaElement.HAVE_CURRENT_DATA
-        ) {
-          monitoringFrameRef.current =
-            requestAnimationFrame(
-              monitor
-            );
+        if (faces.length === 0) {
+          setFaceStatus("No face detected");
 
-          return;
-        }
-
-        /*
-         * Make sure video is actually playing
-         */
-
-        if (video.paused) {
-          video.play().catch(
-            () => {}
-          );
-        }
-
-        try {
-          const now =
-            performance.now();
-
-          const result =
-            landmarker.detectForVideo(
-              video,
-              now
-            );
-
-          const faces =
-            result?.faceLandmarks ||
-            [];
-
-          // filled below, then handed to the gaze report
-          const pose =
-            faces.length === 1
-              ? computeHeadPose(faces[0])
-              : null;
-
-          const gazeFrame = {
-            faces: faces.length,
-            irisX: null,
-            away: false,
-            down: false,
-            closed: false,
-            yaw: pose ? pose.yaw : null,
-            pitch: pose ? pose.pitch : null,
-            eyeDown: null,
-            phone: phoneVisibleRef.current,
-          };
-
-          /*
-           * ==================================================
-           * FACE DETECTION
-           * ==================================================
-           */
-
-          if (faces.length === 0) {
-            setFaceStatus(
-              "No face detected"
-            );
-
-            if (
-              eyeGazeEnabled
-            ) {
-              setEyeStatus(
-                "Eyes unavailable"
-              );
-            }
-
-            if (
-              !noFaceSinceRef.current
-            ) {
-              noFaceSinceRef.current =
-                Date.now();
-
-              logMonitoringEventRef.current?.(
-                "face_not_found"
-              );
-            }
-
-            /*
-             * Give detection some time
-             * before terminating.
-             */
-            const duration =
-              Date.now() -
-              noFaceSinceRef.current;
-
-            if (
-              duration >= 3000 &&
-              faceDetectionEnabled
-            ) {
-              flagViolationRef.current?.("no_face_detected");
-            }
-          } else {
-            noFaceSinceRef.current =
-              null;
-          }
-
-          /*
-           * ==================================================
-           * MULTIPLE FACE
-           * ==================================================
-           */
-
-          if (faces.length > 1) {
-            setFaceStatus(
-              "Multiple faces detected"
-            );
-
-            if (
-              !multipleFaceSinceRef.current
-            ) {
-              multipleFaceSinceRef.current =
-                Date.now();
-
-              logMonitoringEventRef.current?.(
-                "multiple_faces"
-              );
-            }
-
-            const duration =
-              Date.now() -
-              multipleFaceSinceRef.current;
-
-            if (
-              duration >= 2000 &&
-              faceDetectionEnabled
-            ) {
-              flagViolationRef.current?.("multiple_faces_detected");
-            }
-          } else {
-            multipleFaceSinceRef.current =
-              null;
-
-            if (
-              faces.length === 1
-            ) {
-              setFaceStatus(
-                "Face detected"
-              );
-            }
-          }
-
-          /*
-           * ==================================================
-           * EYE / GAZE DETECTION
-           * ==================================================
-           */
-
-          if (
-            eyeGazeEnabled &&
-            faces.length === 1
-          ) {
-            const landmarks =
-              faces[0];
-
-            /*
-             * LEFT EYE
-             */
-
-            const leftEAR =
-              calculateEyeAspectRatio(
-                landmarks[159],
-                landmarks[145],
-                landmarks[33],
-                landmarks[133]
-              );
-
-            /*
-             * RIGHT EYE
-             */
-
-            const rightEAR =
-              calculateEyeAspectRatio(
-                landmarks[386],
-                landmarks[374],
-                landmarks[362],
-                landmarks[263]
-              );
-
-            const averageEAR =
-              (leftEAR +
-                rightEAR) /
-              2;
-
-            /*
-             * EYE CLOSED
-             */
-
-            const eyesClosed =
-              averageEAR < 0.16;
-
-            gazeFrame.closed =
-              eyesClosed;
-
-            if (eyesClosed) {
-              setEyeStatus(
-                "Eyes closed"
-              );
-
-              if (
-                !eyesClosedSinceRef.current
-              ) {
-                eyesClosedSinceRef.current =
-                  Date.now();
-                eyesClosedLoggedRef.current = false;
-              }
-
-              const duration =
-                Date.now() -
-                eyesClosedSinceRef.current;
-
-              // blinks / thinking with closed eyes are normal: only a
-              // long closure is saved for the report
-              if (
-                duration >= 3000 &&
-                !eyesClosedLoggedRef.current
-              ) {
-                eyesClosedLoggedRef.current = true;
-                logMonitoringEventRef.current?.(
-                  "eyes_closed"
-                );
-              }
-
-              if (
-                duration >= 5000 &&
-                eyeGazeEnabled
-              ) {
-                flagViolationRef.current?.("eyes_closed");
-              }
-            } else {
-              eyesClosedSinceRef.current =
-                null;
-
-              setEyeStatus(
-                "Eyes open"
-              );
-            }
-
-            /*
-             * IRIS
-             */
-
-            const leftIris =
-              landmarks.slice(
-                468,
-                473
-              );
-
-            const rightIris =
-              landmarks.slice(
-                473,
-                478
-              );
-
-            const leftGaze =
-              calculateIrisPosition(
-                leftIris,
-                landmarks[33],
-                landmarks[133]
-              );
-
-            const rightGaze =
-              calculateIrisPosition(
-                rightIris,
-                landmarks[362],
-                landmarks[263]
-              );
-
-            const averageGaze =
-              (leftGaze +
-                rightGaze) /
-              2;
-
-            gazeFrame.irisX =
-              averageGaze;
-
-            /*
-             * Looking away threshold
-             */
-
-            const lookingAway =
-              averageGaze < 0.12 ||
-              averageGaze > 0.88;
-
-            // gazeFrame.away stays false: the tracker compares against
-            // the candidate's own screen range instead of fixed numbers.
-
-            if (lookingAway) {
-              setEyeStatus(
-                "Looking away"
-              );
-
-              // Only the status text changes here. Warnings and the
-              // report come from the calibrated gaze tracker (it knows
-              // where THIS candidate looks when reading the screen).
-              if (
-                !lookingAwaySinceRef.current
-              ) {
-                lookingAwaySinceRef.current =
-                  Date.now();
-              }
-            } else {
-              lookingAwaySinceRef.current =
-                null;
-
-              if (!eyesClosed) {
-                setEyeStatus(
-                  "Eyes focused"
-                );
-              }
-            }
-          }
-
-          /*
-           * ==================================================
-           * LOOKING DOWN (phone / notes below the camera)
-           * One long look down, or several short glances
-           * ==================================================
-           */
-
-          if (
-            eyeGazeEnabled &&
-            faces.length === 1
-          ) {
-            const shapes =
-              result
-                ?.faceBlendshapes?.[0]
-                ?.categories || [];
-
-            const shapeScore =
-              (name) =>
-                shapes.find(
-                  (s) =>
-                    s.categoryName ===
-                    name
-                )?.score || 0;
-
-            const downScore =
-              (shapeScore(
-                "eyeLookDownLeft"
-              ) +
-                shapeScore(
-                  "eyeLookDownRight"
-                )) /
-              2;
-
-            const blinkScore =
-              (shapeScore(
-                "eyeBlinkLeft"
-              ) +
-                shapeScore(
-                  "eyeBlinkRight"
-                )) /
-              2;
-
-            gazeFrame.eyeDown =
-              shapes.length > 0
-                ? downScore
-                : null;
-
-            // Learn this candidate's normal eye angle while they read
-            // the screen (laptop cameras sit above the screen, so the
-            // eyes are always a little "down").
-            const baseline =
-              downBaselineRef.current;
-
-            if (
-              baseline.value === null &&
-              shapes.length > 0 &&
-              blinkScore < 0.6
-            ) {
-              const t = Date.now();
-
-              if (!baseline.startedAt) {
-                baseline.startedAt = t;
-              }
-
-              baseline.samples.push(
-                downScore
-              );
-
-              if (
-                t - baseline.startedAt >=
-                  LOOK_DOWN_CALIBRATION_MS &&
-                baseline.samples.length >= 10
-              ) {
-                baseline.value =
-                  baseline.samples.reduce(
-                    (a, b) => a + b,
-                    0
-                  ) /
-                  baseline.samples.length;
-              }
-            }
-
-            const downThreshold =
-              Math.min(
-                0.85,
-                Math.max(
-                  LOOK_DOWN_SCORE,
-                  (baseline.value ?? 0) +
-                    LOOK_DOWN_MARGIN
-                )
-              );
-
-            // blinking also raises the "down" score, so ignore it
-            const lookingDown =
-              shapes.length > 0 &&
-              baseline.value !== null &&
-              downScore >=
-                downThreshold &&
-              blinkScore < 0.6;
-
-            gazeFrame.down =
-              lookingDown;
-
-            if (lookingDown) {
-              setEyeStatus(
-                "Looking down"
-              );
-
-              const nowMs =
-                Date.now();
-
-              if (
-                !lookDownSinceRef.current
-              ) {
-                lookDownSinceRef.current =
-                  nowMs;
-              }
-
-              const downFor =
-                nowMs -
-                lookDownSinceRef.current;
-
-              if (
-                downFor >=
-                  LOOK_DOWN_EPISODE_MS &&
-                !lookDownCountedRef.current
-              ) {
-                lookDownCountedRef.current =
-                  true;
-
-                logMonitoringEventRef.current?.(
-                  "looking_down"
-                );
-
-                // tell the candidate right away (warning only,
-                // the event above is already saved for the interviewer)
-                flagViolationRef.current?.(
-                  "looking_down",
-                  { noticeOnly: true }
-                );
-
-                const recent =
-                  downEpisodesRef.current.filter(
-                    (at) =>
-                      nowMs - at <
-                      LOOK_DOWN_REPEAT_WINDOW_MS
-                  );
-
-                recent.push(nowMs);
-
-                downEpisodesRef.current =
-                  recent;
-
-                if (
-                  recent.length >=
-                  LOOK_DOWN_REPEAT_COUNT
-                ) {
-                  flagViolationRef.current?.("repeated_looking_down");
-                }
-              }
-
-              if (
-                downFor >=
-                LOOK_DOWN_TERMINATE_MS
-              ) {
-                flagViolationRef.current?.("looking_down");
-              }
-            } else {
-              lookDownSinceRef.current =
-                null;
-
-              lookDownCountedRef.current =
-                false;
-            }
-          } else {
-            lookDownSinceRef.current =
-              null;
-
-            lookDownCountedRef.current =
-              false;
-          }
-
-          // per-question eye numbers for the interviewer report
           if (eyeGazeEnabled) {
-            const gz =
-              gazeTrackerRef.current?.sample(
-                performance.now(),
-                gazeAnsweringRef.current,
-                gazeFrame
-              );
+            setEyeStatus("Eyes unavailable");
+          }
 
-            if (!gazeTrackerRef.current.debug.calibrated) {
-              setEyeStatus(
-                "Learning your normal: look at the screen (not the camera)"
-              );
-            }
+          if (!noFaceSinceRef.current) {
+            noFaceSinceRef.current = Date.now();
 
-            // tell the candidate when they keep looking away while answering
-            if (gz && gz.off && gz.offFor >= GAZE_CONFIG.warnAfterMs) {
-              logMonitoringEventRef.current?.(
-                "looking_away"
-              );
-
-              flagViolationRef.current?.(
-                "looking_away",
-                { noticeOnly: true }
-              );
-            }
-
-            if (gazeDebugOn && gazeDebugRef.current) {
-              const d = gazeTrackerRef.current.debug;
-
-              gazeDebugRef.current.textContent =
-                (d.calibrated
-                  ? "READY"
-                  : `LEARNING YOUR NORMAL ${Math.round(d.calibrationProgress * 100)}% (look at the screen)`) +
-                `\nanswering: ${d.answering}` +
-                `\nOFF SCREEN: ${d.off ? "YES - " + d.reason : "no"}` +
-                `\nlevel: ${d.level}` +
-                `\nhead turn : ${d.yawDev.toFixed(3)}  (limit ${(d.limits.yaw || 0).toFixed(3)})` +
-                `\nhead down : ${d.pitchDev.toFixed(3)}  (limit ${(d.limits.pitchDown || 0).toFixed(3)})` +
-                `\neyes down : ${d.eyeDownDev.toFixed(3)}  (limit ${(d.limits.eyeDown || 0).toFixed(3)})` +
-                `\neyes side : ${d.irisDev.toFixed(3)}  (limit ${(d.limits.iris || 0).toFixed(3)})` +
-                `\nphone seen: ${d.phone}`;
-            }
+            logMonitoringEventRef.current?.("face_not_found");
           }
 
           /*
-           * Eye OFF
+           * Give detection some time
+           * before terminating.
            */
+          const duration = Date.now() - noFaceSinceRef.current;
 
-          if (!eyeGazeEnabled) {
-            eyesClosedSinceRef.current =
-              null;
-
-            lookingAwaySinceRef.current =
-              null;
-
-            setEyeStatus(
-              "Eye/Gaze detection OFF"
-            );
+          if (duration >= 3000 && faceDetectionEnabled) {
+            flagViolationRef.current?.("no_face_detected");
           }
-        } catch (err) {
-          console.error(
-            "Face monitoring frame error:",
-            err
-          );
+        } else {
+          noFaceSinceRef.current = null;
         }
 
-        monitoringFrameRef.current =
-          requestAnimationFrame(
-            monitor
+        /*
+         * ==================================================
+         * MULTIPLE FACE
+         * ==================================================
+         */
+
+        if (faces.length > 1) {
+          setFaceStatus("Multiple faces detected");
+
+          if (!multipleFaceSinceRef.current) {
+            multipleFaceSinceRef.current = Date.now();
+
+            logMonitoringEventRef.current?.("multiple_faces");
+          }
+
+          const duration = Date.now() - multipleFaceSinceRef.current;
+
+          if (duration >= 2000 && faceDetectionEnabled) {
+            flagViolationRef.current?.("multiple_faces_detected");
+          }
+        } else {
+          multipleFaceSinceRef.current = null;
+
+          if (faces.length === 1) {
+            setFaceStatus("Face detected");
+          }
+        }
+
+        /*
+         * ==================================================
+         * EYE / GAZE DETECTION
+         * ==================================================
+         */
+
+        if (eyeGazeEnabled && faces.length === 1) {
+          const landmarks = faces[0];
+
+          /*
+           * LEFT EYE
+           */
+
+          const leftEAR = calculateEyeAspectRatio(
+            landmarks[159],
+            landmarks[145],
+            landmarks[33],
+            landmarks[133],
           );
-      };
 
-    monitoringRunningRef.current =
-      true;
+          /*
+           * RIGHT EYE
+           */
 
-    monitoringFrameRef.current =
-      requestAnimationFrame(
-        monitor
-      );
+          const rightEAR = calculateEyeAspectRatio(
+            landmarks[386],
+            landmarks[374],
+            landmarks[362],
+            landmarks[263],
+          );
+
+          const averageEAR = (leftEAR + rightEAR) / 2;
+
+          /*
+           * EYE CLOSED
+           */
+
+          const eyesClosed = averageEAR < 0.16;
+
+          gazeFrame.closed = eyesClosed;
+
+          if (eyesClosed) {
+            setEyeStatus("Eyes closed");
+
+            if (!eyesClosedSinceRef.current) {
+              eyesClosedSinceRef.current = Date.now();
+              eyesClosedLoggedRef.current = false;
+            }
+
+            const duration = Date.now() - eyesClosedSinceRef.current;
+
+            // blinks / thinking with closed eyes are normal: only a
+            // long closure is saved for the report
+            if (duration >= 3000 && !eyesClosedLoggedRef.current) {
+              eyesClosedLoggedRef.current = true;
+              logMonitoringEventRef.current?.("eyes_closed");
+            }
+
+            if (duration >= 5000 && eyeGazeEnabled) {
+              flagViolationRef.current?.("eyes_closed");
+            }
+          } else {
+            eyesClosedSinceRef.current = null;
+
+            setEyeStatus("Eyes open");
+          }
+
+          /*
+           * IRIS
+           */
+
+          const leftIris = landmarks.slice(468, 473);
+
+          const rightIris = landmarks.slice(473, 478);
+
+          const leftGaze = calculateIrisPosition(
+            leftIris,
+            landmarks[33],
+            landmarks[133],
+          );
+
+          const rightGaze = calculateIrisPosition(
+            rightIris,
+            landmarks[362],
+            landmarks[263],
+          );
+
+          const averageGaze = (leftGaze + rightGaze) / 2;
+
+          gazeFrame.irisX = averageGaze;
+
+          /*
+           * Looking away threshold
+           */
+
+          const lookingAway = averageGaze < 0.12 || averageGaze > 0.88;
+
+          // gazeFrame.away stays false: the tracker compares against
+          // the candidate's own screen range instead of fixed numbers.
+
+          if (lookingAway) {
+            setEyeStatus("Looking away");
+
+            // Only the status text changes here. Warnings and the
+            // report come from the calibrated gaze tracker (it knows
+            // where THIS candidate looks when reading the screen).
+            if (!lookingAwaySinceRef.current) {
+              lookingAwaySinceRef.current = Date.now();
+            }
+          } else {
+            lookingAwaySinceRef.current = null;
+
+            if (!eyesClosed) {
+              setEyeStatus("Eyes focused");
+            }
+          }
+        }
+
+        /*
+         * ==================================================
+         * LOOKING DOWN (phone / notes below the camera)
+         * One long look down, or several short glances
+         * ==================================================
+         */
+
+        if (eyeGazeEnabled && faces.length === 1) {
+          const shapes = result?.faceBlendshapes?.[0]?.categories || [];
+
+          const shapeScore = (name) =>
+            shapes.find((s) => s.categoryName === name)?.score || 0;
+
+          const downScore =
+            (shapeScore("eyeLookDownLeft") + shapeScore("eyeLookDownRight")) /
+            2;
+
+          const blinkScore =
+            (shapeScore("eyeBlinkLeft") + shapeScore("eyeBlinkRight")) / 2;
+
+          gazeFrame.eyeDown = shapes.length > 0 ? downScore : null;
+
+          // Learn this candidate's normal eye angle while they read
+          // the screen (laptop cameras sit above the screen, so the
+          // eyes are always a little "down").
+          const baseline = downBaselineRef.current;
+
+          if (
+            baseline.value === null &&
+            shapes.length > 0 &&
+            blinkScore < 0.6
+          ) {
+            const t = Date.now();
+
+            if (!baseline.startedAt) {
+              baseline.startedAt = t;
+            }
+
+            baseline.samples.push(downScore);
+
+            if (
+              t - baseline.startedAt >= LOOK_DOWN_CALIBRATION_MS &&
+              baseline.samples.length >= 10
+            ) {
+              baseline.value =
+                baseline.samples.reduce((a, b) => a + b, 0) /
+                baseline.samples.length;
+            }
+          }
+
+          const downThreshold = Math.min(
+            0.85,
+            Math.max(LOOK_DOWN_SCORE, (baseline.value ?? 0) + LOOK_DOWN_MARGIN),
+          );
+
+          // blinking also raises the "down" score, so ignore it
+          const lookingDown =
+            shapes.length > 0 &&
+            baseline.value !== null &&
+            downScore >= downThreshold &&
+            blinkScore < 0.6;
+
+          gazeFrame.down = lookingDown;
+
+          if (lookingDown) {
+            setEyeStatus("Looking down");
+
+            const nowMs = Date.now();
+
+            if (!lookDownSinceRef.current) {
+              lookDownSinceRef.current = nowMs;
+            }
+
+            const downFor = nowMs - lookDownSinceRef.current;
+
+            if (
+              downFor >= LOOK_DOWN_EPISODE_MS &&
+              !lookDownCountedRef.current
+            ) {
+              lookDownCountedRef.current = true;
+
+              logMonitoringEventRef.current?.("looking_down");
+
+              // tell the candidate right away (warning only,
+              // the event above is already saved for the interviewer)
+              flagViolationRef.current?.("looking_down", { noticeOnly: true });
+
+              const recent = downEpisodesRef.current.filter(
+                (at) => nowMs - at < LOOK_DOWN_REPEAT_WINDOW_MS,
+              );
+
+              recent.push(nowMs);
+
+              downEpisodesRef.current = recent;
+
+              if (recent.length >= LOOK_DOWN_REPEAT_COUNT) {
+                flagViolationRef.current?.("repeated_looking_down");
+              }
+            }
+
+            if (downFor >= LOOK_DOWN_TERMINATE_MS) {
+              flagViolationRef.current?.("looking_down");
+            }
+          } else {
+            lookDownSinceRef.current = null;
+
+            lookDownCountedRef.current = false;
+          }
+        } else {
+          lookDownSinceRef.current = null;
+
+          lookDownCountedRef.current = false;
+        }
+
+        // per-question eye numbers for the interviewer report
+        if (eyeGazeEnabled) {
+          const gz = gazeTrackerRef.current?.sample(
+            performance.now(),
+            gazeAnsweringRef.current,
+            gazeFrame,
+          );
+
+          if (!gazeTrackerRef.current.debug.calibrated) {
+            setEyeStatus(
+              "Learning your normal: look at the screen (not the camera)",
+            );
+          }
+
+          // tell the candidate when they keep looking away while answering
+          if (gz && gz.off && gz.offFor >= GAZE_CONFIG.warnAfterMs) {
+            logMonitoringEventRef.current?.("looking_away");
+
+            flagViolationRef.current?.("looking_away", { noticeOnly: true });
+          }
+
+          if (gazeDebugOn && gazeDebugRef.current) {
+            const d = gazeTrackerRef.current.debug;
+
+            gazeDebugRef.current.textContent =
+              (d.calibrated
+                ? "READY"
+                : `LEARNING YOUR NORMAL ${Math.round(d.calibrationProgress * 100)}% (look at the screen)`) +
+              `\nanswering: ${d.answering}` +
+              `\nOFF SCREEN: ${d.off ? "YES - " + d.reason : "no"}` +
+              `\nlevel: ${d.level}` +
+              `\nhead turn : ${d.yawDev.toFixed(3)}  (limit ${(d.limits.yaw || 0).toFixed(3)})` +
+              `\nhead down : ${d.pitchDev.toFixed(3)}  (limit ${(d.limits.pitchDown || 0).toFixed(3)})` +
+              `\neyes down : ${d.eyeDownDev.toFixed(3)}  (limit ${(d.limits.eyeDown || 0).toFixed(3)})` +
+              `\neyes side : ${d.irisDev.toFixed(3)}  (limit ${(d.limits.iris || 0).toFixed(3)})` +
+              `\nphone seen: ${d.phone}`;
+          }
+        }
+
+        /*
+         * Eye OFF
+         */
+
+        if (!eyeGazeEnabled) {
+          eyesClosedSinceRef.current = null;
+
+          lookingAwaySinceRef.current = null;
+
+          setEyeStatus("Eye/Gaze detection OFF");
+        }
+      } catch (err) {
+        console.error("Face monitoring frame error:", err);
+      }
+
+      monitoringFrameRef.current = requestAnimationFrame(monitor);
+    };
+
+    monitoringRunningRef.current = true;
+
+    monitoringFrameRef.current = requestAnimationFrame(monitor);
 
     return () => {
       cancelled = true;
 
-      if (
-        monitoringFrameRef.current
-      ) {
-        cancelAnimationFrame(
-          monitoringFrameRef.current
-        );
+      if (monitoringFrameRef.current) {
+        cancelAnimationFrame(monitoringFrameRef.current);
 
-        monitoringFrameRef.current =
-          null;
+        monitoringFrameRef.current = null;
       }
 
-      monitoringRunningRef.current =
-        false;
+      monitoringRunningRef.current = false;
 
-      noFaceSinceRef.current =
-        null;
+      noFaceSinceRef.current = null;
 
-      multipleFaceSinceRef.current =
-        null;
+      multipleFaceSinceRef.current = null;
 
-      eyesClosedSinceRef.current =
-        null;
+      eyesClosedSinceRef.current = null;
 
-      lookingAwaySinceRef.current =
-        null;
+      lookingAwaySinceRef.current = null;
 
-      lookDownSinceRef.current =
-        null;
+      lookDownSinceRef.current = null;
 
-      lookDownCountedRef.current =
-        false;
+      lookDownCountedRef.current = false;
     };
-  }, [
-    cameraEnabled,
-    faceDetectionEnabled,
-    eyeGazeEnabled,
-    monitoringReady,
-  ]);
+  }, [cameraEnabled, faceDetectionEnabled, eyeGazeEnabled, monitoringReady]);
 
   /*
    * ============================================================
@@ -6169,17 +6128,13 @@ recognitionRef.current?.stop();
 
   useEffect(() => {
     if (!policy.phone) {
-      setPhoneStatus(
-        "Phone detection OFF"
-      );
+      setPhoneStatus("Phone detection OFF");
 
       return;
     }
 
     if (!cameraEnabled) {
-      setPhoneStatus(
-        "Waiting for camera..."
-      );
+      setPhoneStatus("Waiting for camera...");
 
       return;
     }
@@ -6198,147 +6153,90 @@ recognitionRef.current?.stop();
         return;
       }
 
-      const video =
-        videoRef.current;
+      const video = videoRef.current;
 
       if (
         !detector ||
         !video ||
-        video.readyState <
-          HTMLMediaElement.HAVE_CURRENT_DATA
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
       ) {
         return;
       }
 
       try {
-        const result =
-          detector.detectForVideo(
-            video,
-            performance.now()
-          );
+        const result = detector.detectForVideo(video, performance.now());
 
-        const found = (
-          result?.detections || []
-        ).some((d) =>
+        const found = (result?.detections || []).some((d) =>
           (d.categories || []).some(
             (cat) =>
-              cat.categoryName ===
-                "cell phone" &&
-              cat.score >=
-                PHONE_SCORE_THRESHOLD
-          )
+              cat.categoryName === "cell phone" &&
+              cat.score >= PHONE_SCORE_THRESHOLD,
+          ),
         );
 
-        phoneVisibleRef.current =
-          found;
+        phoneVisibleRef.current = found;
 
         const nowMs = Date.now();
 
         if (found) {
-          phoneLastSeenRef.current =
-            nowMs;
+          phoneLastSeenRef.current = nowMs;
 
-          if (
-            !phoneSinceRef.current
-          ) {
-            phoneSinceRef.current =
-              nowMs;
+          if (!phoneSinceRef.current) {
+            phoneSinceRef.current = nowMs;
 
-            logMonitoringEventRef.current?.(
-              "phone_detected"
-            );
+            logMonitoringEventRef.current?.("phone_detected");
           }
 
-          setPhoneStatus(
-            "Phone detected"
-          );
+          setPhoneStatus("Phone detected");
 
-          if (
-            nowMs -
-              phoneSinceRef.current >=
-            PHONE_TERMINATE_MS
-          ) {
-            flagViolationRef.current?.(
-              "phone_detected"
-            );
+          if (nowMs - phoneSinceRef.current >= PHONE_TERMINATE_MS) {
+            flagViolationRef.current?.("phone_detected");
           }
         } else if (
           phoneSinceRef.current &&
-          nowMs -
-            phoneLastSeenRef.current >
-            PHONE_GRACE_MS
+          nowMs - phoneLastSeenRef.current > PHONE_GRACE_MS
         ) {
-          phoneSinceRef.current =
-            null;
+          phoneSinceRef.current = null;
 
-          setPhoneStatus(
-            "No phone detected"
-          );
-        } else if (
-          !phoneSinceRef.current
-        ) {
-          setPhoneStatus(
-            "No phone detected"
-          );
+          setPhoneStatus("No phone detected");
+        } else if (!phoneSinceRef.current) {
+          setPhoneStatus("No phone detected");
         }
       } catch (err) {
-        console.error(
-          "Phone detection frame error:",
-          err
-        );
+        console.error("Phone detection frame error:", err);
       }
     };
 
     async function startPhoneDetection() {
       try {
-        setPhoneStatus(
-          "Loading phone detection..."
-        );
+        setPhoneStatus("Loading phone detection...");
 
-        const {
-          ObjectDetector,
-          FilesetResolver,
-        } = await import(
-          "@mediapipe/tasks-vision"
-        );
+        const { ObjectDetector, FilesetResolver } =
+          await import("@mediapipe/tasks-vision");
 
-        const vision =
-          await FilesetResolver.forVisionTasks(
-            MEDIAPIPE_WASM_URL
-          );
+        const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
 
         if (cancelled) {
           return;
         }
 
-        detector =
-          await ObjectDetector.createFromOptions(
-            vision,
-            {
-              baseOptions: {
-                modelAssetPath:
-                  PHONE_MODEL_URL,
+        detector = await ObjectDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: PHONE_MODEL_URL,
 
-                delegate: "CPU",
-              },
+            delegate: "CPU",
+          },
 
-              runningMode: "VIDEO",
+          runningMode: "VIDEO",
 
-              scoreThreshold:
-                PHONE_SCORE_THRESHOLD,
+          scoreThreshold: PHONE_SCORE_THRESHOLD,
 
-              maxResults: 5,
+          maxResults: 5,
 
-              categoryAllowlist: [
-                "cell phone",
-              ],
-            }
-          );
+          categoryAllowlist: ["cell phone"],
+        });
 
-        if (
-          cancelled ||
-          !mountedRef.current
-        ) {
+        if (cancelled || !mountedRef.current) {
           try {
             detector.close();
           } catch {}
@@ -6348,27 +6246,16 @@ recognitionRef.current?.stop();
           return;
         }
 
-        objectDetectorRef.current =
-          detector;
+        objectDetectorRef.current = detector;
 
-        setPhoneStatus(
-          "No phone detected"
-        );
+        setPhoneStatus("No phone detected");
 
-        timer = setInterval(
-          check,
-          PHONE_CHECK_INTERVAL_MS
-        );
+        timer = setInterval(check, PHONE_CHECK_INTERVAL_MS);
       } catch (err) {
-        console.error(
-          "Phone detection could not start:",
-          err
-        );
+        console.error("Phone detection could not start:", err);
 
         if (!cancelled) {
-          setPhoneStatus(
-            "Phone detection unavailable"
-          );
+          setPhoneStatus("Phone detection unavailable");
         }
       }
     }
@@ -6390,19 +6277,13 @@ recognitionRef.current?.stop();
 
       detector = null;
 
-      objectDetectorRef.current =
-        null;
+      objectDetectorRef.current = null;
 
-      phoneSinceRef.current =
-        null;
+      phoneSinceRef.current = null;
 
-      phoneLastSeenRef.current =
-        0;
+      phoneLastSeenRef.current = 0;
     };
-  }, [
-    policy.phone,
-    cameraEnabled,
-  ]);
+  }, [policy.phone, cameraEnabled]);
 
   /*
    * ============================================================
@@ -6410,28 +6291,16 @@ recognitionRef.current?.stop();
    * ============================================================
    */
 
-  const formatTime =
-    (seconds) => {
-      const minutes =
-        Math.floor(
-          seconds / 60
-        );
+  const formatTime = (seconds) => {
+    const minutes = Math.floor(seconds / 60);
 
-      const secs =
-        seconds % 60;
+    const secs = seconds % 60;
 
-      return `${String(
-        minutes
-      ).padStart(
-        2,
-        "0"
-      )}:${String(
-        secs
-      ).padStart(
-        2,
-        "0"
-      )}`;
-    };
+    return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(
+      2,
+      "0",
+    )}`;
+  };
 
   /*
    * ============================================================
@@ -6444,15 +6313,15 @@ recognitionRef.current?.stop();
       ? "AI SPEAKING"
       : warmupCandidateSpeaking
         ? "SPEAKING"
-      : warmupTranscribing
-        ? "PROCESSING / TRANSCRIBING"
-        : warmupSubmitting
-          ? "PROCESSING RESPONSE"
-          : warmupListening
-            ? "LISTENING"
-            : warmupStarted
-              ? "READY FOR YOUR RESPONSE"
-              : "READY TO BEGIN";
+        : warmupTranscribing
+          ? "PROCESSING / TRANSCRIBING"
+          : warmupSubmitting
+            ? "PROCESSING RESPONSE"
+            : warmupListening
+              ? "LISTENING"
+              : warmupStarted
+                ? "READY FOR YOUR RESPONSE"
+                : "READY TO BEGIN";
 
     return (
       <div className="min-h-screen bg-[#f5f7fa] text-navy-900 flex items-center justify-center p-6 relative overflow-hidden font-sans">
@@ -6466,7 +6335,11 @@ recognitionRef.current?.stop();
           </div>
 
           {warmupCandidateSpeaking && !isSpeaking ? (
-            <div className="flex flex-col items-center gap-3 py-2" role="status" aria-live="polite">
+            <div
+              className="flex flex-col items-center gap-3 py-2"
+              role="status"
+              aria-live="polite"
+            >
               <div className="relative flex h-36 w-36 items-center justify-center">
                 <span className="absolute inset-0 rounded-full bg-violet-300/40 animate-ping" />
                 <span className="absolute inset-3 rounded-full bg-violet-300/25 shadow-[0_0_45px_16px_rgba(139,92,246,0.28)]" />
@@ -6477,16 +6350,23 @@ recognitionRef.current?.stop();
               </span>
             </div>
           ) : (
-            <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border text-3xl ${
-              isSpeaking
-                ? "border-violet-300 bg-violet-50 animate-pulse"
-                : "border-slate-200 bg-slate-50"
-            }`} aria-hidden="true">
+            <div
+              className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border text-3xl ${
+                isSpeaking
+                  ? "border-violet-300 bg-violet-50 animate-pulse"
+                  : "border-slate-200 bg-slate-50"
+              }`}
+              aria-hidden="true"
+            >
               {isSpeaking ? "🔊" : "🤖"}
             </div>
           )}
 
-          <p className="text-sm font-bold text-slate-600" role="status" aria-live="polite">
+          <p
+            className="text-sm font-bold text-slate-600"
+            role="status"
+            aria-live="polite"
+          >
             {warmupStatus}
           </p>
           <p className="text-slate-800 font-semibold leading-relaxed">
@@ -6646,18 +6526,12 @@ recognitionRef.current?.stop();
             ⚠️
           </div>
 
-          <h2 className="text-xl font-bold text-slate-900">
-            Interview Error
-          </h2>
+          <h2 className="text-xl font-bold text-slate-900">Interview Error</h2>
 
-          <p className="text-slate-600 text-sm leading-relaxed">
-            {error}
-          </p>
+          <p className="text-slate-600 text-sm leading-relaxed">{error}</p>
 
           <button
-            onClick={() =>
-              window.location.reload()
-            }
+            onClick={() => window.location.reload()}
             className="w-full py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs transition-all cursor-pointer border border-slate-200"
           >
             Retry Connection
@@ -6681,16 +6555,16 @@ recognitionRef.current?.stop();
             ⚠
           </div>
 
-          <h1 className="text-2xl font-bold text-slate-900">
-            Interview Ended
-          </h1>
+          <h1 className="text-2xl font-bold text-slate-900">Interview Ended</h1>
 
           <p className="text-slate-500 text-sm leading-relaxed">
-            The interview was ended because the interview monitoring condition was violated.
+            The interview was ended because the interview monitoring condition
+            was violated.
           </p>
 
           <p className="text-xs text-slate-500">
-            Please contact the interviewer if you believe this happened by mistake.
+            Please contact the interviewer if you believe this happened by
+            mistake.
           </p>
         </div>
       </div>
@@ -6720,15 +6594,18 @@ recognitionRef.current?.stop();
           </p>
 
           <p className="text-slate-500 text-sm leading-relaxed">
-            Your answers were submitted successfully and will be reviewed by the interviewer.
+            Your answers were submitted successfully and will be reviewed by the
+            interviewer.
           </p>
 
           <div className="text-left rounded-2xl border border-slate-200 bg-white p-4 text-sm text-slate-600 space-y-2">
             <p>
-              <b className="text-emerald-700">Selected?</b> Our team will contact you.
+              <b className="text-emerald-700">Selected?</b> Our team will
+              contact you.
             </p>
             <p>
-              <b className="text-slate-800">Not selected?</b> You will receive an email.
+              <b className="text-slate-800">Not selected?</b> You will receive
+              an email.
             </p>
             <p className="text-xs text-slate-500">
               A confirmation email is on its way to you now.
@@ -6738,7 +6615,7 @@ recognitionRef.current?.stop();
           <button
             type="button"
             onClick={() => navigate("/dashboard")}
- className="w-full py-3 rounded-2xl font-bold text-white bg-brand-600 hover:bg-brand-700 hover:opacity-90 transition"
+            className="w-full py-3 rounded-2xl font-bold text-white bg-brand-600 hover:bg-brand-700 hover:opacity-90 transition"
           >
             Back to dashboard
           </button>
@@ -6759,31 +6636,29 @@ recognitionRef.current?.stop();
   const assistantStatus = transcribing
     ? "Processing answer"
     : processing
-    ? "Processing answer"
-    : isSpeaking
-    ? "Speaking"
-    : candidateSpeaking
-    ? "Listening"
-    : isListening || recordingActive
-    ? "Listening"
-    : phase === "question"
-      ? "Ready for your answer"
-      : "Ready for the next question";
+      ? "Processing answer"
+      : isSpeaking
+        ? "Speaking"
+        : bargeInActive
+          ? "Listening to your response"
+          : candidateSpeaking
+            ? "Listening"
+            : isListening || recordingActive
+              ? "Listening"
+              : phase === "question"
+                ? "Ready for your answer"
+                : "Ready for the next question";
 
-  const TOTAL_QUESTIONS = Number(totalQuestions) > 0 ? Number(totalQuestions) : 5;
+  const TOTAL_QUESTIONS =
+    Number(totalQuestions) > 0 ? Number(totalQuestions) : 5;
 
   const progress = Math.round(
-    (Math.min(Number(questionNumber) || 1, TOTAL_QUESTIONS) /
-      TOTAL_QUESTIONS) *
-      100
+    (Math.min(Number(questionNumber) || 1, TOTAL_QUESTIONS) / TOTAL_QUESTIONS) *
+      100,
   );
 
   const statusColor = (value, good, bad) =>
-    bad
-      ? "text-rose-600"
-      : good
-      ? "text-emerald-600"
-      : "text-slate-500";
+    bad ? "text-rose-600" : good ? "text-emerald-600" : "text-slate-500";
 
   const monitorRows = [
     {
@@ -6802,8 +6677,7 @@ recognitionRef.current?.stop();
     {
       label: "Eye / eyeball",
       value: eyeStatus,
-      good:
-        eyeStatus === "Eyes focused" || eyeStatus === "Eyes open",
+      good: eyeStatus === "Eyes focused" || eyeStatus === "Eyes open",
       bad:
         eyeStatus === "Looking away" ||
         eyeStatus === "Looking down" ||
@@ -6857,14 +6731,32 @@ recognitionRef.current?.stop();
           <div className="h-[56px] shrink-0 rounded-2xl bg-navy-950 px-4 shadow-sm flex items-center justify-between gap-2">
             <span className="flex items-center gap-2.5">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-brand-400 to-fuchsia-500 text-white">
-                <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M4 12a8 8 0 0 1 16 0" /><path d="M8 12a4 4 0 0 1 8 0" /><circle cx="12" cy="16" r="2.2" fill="currentColor" stroke="none" /></svg>
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                >
+                  <path d="M4 12a8 8 0 0 1 16 0" />
+                  <path d="M8 12a4 4 0 0 1 8 0" />
+                  <circle
+                    cx="12"
+                    cy="16"
+                    r="2.2"
+                    fill="currentColor"
+                    stroke="none"
+                  />
+                </svg>
               </span>
               <span className="font-display text-lg font-extrabold tracking-tight text-white">
                 VOLK <span className="text-brand-300">Ai</span> HR
               </span>
             </span>
             <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-brand-200">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" /> Secure session
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />{" "}
+              Secure session
             </span>
           </div>
 
@@ -6910,11 +6802,13 @@ recognitionRef.current?.stop();
             {/* RECORDING STATUS */}
             {phase === "question" && (
               <div className="absolute bottom-3 left-3 z-10 flex items-center gap-2">
-                <span className={`px-2 py-1 rounded text-[10px] font-bold shadow ${
-                  answerRecordingActive
-                    ? "bg-rose-600/90 text-white"
-                    : "bg-slate-800/80 text-white"
-                }`}>
+                <span
+                  className={`px-2 py-1 rounded text-[10px] font-bold shadow ${
+                    answerRecordingActive
+                      ? "bg-rose-600/90 text-white"
+                      : "bg-slate-800/80 text-white"
+                  }`}
+                >
                   {transcribing
                     ? "PROCESSING"
                     : answerRecordingActive
@@ -6959,7 +6853,7 @@ recognitionRef.current?.stop();
                       className={`font-semibold ${statusColor(
                         row.value,
                         row.good,
-                        row.bad
+                        row.bad,
                       )}`}
                     >
                       {row.value}
@@ -6992,14 +6886,13 @@ recognitionRef.current?.stop();
                   : "Stop Video"
                 : "Start Video"}
             </button>
-
           </div>
 
           {policy.enabled && (
             <p className="shrink-0 text-[10px] text-slate-500 text-center leading-relaxed">
-              Keep your face visible, keep phones and notes away, look at
-              the screen and stay on this page. Anything unusual is noted
-              in the interviewer's report; the interview keeps running.
+              Keep your face visible, keep phones and notes away, look at the
+              screen and stay on this page. Anything unusual is noted in the
+              interviewer's report; the interview keeps running.
             </p>
           )}
         </section>
@@ -7008,11 +6901,14 @@ recognitionRef.current?.stop();
         <section className="h-[80vh] min-h-[560px] lg:h-full lg:min-h-0 flex flex-col border-l border-slate-200 bg-white/60">
           <div className="h-[64px] shrink-0 flex items-center justify-between px-5">
             <h1 className="flex items-center gap-2.5 text-lg font-bold text-navy-900">
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-50 text-base">🤖</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-50 text-base">
+                🤖
+              </span>
               AI Interview Assistant
             </h1>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-100">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" /> Live
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />{" "}
+              Live
             </span>
           </div>
 
@@ -7031,7 +6927,8 @@ recognitionRef.current?.stop();
             {/* progress */}
             <div className="shrink-0 flex items-center gap-3 text-xs text-slate-500">
               <span>
-                Question {Math.min(Number(questionNumber) || 1, TOTAL_QUESTIONS)} of{" "}
+                Question{" "}
+                {Math.min(Number(questionNumber) || 1, TOTAL_QUESTIONS)} of{" "}
                 {TOTAL_QUESTIONS}
               </span>
               <div className="flex-1 h-1.5 rounded-full bg-slate-100 overflow-hidden">
@@ -7060,7 +6957,11 @@ recognitionRef.current?.stop();
             {/* interview status */}
             <div className="shrink-0 flex justify-end items-center gap-2">
               {candidateSpeaking && !isSpeaking && (
-                <div className="flex items-center gap-2" role="status" aria-live="polite">
+                <div
+                  className="flex items-center gap-2"
+                  role="status"
+                  aria-live="polite"
+                >
                   <span className="relative flex h-9 w-9 items-center justify-center">
                     <span className="absolute inset-0 rounded-full bg-violet-300/50 animate-ping" />
                     <span className="relative h-6 w-6 rounded-full bg-gradient-to-br from-violet-400 to-purple-700 shadow-[0_0_18px_6px_rgba(124,58,237,0.45)]" />
@@ -7070,13 +6971,15 @@ recognitionRef.current?.stop();
                   </span>
                 </div>
               )}
-              <span className={`px-4 py-2 rounded-xl border text-sm font-semibold ${
-                isSpeaking
-                  ? "bg-violet-50 border-violet-200 text-violet-700"
-                  : answerRecordingActive
-                  ? "bg-emerald-50 border-emerald-200 text-emerald-700"
-                  : "bg-slate-50 border-slate-200 text-slate-700"
-              }`}>
+              <span
+                className={`px-4 py-2 rounded-xl border text-sm font-semibold ${
+                  isSpeaking
+                    ? "bg-violet-50 border-violet-200 text-violet-700"
+                    : answerRecordingActive
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                      : "bg-slate-50 border-slate-200 text-slate-700"
+                }`}
+              >
                 {assistantStatus}
               </span>
             </div>
@@ -7111,6 +7014,16 @@ recognitionRef.current?.stop();
               )}
             </section>
 
+            {interruptionUnavailable && isSpeaking && (
+              <p
+                role="status"
+                className="shrink-0 text-xs text-amber-700"
+              >
+                Interruption unavailable – please wait for the question to
+                finish
+              </p>
+            )}
+
             {error && (
               <div className="shrink-0 p-3 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-700 text-xs">
                 {error}
@@ -7125,8 +7038,8 @@ recognitionRef.current?.stop();
                   {isSpeaking
                     ? "(AI is asking...)"
                     : isListening
-                    ? '(Listening... say "yes" or "no")'
-                    : '(Say "yes" or "no", or use the buttons)'}
+                      ? '(Listening... say "yes" or "no")'
+                      : '(Say "yes" or "no", or use the buttons)'}
                 </p>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -7185,7 +7098,10 @@ recognitionRef.current?.stop();
                 )}
               </div>
             ) : (
-              <p className="shrink-0 text-center text-xs text-slate-500" role="status">
+              <p
+                className="shrink-0 text-center text-xs text-slate-500"
+                role="status"
+              >
                 The first interview question will appear shortly.
               </p>
             )}

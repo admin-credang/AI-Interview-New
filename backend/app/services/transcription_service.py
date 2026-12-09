@@ -8,15 +8,11 @@ recording, word for word.
 
 import logging
 import os
-import tempfile
 import time
 from pathlib import Path
 
 from app.config import settings
-from app.services.transcript_normalizer import (
-    is_degenerate_transcript,
-    normalize_transcript,
-)
+from app.services.transcript_normalizer import normalize_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +75,54 @@ def audio_suffix(content_type: str | None, filename: str | None) -> str:
     return ".webm"
 
 
+def audio_container(audio_bytes: bytes) -> str:
+    """Identify common recording container headers without decoding audio."""
+    if audio_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if audio_bytes.startswith(b"OggS"):
+        return "ogg"
+    if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
+        return "mp4"
+    if (
+        len(audio_bytes) >= 12
+        and audio_bytes[:4] == b"RIFF"
+        and audio_bytes[8:12] == b"WAVE"
+    ):
+        return "wav"
+    if audio_bytes.startswith(b"ID3") or (
+        len(audio_bytes) >= 2
+        and audio_bytes[0] == 0xFF
+        and audio_bytes[1] & 0xE0 == 0xE0
+    ):
+        return "mp3"
+    return "unknown"
+
+
+def audio_signature_matches_suffix(
+    audio_bytes: bytes, suffix: str
+) -> bool:
+    expected_container = {
+        ".webm": "webm",
+        ".ogg": "ogg",
+        ".mp4": "mp4",
+        ".m4a": "mp4",
+        ".wav": "wav",
+        ".mp3": "mp3",
+    }.get(suffix)
+    return (
+        expected_container is None
+        or audio_container(audio_bytes) == expected_container
+    )
+
+
 def _transcribe_with(
-    model: str, path: str, *, temperature: float = 0.0, use_prompt: bool = True
+    model: str,
+    audio_bytes: bytes,
+    filename: str,
+    content_type: str | None,
+    *,
+    temperature: float = 0.0,
+    use_prompt: bool = True,
 ) -> str:
     kwargs = {
         "model": model,
@@ -90,8 +132,12 @@ def _transcribe_with(
     if use_prompt:
         kwargs["prompt"] = TRANSCRIBE_PROMPT
 
-    with open(path, "rb") as audio_file:
-        result = client.audio.transcriptions.create(file=audio_file, **kwargs)
+    audio_file = (
+        (filename, audio_bytes, content_type)
+        if content_type
+        else (filename, audio_bytes)
+    )
+    result = client.audio.transcriptions.create(file=audio_file, **kwargs)
 
     return (getattr(result, "text", "") or "").strip()
 
@@ -100,71 +146,120 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
-def _best_transcript(path: str) -> str:
-    """Try several models/settings; never accept a looping transcript."""
-    attempts = [
-        (PRIMARY_MODEL, {"temperature": 0.0, "use_prompt": True}),
+def _best_transcript(
+    audio_bytes: bytes,
+    filename: str,
+    content_type: str | None,
+    request_id: str = "untracked",
+) -> str:
+    """Retry only after an STT error or empty result."""
+    primary = (PRIMARY_MODEL, {"temperature": 0.0, "use_prompt": True})
+    fallbacks = [
         ("gpt-4o-transcribe", {"temperature": 0.0, "use_prompt": False}),
         (FALLBACK_MODEL, {"temperature": 0.2, "use_prompt": False}),
-        (FALLBACK_MODEL, {"temperature": 0.4, "use_prompt": True}),
     ]
-    candidates: list[str] = []
-    any_succeeded = False
-    empty_results = 0
+    attempts = [primary] + fallbacks
 
-    for model, opts in attempts:
+    for attempt_number, (model, opts) in enumerate(attempts, start=1):
+        attempt_started = time.perf_counter()
         try:
-            text = _transcribe_with(model, path, **opts)
-        except Exception:
-            logger.exception("Transcription with %s %s failed", model, opts)
-            continue
-
-        any_succeeded = True
-        if not text:
-            empty_results += 1
-            if empty_results >= 2:
-                break  # two models heard nothing: it is silence
-            continue
-        if is_degenerate_transcript(text):
-            logger.warning(
-                "Degenerate (looping) transcript from %s %s; retrying",
+            text = _transcribe_with(
                 model,
-                opts,
+                audio_bytes,
+                filename,
+                content_type,
+                **opts,
             )
-            candidates.append(text)
+        except Exception as error:
+            logger.exception(
+                "STT attempt failed request_id=%s attempt=%s model=%s "
+                "elapsed_seconds=%.3f error_type=%s",
+                request_id,
+                attempt_number,
+                model,
+                time.perf_counter() - attempt_started,
+                type(error).__name__,
+            )
             continue
+
+        attempt_seconds = time.perf_counter() - attempt_started
+        if not text:
+            logger.info(
+                "STT attempt returned empty text request_id=%s attempt=%s "
+                "model=%s elapsed_seconds=%.3f",
+                request_id,
+                attempt_number,
+                model,
+                attempt_seconds,
+            )
+            if attempt_number < len(attempts):
+                continue
+            return ""
+        logger.info(
+            "STT attempt succeeded request_id=%s attempt=%s model=%s "
+            "elapsed_seconds=%.3f transcript_characters=%s",
+            request_id,
+            attempt_number,
+            model,
+            attempt_seconds,
+            len(text),
+        )
         return text
-
-    if candidates:
-        # every attempt looped: return the cleaned version of the longest
-        return max(candidates, key=_word_count)
-
-    if any_succeeded:
-        return ""  # genuine silence / no speech
 
     raise RuntimeError("All transcription attempts failed")
 
 
 def transcribe_answer_audio(
-    audio_bytes: bytes, content_type: str | None, filename: str | None
+    audio_bytes: bytes,
+    content_type: str | None,
+    filename: str | None,
+    request_id: str | None = None,
 ) -> str:
     """Return the full, cleaned transcript of one recorded answer."""
     if len(audio_bytes) < MIN_AUDIO_BYTES:
         return ""
 
+    request_id = request_id or "untracked"
     started = time.perf_counter()
 
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "answer" + audio_suffix(content_type, filename))
-        with open(path, "wb") as handle:
-            handle.write(audio_bytes)
+    prepare_started = time.perf_counter()
+    audio_filename = "answer" + audio_suffix(content_type, filename)
+    prepare_seconds = time.perf_counter() - prepare_started
 
-        text = _best_transcript(path)
+    stt_started = time.perf_counter()
+    try:
+        text = _best_transcript(
+            audio_bytes,
+            audio_filename,
+            content_type,
+            request_id=request_id,
+        )
+    except Exception as error:
+        logger.exception(
+            "STT pipeline failed request_id=%s elapsed_seconds=%.3f "
+            "error_type=%s",
+            request_id,
+            time.perf_counter() - stt_started,
+            type(error).__name__,
+        )
+        raise
+    stt_seconds = time.perf_counter() - stt_started
+
+    normalize_started = time.perf_counter()
+    normalized_text = normalize_transcript(text)
+    normalize_seconds = time.perf_counter() - normalize_started
 
     logger.info(
-        "Transcribed %d KB in %.1fs",
-        len(audio_bytes) // 1024,
+        "Transcription pipeline completed request_id=%s bytes=%s "
+        "audio_prepare_seconds=%.3f stt_seconds=%.3f normalize_seconds=%.3f "
+        "total_seconds=%.3f transcript_characters=%s",
+        request_id,
+        len(audio_bytes),
+        prepare_seconds,
+        stt_seconds,
+        normalize_seconds,
         time.perf_counter() - started,
+        len(normalized_text),
     )
 
-    return normalize_transcript(text)
+    return normalized_text

@@ -26,6 +26,7 @@ class EvaluationResponse(BaseModel):
 
     follow_up_required: bool
     follow_up_question: str | None = None
+    follow_up_question_id: UUID | None = None
 
     next_action: str
     next_question: NextQuestionResponse | None = None

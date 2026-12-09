@@ -91,6 +91,28 @@ class FrontendURLConfigurationTests(unittest.TestCase):
         ):
             frontend_base_url("http://localhost:5173")
 
+    def test_rejects_loopback_frontend_url_in_production(self):
+        for value in ("http://localhost:5173", "http://127.0.0.1:5173"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"ENVIRONMENT": "production"}, clear=True),
+                self.assertRaises(FrontendURLConfigurationError),
+            ):
+                frontend_base_url(value)
+
+    def test_accepts_configured_https_frontend_url_in_production(self):
+        with patch.dict(
+            os.environ,
+            {"ENVIRONMENT": "production"},
+            clear=True,
+        ):
+            self.assertEqual(
+                frontend_base_url(
+                    "https://ai-interview-version-b.vercel.app/"
+                ),
+                "https://ai-interview-version-b.vercel.app",
+            )
+
     def test_rejects_private_frontend_url_on_vercel(self):
         with (
             patch.dict(os.environ, {"VERCEL": "1"}, clear=True),

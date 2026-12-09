@@ -1,7 +1,9 @@
 from fastapi import (
     APIRouter,
     Depends,
+    Header,
     HTTPException,
+    Response,
     status,
 )
 from sqlalchemy.orm import Session
@@ -14,6 +16,8 @@ from app.schemas.evaluation import EvaluationResponse
 
 from app.api.auth.dependencies import get_current_user
 from app.services.answer_service import process_answer
+from app.services.interruption_service import InterviewGuardDecision
+from app.services.request_tracking import answer_request_id
 
 
 router = APIRouter(
@@ -29,8 +33,13 @@ router = APIRouter(
 )
 def submit_answer(
     answer_data: AnswerCreate,
+    response: Response,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    request_id_header: str | None = Header(
+        default=None,
+        alias="X-Answer-Request-ID",
+    ),
 ):
     """
     Submit a candidate answer for evaluation.
@@ -47,11 +56,29 @@ def submit_answer(
             detail="Only candidates can submit answers"
         )
 
+    request_id = answer_request_id(request_id_header)
     result = process_answer(
         db=db,
         answer_data=answer_data,
-        candidate_id=current_user.id
+        candidate_id=current_user.id,
+        request_id=request_id,
     )
+
+    if isinstance(result, InterviewGuardDecision):
+        response.status_code = status.HTTP_200_OK
+        return {
+            "interview_guard": {
+                "category": result.category,
+                "response": result.response,
+                "question_id": str(answer_data.question_id),
+            }
+        }
+
+    if not isinstance(result, EvaluationResponse):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Answer processing returned an invalid result.",
+        )
 
     # Candidates never receive scores or AI feedback. The
     # evaluation is saved for the interviewer's report only.

@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
+import logging
+from time import perf_counter
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -19,8 +21,12 @@ from app.models.user import User
 from app.schemas.answer import AnswerCreate
 
 from app.services.answer_service import process_answer
+from app.services.request_tracking import answer_request_id
+from app.services.interruption_service import (
+    InterviewGuardDecision,
+    classify_interruption,
+)
 from app.services.question_service import (
-    VALID_QUESTION_COUNTS,
     expected_question_count,
     generate_and_save_questions,
     generated_only,
@@ -33,15 +39,15 @@ router = APIRouter(
     prefix="/dialogflow",
     tags=["Dialogflow"],
 )
+logger = logging.getLogger(__name__)
 
 
 # =========================================================
 # CONFIG
 # =========================================================
 
-# Main-question sets are 5 questions (no resume) or 5 + 2 resume questions
-# (with resume). Use VALID_QUESTION_COUNTS / expected_question_count().
-EXPECTED_MAIN_QUESTION_COUNT = 5   # default / fallback only
+# Default / fallback only when no main questions are available.
+EXPECTED_MAIN_QUESTION_COUNT = 5
 
 # ---------------------------------------------------------
 # Candidate can think before submitting an answer.
@@ -438,7 +444,7 @@ def get_total_main_questions_for_session(
     db: Session | None,
     session_id,
 ) -> int:
-    """Number of MAIN questions in this session (5 or 7)."""
+    """Number of MAIN questions in this session."""
 
     if db is None:
         return EXPECTED_MAIN_QUESTION_COUNT
@@ -726,6 +732,7 @@ def build_current_question_response(
     db: Session,
     interview_session: InterviewSession,
     question: Question,
+    main_questions: list[Question] | None = None,
 ):
 
     parameters = build_question_parameters(
@@ -788,6 +795,18 @@ def build_current_question_response(
             }
         )
 
+    if main_questions is not None:
+        parameters["main_questions"] = [
+            {
+                "id": str(main_question.id),
+                "question": main_question.question,
+            }
+            for main_question in sorted(
+                main_questions,
+                key=lambda item: item.question_order,
+            )
+        ]
+
     return build_dialogflow_parameter_response(
         parameters
     )
@@ -843,7 +862,7 @@ def create_follow_up_question(
 
         type=main_question.type,
 
-        question_order=None,
+        question_order=main_question.question_order,
 
         created_at=datetime.now(
             timezone.utc
@@ -880,6 +899,9 @@ def resolve_current_question(
     # =====================================================
 
     if requested_question_id:
+
+        if requested_question_id == current_main.id:
+            return current_main
 
         requested_question = (
             db.query(Question)
@@ -1268,50 +1290,12 @@ def ensure_interview_questions(
         .all()
     )
 
-    # =====================================================
-    # Already a complete set (5 without resume, 7 with resume)
-    # =====================================================
-
-    # Compulsory questions (client-written, saved last) are not part of
-    # the 5 / 7 generated questions, so they are not counted here.
-    generated_count = len(generated_only(existing_main_questions))
-
-    if generated_count in VALID_QUESTION_COUNTS:
-
-        return existing_main_questions
-
-    # =====================================================
-    # Existing but wrong count
-    # =====================================================
-
-    if existing_main_questions:
-
-        raise HTTPException(
-            status_code=500,
-
-            detail=(
-                f"Expected one of "
-                f"{VALID_QUESTION_COUNTS} "
-                f"main questions, found "
-                f"{generated_count}."
-            ),
-        )
-
-    # =====================================================
-    # Generate
-    # =====================================================
-
-    interview, configuration = (
-        ensure_interview_configuration(
-            db=db,
-
-            interview_session=interview_session,
-        )
+    interview, configuration = ensure_interview_configuration(
+        db=db,
+        interview_session=interview_session,
     )
 
-    # Resume the interviewer uploaded for THIS candidate (if any)
     candidate_resume = ""
-
     try:
         from app.models.user import User as _User
         from app.services.resume_service import resume_text_for
@@ -1321,11 +1305,31 @@ def ensure_interview_questions(
             .filter(_User.id == interview_session.candidate_id)
             .first()
         )
-
         candidate_resume = resume_text_for(configuration, candidate)
-
     except Exception:
         candidate_resume = ""
+
+    expected_count = expected_question_count(
+        candidate_resume,
+        configuration.extra_config,
+    )
+
+    # Compulsory questions are not part of the generated set.
+    generated_count = len(generated_only(existing_main_questions))
+
+    if generated_count == expected_count:
+
+        return existing_main_questions
+
+    if existing_main_questions:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Expected {expected_count} generated main questions, "
+                f"found "
+                f"{generated_count}."
+            ),
+        )
 
     generate_and_save_questions(
         db=db,
@@ -1378,7 +1382,7 @@ def ensure_interview_questions(
 
     if (
         len(generated_only(main_questions))
-        != expected_question_count(candidate_resume)
+        != expected_count
     ):
 
         raise HTTPException(
@@ -1387,7 +1391,7 @@ def ensure_interview_questions(
             detail=(
                 "Question generation failed. "
                 f"Expected "
-                f"{expected_question_count(candidate_resume)}, "
+                f"{expected_count}, "
                 f"found {len(generated_only(main_questions))}."
             ),
         )
@@ -1398,6 +1402,32 @@ def ensure_interview_questions(
 # =========================================================
 # START INTERVIEW
 # =========================================================
+
+def select_resume_question(
+    main_questions: list[Question],
+    follow_up_questions: list[Question],
+    answered_question_ids: set[UUID],
+) -> tuple[Question | None, Question | None]:
+    follow_ups_by_parent: dict[UUID, list[Question]] = {}
+    for follow_up in follow_up_questions:
+        follow_ups_by_parent.setdefault(
+            follow_up.parent_question_id,
+            [],
+        ).append(follow_up)
+
+    for main_question in sorted(
+        main_questions,
+        key=lambda item: item.question_order,
+    ):
+        if main_question.id not in answered_question_ids:
+            return main_question, main_question
+
+        for follow_up in follow_ups_by_parent.get(main_question.id, []):
+            if follow_up.id not in answered_question_ids:
+                return follow_up, main_question
+
+    return None, None
+
 
 def start_interview(
     payload: dict[str, Any],
@@ -1481,48 +1511,44 @@ def start_interview(
     # Ensure the full question set exists (5, or 7 with a resume)
     # =====================================================
 
-    ensure_interview_questions(
+    main_questions = ensure_interview_questions(
         db=db,
 
         interview_session=interview_session,
     )
 
-    # =====================================================
-    # NEVER RESET POINTER HERE
-    # =====================================================
-
-    current_question = (
-        get_current_main_question(
-            db=db,
-
-            interview_session=interview_session,
+    main_question_ids = [question.id for question in main_questions]
+    follow_up_questions = (
+        db.query(Question)
+        .filter(
+            Question.session_id == interview_session.id,
+            Question.parent_question_id.in_(main_question_ids),
         )
+        .order_by(Question.created_at.asc())
+        .all()
+    )
+    answered_question_ids = {
+        question_id
+        for (question_id,) in (
+            db.query(Answer.question_id)
+            .filter(Answer.session_id == interview_session.id)
+            .all()
+        )
+    }
+    current_question, current_main_question = select_resume_question(
+        main_questions,
+        follow_up_questions,
+        answered_question_ids,
     )
 
-    if current_question is None:
+    if current_question is None or current_main_question is None:
+        complete_interview(db, interview_session)
+        db.commit()
+        return build_completion_response(interview_session)
 
-        first_question = (
-            get_first_main_question(
-                db=db,
-
-                session_id=interview_session.id,
-            )
-        )
-
-        if first_question is None:
-
-            raise HTTPException(
-                status_code=500,
-                detail="No interview questions found.",
-            )
-
-        set_current_main_question(
-            interview_session=interview_session,
-
-            question=first_question,
-        )
-
-        current_question = first_question
+    interview_session.current_question = (
+        current_main_question.question_order
+    )
 
     db.commit()
 
@@ -1532,6 +1558,7 @@ def start_interview(
         interview_session=interview_session,
 
         question=current_question,
+        main_questions=main_questions,
     )
 
 
@@ -1544,8 +1571,11 @@ def process_candidate_answer(
     interview_session: InterviewSession,
     current_question: Question,
     candidate_answer: str,
+    request_id: str | None = None,
 ):
 
+    request_id = answer_request_id(request_id)
+    processing_started = perf_counter()
     candidate_answer = (
         candidate_answer or ""
     ).strip()
@@ -1576,28 +1606,6 @@ def process_candidate_answer(
         )
 
     # =====================================================
-    # DUPLICATE PROTECTION
-    # =====================================================
-
-    existing_answer = get_existing_answer(
-        db=db,
-
-        session_id=interview_session.id,
-
-        question_id=current_question.id,
-    )
-
-    if existing_answer is not None:
-
-        return build_current_state_response(
-            db=db,
-
-            interview_session=interview_session,
-
-            requested_question=current_question,
-        )
-
-    # =====================================================
     # CREATE ANSWER PAYLOAD
     # =====================================================
 
@@ -1613,11 +1621,60 @@ def process_candidate_answer(
     # PROCESS + AI EVALUATION
     # =====================================================
 
-    result = process_answer(
-        db=db,
+    answer_processing_started = perf_counter()
+    try:
+        result = process_answer(
+            db=db,
+            answer_data=answer_payload,
+            request_id=request_id,
+        )
+    except HTTPException as exc:
+        existing_answer = None
+        if exc.status_code in {400, 409}:
+            existing_answer = get_existing_answer(
+                db=db,
+                session_id=interview_session.id,
+                question_id=current_question.id,
+            )
+        if existing_answer is not None:
+            logger.info(
+                "Duplicate answer resolved from current interview state "
+                "request_id=%s elapsed_seconds=%.3f",
+                request_id,
+                perf_counter() - processing_started,
+            )
+            return build_current_state_response(
+                db=db,
+                interview_session=interview_session,
+                requested_question=current_question,
+            )
+        raise
 
-        answer_data=answer_payload,
+    logger.info(
+        "Chat answer processing completed request_id=%s "
+        "service_seconds=%.3f total_seconds=%.3f outcome=%s",
+        request_id,
+        perf_counter() - answer_processing_started,
+        perf_counter() - processing_started,
+        "guard" if isinstance(result, InterviewGuardDecision) else "answer",
     )
+
+    if isinstance(result, InterviewGuardDecision):
+        response = build_current_question_response(
+            db=db,
+            interview_session=interview_session,
+            question=current_question,
+        )
+        response["sessionInfo"]["parameters"]["interview_guard"] = {
+            "category": result.category,
+            "response": result.response,
+            "question_id": str(current_question.id),
+            "question_number": current_question.question_order,
+        }
+        response["sessionInfo"]["parameters"]["next_action"] = (
+            "interview_guard"
+        )
+        return response
 
     # =====================================================
     # BUILD NEXT RESPONSE
@@ -1841,6 +1898,52 @@ def build_current_state_response(
 # FORMAT ANSWER RESULT
 # =========================================================
 
+def build_prepared_main_question_response(
+    db: Session,
+    interview_session: InterviewSession,
+    question_data: dict[str, Any],
+):
+    if hasattr(question_data, "model_dump"):
+        question_data = question_data.model_dump()
+
+    question_id = question_data["id"]
+    question_order = int(question_data["question_order"])
+    question_number = (
+        db.query(Question)
+        .filter(
+            Question.session_id == interview_session.id,
+            Question.parent_question_id.is_(None),
+            Question.question_order <= question_order,
+        )
+        .count()
+    )
+    parameters = {
+        "session_id": str(interview_session.id),
+        "question_id": str(question_id),
+        "question": question_data["question"],
+        "question_number": question_number,
+        "total_questions": get_total_main_questions_for_session(
+            db,
+            interview_session.id,
+        ),
+        "category": question_data["category"],
+        "difficulty": question_data["difficulty"],
+        "question_type": question_data["type"],
+        "candidate_answer": None,
+        "is_follow_up": False,
+        "follow_up_required": False,
+        "follow_up_question": None,
+        "follow_up_question_id": None,
+        "follow_up_confirmation": None,
+        "follow_up_confirmation_required": False,
+        "interview_completed": False,
+        "waiting_for_candidate_answer": True,
+        "answer_wait_seconds": ANSWER_WAIT_SECONDS,
+        "next_action": "next_question",
+    }
+    return build_dialogflow_parameter_response(parameters)
+
+
 def format_answer_result(
     db: Session,
     interview_session: InterviewSession,
@@ -1917,6 +2020,10 @@ def format_answer_result(
         current_question.parent_question_id
         is not None
     )
+    prepared_next_question = result_data.get("next_question")
+
+    if result_data.get("next_action") == "complete":
+        return build_completion_response(interview_session)
 
     # =====================================================
     # FOLLOW-UP ANSWER
@@ -1925,6 +2032,12 @@ def format_answer_result(
     # =====================================================
 
     if is_follow_up:
+        if prepared_next_question is not None:
+            return build_prepared_main_question_response(
+                db=db,
+                interview_session=interview_session,
+                question_data=prepared_next_question,
+            )
 
         next_question = get_next_main_question(
             db=db,
@@ -1952,26 +2065,32 @@ def format_answer_result(
         follow_up_required
         and follow_up_text
     ):
-
-        follow_up_question = (
-            create_follow_up_question(
-                db=db,
-
-                main_question=current_question,
-
-                follow_up_text=str(
-                    follow_up_text
-                ).strip(),
-            )
+        follow_up_question_id = result_data.get(
+            "follow_up_question_id"
         )
-
-        # FIX 1: the follow-up Question row was only flushed, never
-        # committed. process_answer() had already committed earlier,
-        # so when the request ended the session closed and this row
-        # was rolled back. The candidate answered YES but no
-        # follow-up existed, so nothing was asked. Commit it now.
-        db.commit()
-        db.refresh(follow_up_question)
+        if follow_up_question_id is not None:
+            follow_up_question = (
+                db.query(Question)
+                .filter(
+                    Question.id == follow_up_question_id,
+                    Question.session_id == interview_session.id,
+                    Question.parent_question_id == current_question.id,
+                )
+                .first()
+            )
+            if follow_up_question is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Persisted follow-up question was not found.",
+                )
+        else:
+            follow_up_question = create_follow_up_question(
+                db=db,
+                main_question=current_question,
+                follow_up_text=str(follow_up_text).strip(),
+            )
+            db.commit()
+            db.refresh(follow_up_question)
 
         return build_follow_up_confirmation_response(
             db=db,
@@ -1988,6 +2107,13 @@ def format_answer_result(
     #
     # Automatically move to next main question.
     # =====================================================
+
+    if prepared_next_question is not None:
+        return build_prepared_main_question_response(
+            db=db,
+            interview_session=interview_session,
+            question_data=prepared_next_question,
+        )
 
     next_question = get_next_main_question(
         db=db,
@@ -2650,8 +2776,14 @@ def dialogflow_chat(
     request: DialogflowChatRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    answer_request_id_header: str | None = Header(
+        default=None,
+        alias="X-Answer-Request-ID",
+    ),
 ):
 
+    request_id = answer_request_id(answer_request_id_header)
+    request_started = perf_counter()
     try:
         if current_user.role != "candidate":
             raise HTTPException(
@@ -2670,6 +2802,7 @@ def dialogflow_chat(
                 detail="Interview session not found.",
             )
 
+        session_lookup_started = perf_counter()
         owned_session = (
             db.query(InterviewSession)
             .filter(
@@ -2677,6 +2810,13 @@ def dialogflow_chat(
                 InterviewSession.candidate_id == current_user.id,
             )
             .first()
+        )
+        logger.info(
+            "Dialogflow chat session lookup completed request_id=%s "
+            "elapsed_seconds=%.3f found=%s",
+            request_id,
+            perf_counter() - session_lookup_started,
+            owned_session is not None,
         )
         if owned_session is None:
             raise HTTPException(
@@ -2758,23 +2898,7 @@ def dialogflow_chat(
         # SESSION
         # =================================================
 
-        interview_session = None
-
-        interview_session = (
-            db.query(InterviewSession)
-            .filter(
-                InterviewSession.id == session_uuid,
-                InterviewSession.candidate_id == current_user.id,
-            )
-            .first()
-        )
-
-        if interview_session is None:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Interview session not found.",
-            )
+        interview_session = owned_session
 
         if interview_session.status == "completed":
 
@@ -2839,6 +2963,7 @@ def dialogflow_chat(
         # CURRENT QUESTION
         # =================================================
 
+        question_lookup_started = perf_counter()
         current_question = (
             resolve_current_question(
                 db=db,
@@ -2848,6 +2973,65 @@ def dialogflow_chat(
                 requested_question_id=requested_question_id,
             )
         )
+        logger.info(
+            "Dialogflow chat question lookup completed request_id=%s "
+            "elapsed_seconds=%.3f found=%s",
+            request_id,
+            perf_counter() - question_lookup_started,
+            current_question is not None,
+        )
+
+        # This legacy action is disconnected from the live barge-in path, which uses the Unified Guard.
+        if action == "classify_interruption":
+            utterance = text_value
+            if not utterance:
+                raise HTTPException(
+                    status_code=422,
+                    detail="An interruption transcript is required.",
+                )
+
+            if current_question is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="There is no active interview question.",
+                )
+
+            if (
+                requested_question_id is None
+                or requested_question_id != current_question.id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The interrupted question is no longer active.",
+                )
+
+            if get_existing_answer(
+                db=db,
+                session_id=interview_session.id,
+                question_id=current_question.id,
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The active question has already been answered.",
+                )
+
+            try:
+                classification = classify_interruption(
+                    candidate_utterance=utterance,
+                    current_question=current_question.question,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Interruption could not be classified.",
+                ) from exc
+
+            return {
+                "interruption": classification,
+                "session_id": request.session_id,
+                "question_id": str(current_question.id),
+                "question_number": current_question.question_order,
+            }
 
         if current_question is None:
 
@@ -2992,7 +3176,7 @@ def dialogflow_chat(
         # PROCESS REAL ANSWER
         # =================================================
 
-        return process_candidate_answer(
+        result = process_candidate_answer(
             db=db,
 
             interview_session=interview_session,
@@ -3000,7 +3184,15 @@ def dialogflow_chat(
             current_question=current_question,
 
             candidate_answer=candidate_answer,
+            request_id=request_id,
         )
+        logger.info(
+            "Dialogflow chat answer request completed request_id=%s "
+            "total_seconds=%.3f",
+            request_id,
+            perf_counter() - request_started,
+        )
+        return result
 
     except HTTPException:
         raise

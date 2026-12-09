@@ -1,10 +1,12 @@
 import logging
+import time
 from uuid import UUID
 
 from fastapi import (
     APIRouter,
     Depends,
     File,
+    Header,
     HTTPException,
     UploadFile,
     status,
@@ -23,8 +25,12 @@ from app.services.interview_policy import (
 )
 from app.services.transcription_service import (
     MAX_AUDIO_BYTES,
+    audio_container,
+    audio_signature_matches_suffix,
+    audio_suffix,
     transcribe_answer_audio,
 )
+from app.services.request_tracking import answer_request_id
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +46,15 @@ def transcribe_interview_answer(
     audio: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    request_id_header: str | None = Header(
+        default=None,
+        alias="X-Answer-Request-ID",
+    ),
 ):
+    request_id = answer_request_id(request_id_header)
+    endpoint_started = time.perf_counter()
+    database_started = time.perf_counter()
+
     interview = (
         db.query(Interview).filter(Interview.id == interview_id).first()
     )
@@ -77,7 +91,10 @@ def transcribe_interview_answer(
             detail="You cannot transcribe interview answers",
         )
 
+    database_seconds = time.perf_counter() - database_started
+    upload_read_started = time.perf_counter()
     data = audio.file.read(MAX_AUDIO_BYTES + 1)
+    upload_read_seconds = time.perf_counter() - upload_read_started
 
     if len(data) > MAX_AUDIO_BYTES:
         raise HTTPException(
@@ -85,15 +102,55 @@ def transcribe_interview_answer(
             detail="Answer recording is too long",
         )
 
+    suffix = audio_suffix(audio.content_type, audio.filename)
+    container = audio_container(data)
+    logger.info(
+        "Interview audio upload: content_type=%s suffix=%s "
+        "request_id=%s bytes=%d container=%s "
+        "database_seconds=%.3f upload_read_seconds=%.3f",
+        audio.content_type,
+        suffix,
+        request_id,
+        len(data),
+        container,
+        database_seconds,
+        upload_read_seconds,
+    )
+    if not audio_signature_matches_suffix(data, suffix):
+        logger.warning(
+            "Rejecting malformed interview audio: suffix=%s container=%s "
+            "bytes=%d",
+            suffix,
+            container,
+            len(data),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The uploaded recording is incomplete or has an invalid audio format",
+        )
+
     try:
         text = transcribe_answer_audio(
-            data, audio.content_type, audio.filename
+            data,
+            audio.content_type,
+            audio.filename,
+            request_id=request_id,
         )
     except Exception:
-        logger.exception("Answer transcription failed")
+        logger.exception(
+            "Answer transcription failed request_id=%s",
+            request_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Transcription is temporarily unavailable",
         )
 
+    logger.info(
+        "Transcription endpoint completed request_id=%s "
+        "elapsed_seconds=%.3f transcript_characters=%s",
+        request_id,
+        time.perf_counter() - endpoint_started,
+        len(text),
+    )
     return {"text": text}

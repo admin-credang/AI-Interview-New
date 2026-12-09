@@ -12,6 +12,26 @@ const api = axios.create({
   timeout: 30000,
 });
 
+export async function postStreaming(path, data, { signal, headers = {} } = {}) {
+  const token = getAccessToken();
+  const requestHeaders = {
+    "Content-Type": "application/json",
+    ...headers,
+  };
+  if (token) {
+    requestHeaders.Authorization = `Bearer ${token}`;
+  }
+
+  const baseUrl = API_BASE_URL.replace(/\/+$/, "");
+  const route = String(path).replace(/^\/+/, "");
+  return fetch(`${baseUrl}/${route}`, {
+    method: "POST",
+    headers: requestHeaders,
+    body: JSON.stringify(data),
+    signal,
+  });
+}
+
 api.interceptors.request.use(
   (config) => {
     const token = getAccessToken();

@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     database_url: str
     secret_key: str | None = None
     openai_api_key: str | None = None
+    openai_evaluation_model: str = "gpt-4.1-mini"
 
     # =========================================================
     # DIALOGFLOW CX

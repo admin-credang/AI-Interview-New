@@ -42,24 +42,17 @@ client = _LazyOpenAI()
 # CONSTANTS
 # =========================================================
 
-# Base number of MAIN questions every candidate gets.
+# Default number of MAIN questions when no valid count is configured.
 QUESTION_COUNT = 5
 
 # When the candidate has a (switched-ON) resume, this many EXTRA
 # resume-based questions are added AFTER the base questions:
-#     no resume   -> 5 questions
-#     with resume -> 5 + 2 = 7 questions
+#     no resume   -> configured question count
+#     with resume -> configured count + 2
 RESUME_EXTRA_QUESTIONS = 2
 
-# Every valid size of a main-question set.
-VALID_QUESTION_COUNTS = (
-    QUESTION_COUNT,
-    QUESTION_COUNT + RESUME_EXTRA_QUESTIONS,
-)
-
-
 # Compulsory questions (written by the client) are saved as extra MAIN
-# questions AFTER the generated ones. They are not part of the 5 / 7 above.
+# questions AFTER the generated ones. They are not part of the generated set.
 COMPULSORY_CATEGORY = "compulsory"
 
 
@@ -78,13 +71,41 @@ def generated_only(questions) -> list:
     return [q for q in questions if not is_compulsory(q)]
 
 
-def expected_question_count(candidate_resume: str | None) -> int:
-    """5 without a resume, 5 + 2 with one."""
+def configured_question_count(extra_config: dict | None) -> int:
+    """Return the configured count, using the existing default if invalid."""
 
+    if not isinstance(extra_config, dict):
+        return QUESTION_COUNT
+
+    value = extra_config.get("question_count")
+    if isinstance(value, bool):
+        return QUESTION_COUNT
+
+    try:
+        question_count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return QUESTION_COUNT
+
+    if question_count < 1 or question_count > 50:
+        return QUESTION_COUNT
+
+    if isinstance(value, float) and not value.is_integer():
+        return QUESTION_COUNT
+
+    return question_count
+
+
+def expected_question_count(
+    candidate_resume: str | None,
+    extra_config: dict | None = None,
+) -> int:
+    """Return the configured main count plus existing resume questions."""
+
+    question_count = configured_question_count(extra_config)
     if (candidate_resume or "").strip():
-        return QUESTION_COUNT + RESUME_EXTRA_QUESTIONS
+        return question_count + RESUME_EXTRA_QUESTIONS
 
-    return QUESTION_COUNT
+    return question_count
 
 ALLOWED_QUESTION_TYPES = {
     "technical",
@@ -327,8 +348,8 @@ def generate_questions(
     """
     Generate the MAIN interview questions:
 
-        no resume   -> exactly 5 questions
-        with resume -> 5 normal questions + 2 resume-based questions (7)
+        no resume   -> the configured number of questions
+        with resume -> configured questions + 2 resume-based questions
 
     Follow-up questions are NEVER generated here.
 
@@ -346,7 +367,8 @@ def generate_questions(
     )
 
     total_questions = expected_question_count(
-        candidate_resume
+        candidate_resume,
+        extra_config,
     )
 
     # =====================================================
@@ -762,9 +784,10 @@ def save_generated_questions(
     db: Session,
     session_id,
     questions: list[dict[str, Any]],
+    expected_count: int,
 ) -> list[Question]:
     """
-    Save the MAIN questions (5, or 5 + 2 resume questions = 7).
+    Save the configured set of generated MAIN questions.
 
     Main questions always have:
 
@@ -772,8 +795,7 @@ def save_generated_questions(
 
     Question order:
 
-        1, 2, 3, 4, 5            (no resume)
-        1, 2, 3, 4, 5, 6, 7      (with resume)
+        1 through the configured count (plus resume questions when enabled)
     """
 
     # =====================================================
@@ -786,11 +808,10 @@ def save_generated_questions(
             "No questions were provided for saving."
         )
 
-    if len(questions) not in VALID_QUESTION_COUNTS:
+    if len(questions) != expected_count:
 
         raise ValueError(
-            "Exactly one of "
-            f"{VALID_QUESTION_COUNTS} questions is required, "
+            f"Exactly {expected_count} questions are required, "
             f"received {len(questions)}."
         )
 
@@ -814,17 +835,16 @@ def save_generated_questions(
     )
 
     # -----------------------------------------------------
-    # A complete set (5 or 7) of main questions already exists
+    # A complete generated set already exists
     # -----------------------------------------------------
 
     if existing_main_questions:
 
-        if len(existing_main_questions) not in VALID_QUESTION_COUNTS:
+        if len(existing_main_questions) != expected_count:
 
             raise ValueError(
                 "Session contains an incomplete set of "
-                f"main questions. Expected one of "
-                f"{VALID_QUESTION_COUNTS}, found "
+                f"main questions. Expected {expected_count}, found "
                 f"{len(existing_main_questions)}."
             )
 
@@ -1014,7 +1034,7 @@ def generate_and_save_questions(
     compulsory_questions: list[str] | None = None,
 ) -> list[Question]:
     """
-    Generate and save the MAIN questions (5, or 7 with a resume), then the
+    Generate and save the configured MAIN questions, then the
     client's compulsory questions (if any) as the LAST main questions.
 
     This function does NOT commit.
@@ -1044,12 +1064,16 @@ def generate_and_save_questions(
 
     if existing_main_questions:
 
-        if len(existing_main_questions) not in VALID_QUESTION_COUNTS:
+        expected_count = expected_question_count(
+            candidate_resume,
+            extra_config,
+        )
+        if len(existing_main_questions) != expected_count:
 
             raise ValueError(
                 "Session already contains "
                 f"{len(existing_main_questions)} main questions. "
-                f"Expected one of {VALID_QUESTION_COUNTS}."
+                f"Expected {expected_count}."
             )
 
         append_compulsory_questions(
@@ -1090,6 +1114,10 @@ def generate_and_save_questions(
 
         candidate_resume=candidate_resume,
     )
+    expected_count = expected_question_count(
+        candidate_resume,
+        extra_config,
+    )
 
     # =====================================================
     # SAVE TO DATABASE
@@ -1100,6 +1128,7 @@ def generate_and_save_questions(
             db=db,
             session_id=session_id,
             questions=generated_questions,
+            expected_count=expected_count,
         )
     )
 

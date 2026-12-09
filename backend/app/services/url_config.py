@@ -21,6 +21,16 @@ def is_vercel_deployment() -> bool:
     )
 
 
+def is_production_deployment() -> bool:
+    return bool(
+        os.getenv("VERCEL_ENV", "").lower() == "production"
+        or any(
+            os.getenv(name, "").strip().lower() in {"prod", "production"}
+            for name in ("APP_ENV", "ENVIRONMENT", "NODE_ENV")
+        )
+    )
+
+
 def _is_local_host(host: str) -> bool:
     if host in LOCAL_HOSTS or host.endswith(".local"):
         return True
@@ -91,11 +101,12 @@ def frontend_base_url(configured_url: str | None) -> str:
             "without credentials, a query, or a fragment."
         )
 
-    if is_vercel_deployment() and (
+    if (is_vercel_deployment() or is_production_deployment()) and (
         _is_local_host(host) or parsed.scheme != "https"
     ):
         raise FrontendURLConfigurationError(
-            "FRONTEND_BASE_URL must use the public HTTPS frontend URL on Vercel."
+            "FRONTEND_BASE_URL must use the public HTTPS frontend URL "
+            "in deployed environments."
         )
 
     return value

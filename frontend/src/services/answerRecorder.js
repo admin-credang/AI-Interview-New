@@ -12,6 +12,23 @@ const MIME_CANDIDATES = [
   "audio/mp4",
 ];
 
+const AUDIO_DEBUG =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("audioDebug") === "1";
+
+export const ANSWER_VAD_DEFAULTS = Object.freeze({
+  // More responsive to normal/soft speaking without relying on energy alone.
+  minSpeechRms: 0.008,
+  noiseMultiplier: 1.6,
+  minSpeechConfidence: 0.62,
+  minSpeechSpectralPeaks: 1,
+  minSpeechDurationMs: 300,
+  silenceHangoverMs: 350,
+  activityDebounceMs: 200,
+  // Keep enough audio before VAD confirms speech so the first word is retained.
+  preRollChunks: 4,
+});
+
 export function canRecordAudio() {
   return (
     typeof window !== "undefined" &&
@@ -36,12 +53,46 @@ function pickMimeType() {
 export function createAnswerRecorder() {
   let stream = null;
   let recorder = null;
-  let chunks = [];
+  let activeCapture = null;
+  let captureSequence = 0;
+  let trackEndListeners = new Map();
+  const failedRecorders = new WeakSet();
   let mimeType = "";
   let starting = null;
+  let recordingStartedAt = 0;
+  let answerStartedAt = 0;
   let audioContext = null;
   let analyser = null;
   let activityTimer = null;
+  let callbacks = {};
+  let preRollChunkCount = ANSWER_VAD_DEFAULTS.preRollChunks;
+  let resetWaiter = null;
+  let vadAvailable = false;
+  let startGeneration = 0;
+  let stopEventReceived = false;
+  let stopOperation = null;
+  let reportedActive = false;
+
+  const reportActive = (active) => {
+    if (reportedActive === active) {
+      return;
+    }
+    reportedActive = active;
+    callbacks.onStateChange?.(active);
+  };
+
+  const getBufferedChunks = (capture = activeCapture) => {
+    if (!capture) {
+      return [];
+    }
+    const bodyChunks = capture.answerChunks.length
+      ? capture.answerChunks
+      : capture.preRollBuffer;
+    return [
+      capture.headerChunk,
+      ...bodyChunks.filter((chunk) => chunk !== capture.headerChunk),
+    ].filter((chunk, index, list) => chunk?.size && list.indexOf(chunk) === index);
+  };
 
   const releaseStream = () => {
     if (activityTimer) {
@@ -53,232 +104,994 @@ export function createAnswerRecorder() {
     }
     audioContext = null;
     analyser = null;
+    vadAvailable = false;
 
     if (stream) {
       stream.getTracks().forEach((track) => {
+        const ended = trackEndListeners.get(track);
+        if (ended) {
+          track.removeEventListener?.("ended", ended);
+        }
         try {
           track.stop();
         } catch {
           /* ignore */
         }
       });
+      trackEndListeners.clear();
       stream = null;
     }
   };
 
+  const cleanupCapture = (current = recorder) => {
+    if (current) {
+      current.ondataavailable = null;
+      current.onstop = null;
+      current.onerror = null;
+      if (recorder === current) {
+        recorder = null;
+      }
+      if (stopOperation?.recorder === current) {
+        stopOperation = null;
+      }
+    }
+    if (resetWaiter) {
+      finishReset(resetWaiter.capture, null);
+    }
+    releaseStream();
+    reportActive(false);
+  };
+
   const isActive = () => !!recorder && recorder.state !== "inactive";
 
-  const startVoiceActivityDetection = (onVoiceActivity) => {
+  const handleUnexpectedEnd = (current, generation, reason) => {
+    if (
+      !current ||
+      recorder !== current ||
+      generation !== startGeneration ||
+      failedRecorders.has(current)
+    ) {
+      return;
+    }
+
+    failedRecorders.add(current);
+    stopEventReceived = true;
+    if (stopOperation?.recorder === current) {
+      const operation = stopOperation;
+      operation.finish();
+      callbacks.onRecordingInterruption?.(reason);
+      return;
+    }
+
+    if (current.state !== "inactive") {
+      try {
+        current.stop();
+      } catch {
+        /* Cleanup below still releases the microphone resources. */
+      }
+    }
+    cleanupCapture(current);
+    callbacks.onRecordingInterruption?.(reason);
+  };
+
+  const finishReset = (capture, boundaryChunk) => {
+    if (!resetWaiter || resetWaiter.capture !== capture) {
+      return;
+    }
+
+    const waiter = resetWaiter;
+    resetWaiter = null;
+
+    if (capture.speechDetected) {
+      if (
+        boundaryChunk?.size &&
+        boundaryChunk !== capture.headerChunk &&
+        !capture.answerChunks.includes(boundaryChunk)
+      ) {
+        capture.answerChunks.push(boundaryChunk);
+      }
+      capture.monitorOnly = false;
+    } else if (vadAvailable) {
+      capture.answerChunks = [];
+      capture.preRollBuffer =
+        boundaryChunk?.size && boundaryChunk !== capture.headerChunk
+          ? [boundaryChunk]
+          : [];
+      capture.monitorOnly = true;
+      capture.speechDetected = false;
+      answerStartedAt = performance.now();
+    } else {
+      capture.answerChunks =
+        boundaryChunk?.size && boundaryChunk !== capture.headerChunk
+          ? [boundaryChunk]
+          : [];
+      capture.preRollBuffer = [];
+      capture.monitorOnly = false;
+      capture.speechDetected = false;
+      answerStartedAt = performance.now();
+    }
+
+    clearTimeout(waiter.timeout);
+    waiter.resolve();
+  };
+
+  const startVoiceActivityDetection = async (generation, capture) => {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext || typeof onVoiceActivity !== "function") {
+    const inputStream = stream;
+    if (!AudioContext || !inputStream) {
       return false;
     }
 
+    let context = null;
     try {
-      audioContext = new AudioContext();
-      analyser = audioContext.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0;
-      audioContext.createMediaStreamSource(stream).connect(analyser);
-      if (audioContext.state === "suspended") {
-        void audioContext.resume().catch((error) => {
-          console.warn("Voice activity audio context could not resume:", error);
-        });
+      context = new AudioContext();
+      audioContext = context;
+      vadAvailable = false;
+
+      if (context.state !== "running") {
+        const resumed = await Promise.race([
+          context.resume().then(
+            () => context.state === "running",
+            () => false,
+          ),
+          new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+        ]);
+        if (!resumed) {
+          throw new Error("Audio context did not become active.");
+        }
       }
 
-      const samples = new Uint8Array(analyser.fftSize);
-      let activeFrames = 0;
+      if (
+        generation !== startGeneration ||
+        stream !== inputStream ||
+        context.state !== "running"
+      ) {
+        if (context.state !== "closed") {
+          await context.close();
+        }
+        if (audioContext === context) {
+          audioContext = null;
+          analyser = null;
+        }
+        return false;
+      }
+
+      analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0;
+      context.createMediaStreamSource(inputStream).connect(analyser);
+      context.addEventListener("statechange", () => {
+        if (audioContext === context) {
+          vadAvailable = context.state === "running";
+        }
+      });
+
+      const timeSamples = new Float32Array(analyser.fftSize);
+      const frequencySamples = new Float32Array(analyser.frequencyBinCount);
+      const frameDurationMs =
+        (analyser.fftSize / context.sampleRate) * 1000;
+      const vad = {
+        ...ANSWER_VAD_DEFAULTS,
+        ...(callbacks.vad || {}),
+      };
+      preRollChunkCount = Math.max(
+        1,
+        Math.floor(vad.preRollChunks) || ANSWER_VAD_DEFAULTS.preRollChunks,
+      );
+      let candidateSpeechMs = 0;
+      let lastVoiceAt = 0;
+      let speechActive = false;
       let lastActivityAt = 0;
+      let lastDiagnosticAt = 0;
+      let noiseFloor = vad.minSpeechRms;
 
       activityTimer = setInterval(() => {
         if (!analyser || audioContext?.state !== "running") {
           return;
         }
 
-        analyser.getByteTimeDomainData(samples);
+        analyser.getFloatTimeDomainData(timeSamples);
+        analyser.getFloatFrequencyData(frequencySamples);
+
         let energy = 0;
-        for (const sample of samples) {
-          const amplitude = (sample - 128) / 128;
-          energy += amplitude * amplitude;
+        let zeroCrossings = 0;
+        for (let index = 0; index < timeSamples.length; index += 1) {
+          const sample = timeSamples[index];
+          energy += sample * sample;
+          if (
+            index > 0 &&
+            (sample >= 0) !== (timeSamples[index - 1] >= 0)
+          ) {
+            zeroCrossings += 1;
+          }
         }
 
-        const rms = Math.sqrt(energy / samples.length);
-        activeFrames = rms >= 0.018 ? activeFrames + 1 : 0;
+        const rms = Math.sqrt(energy / timeSamples.length);
+        let totalBandEnergy = 0;
+        let speechBandEnergy = 0;
+        const speechSpectrum = [];
+        const binWidth = context.sampleRate / analyser.fftSize;
+        for (let index = 1; index < frequencySamples.length; index += 1) {
+          const decibels = frequencySamples[index];
+          if (!Number.isFinite(decibels)) {
+            continue;
+          }
+          const bandEnergy = 10 ** (decibels / 10);
+          const frequency = index * binWidth;
+          totalBandEnergy += bandEnergy;
+          if (frequency >= 120 && frequency <= 4000) {
+            speechBandEnergy += bandEnergy;
+            speechSpectrum.push(bandEnergy);
+          }
+        }
 
+        const speechBandRatio =
+          totalBandEnergy > 0 ? speechBandEnergy / totalBandEnergy : 0;
+        const zeroCrossingRate = zeroCrossings / timeSamples.length;
+        const energyThreshold = Math.max(
+          vad.minSpeechRms,
+          noiseFloor * vad.noiseMultiplier,
+        );
+        const energyConfidence = Math.min(rms / energyThreshold, 1);
+        const bandConfidence = Math.max(
+          0,
+          Math.min(1, (speechBandRatio - 0.25) / 0.65),
+        );
+        const crossingConfidence =
+          zeroCrossingRate >= 0.015 && zeroCrossingRate <= 0.4 ? 1 : 0;
+        const peakThreshold =
+          Math.max(...speechSpectrum) * 0.1;
+        let spectralPeaks = 0;
+        for (let index = 1; index < speechSpectrum.length - 1; index += 1) {
+          if (
+            speechSpectrum[index] >= peakThreshold &&
+            speechSpectrum[index] > speechSpectrum[index - 1] &&
+            speechSpectrum[index] >= speechSpectrum[index + 1]
+          ) {
+            spectralPeaks += 1;
+          }
+        }
+        const speechConfidence =
+          energyConfidence * 0.55 +
+          bandConfidence * 0.35 +
+          crossingConfidence * 0.1;
+        const speechLike =
+          rms >= energyThreshold &&
+          speechConfidence >= vad.minSpeechConfidence &&
+          spectralPeaks >= vad.minSpeechSpectralPeaks;
         const now = Date.now();
-        if (activeFrames >= 2 && now - lastActivityAt >= 250) {
-          lastActivityAt = now;
-          onVoiceActivity();
-        }
-      }, 100);
+        const speechDurationMs = candidateSpeechMs;
 
+        if (
+          callbacks.debugAudio &&
+          now - lastDiagnosticAt >= 1000
+        ) {
+          lastDiagnosticAt = now;
+          console.info("[audio-debug] VAD frame", {
+            timestampMs: Math.round(performance.now()),
+            rms: Number(rms.toFixed(4)),
+            threshold: Number(energyThreshold.toFixed(4)),
+            confidence: Number(speechConfidence.toFixed(3)),
+            speechBandRatio: Number(speechBandRatio.toFixed(3)),
+            spectralPeaks,
+            speechDurationMs: Math.round(speechDurationMs),
+            speechLike,
+            audioFlowState: callbacks.getAudioFlowState?.() || "unknown",
+          });
+        }
+
+        if (speechLike) {
+          candidateSpeechMs = Math.min(
+            vad.minSpeechDurationMs,
+            candidateSpeechMs + frameDurationMs,
+          );
+          lastVoiceAt = now;
+
+          if (
+            !speechActive &&
+            candidateSpeechMs >= vad.minSpeechDurationMs
+          ) {
+            speechActive = true;
+            capture.speechDetected = true;
+            capture.monitorOnly = false;
+            answerStartedAt = performance.now() -
+              vad.minSpeechDurationMs -
+              preRollChunkCount * 250;
+            capture.answerChunks = capture.preRollBuffer.filter(
+              (chunk) => chunk !== capture.headerChunk,
+            );
+            capture.preRollBuffer = [];
+            if (callbacks.debugAudio) {
+              console.info("[audio-debug] VAD speech confirmed", {
+                rms: Number(rms.toFixed(4)),
+                threshold: Number(energyThreshold.toFixed(4)),
+                confidence: Number(speechConfidence.toFixed(3)),
+                speechBandRatio: Number(speechBandRatio.toFixed(3)),
+                spectralPeaks,
+                sustainedMs: Math.round(candidateSpeechMs),
+                preRollMs: preRollChunkCount * 250,
+                audioFlowState:
+                  callbacks.getAudioFlowState?.() || "unknown",
+              });
+            }
+            callbacks.onSpeechStart?.();
+          }
+        } else {
+          candidateSpeechMs = Math.max(
+            0,
+            candidateSpeechMs - frameDurationMs * 2,
+          );
+        }
+
+        if (
+          !speechLike &&
+          speechActive &&
+          now - lastVoiceAt >= vad.silenceHangoverMs
+        ) {
+          if (speechActive) {
+            speechActive = false;
+            callbacks.onSpeechEnd?.();
+          }
+        }
+
+        if (!speechLike && !speechActive && rms < energyThreshold * 1.5) {
+          noiseFloor =
+            noiseFloor * 0.95 + Math.min(rms, noiseFloor * 1.5) * 0.05;
+        }
+
+        if (
+          speechActive &&
+          now - lastActivityAt >= vad.activityDebounceMs
+        ) {
+          lastActivityAt = now;
+          callbacks.onVoiceActivity?.();
+        }
+      }, Math.max(20, Math.min(40, frameDurationMs)));
+
+      vadAvailable = true;
       return true;
     } catch (error) {
       console.warn("Voice activity detection could not start:", error);
-      if (audioContext && audioContext.state !== "closed") {
-        void audioContext.close();
+      if (audioContext === context) {
+        if (context && context.state !== "closed") {
+          void context.close();
+        }
+        audioContext = null;
+        analyser = null;
       }
-      audioContext = null;
-      analyser = null;
+      if (generation === startGeneration) {
+        vadAvailable = false;
+      }
       return false;
     }
   };
 
-  const start = async ({
-    onVoiceActivity,
-    onRecordingInterruption,
-  } = {}) => {
+  const start = async (options = {}) => {
+    callbacks = { ...callbacks, ...options };
+
     if (isActive()) {
       return true;
     }
+    if (stopOperation) {
+      return stopOperation.promise.then(() => start(options));
+    }
     if (starting) {
-      return starting;
+      return starting.promise;
     }
 
-    starting = (async () => {
+    const generation = ++startGeneration;
+    const operation = { generation, promise: null };
+    starting = operation;
+    operation.promise = (async () => {
+      let acquiredStream = null;
+      let mediaRecorder = null;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
           audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
+            channelCount: { ideal: 1 },
+            echoCancellation: { ideal: true },
+            noiseSuppression: { ideal: true },
+            autoGainControl: { ideal: true },
           },
           video: false,
         });
 
-        mimeType = pickMimeType();
-        chunks = [];
+        if (generation !== startGeneration) {
+          acquiredStream.getTracks().forEach((track) => track.stop());
+          return false;
+        }
 
-        recorder = new window.MediaRecorder(
+        stream = acquiredStream;
+        if (callbacks.debugAudio || AUDIO_DEBUG) {
+          const audioTrack = acquiredStream.getAudioTracks()[0];
+          console.info("[audio-debug] microphone stream active", {
+            trackSettings: audioTrack?.getSettings?.() || {},
+            requestedConstraints: acquiredStream.getAudioTracks()[0]
+              ?.getConstraints?.() || {},
+          });
+        }
+        mimeType = pickMimeType();
+        recordingStartedAt = performance.now();
+        answerStartedAt = recordingStartedAt;
+        stopEventReceived = false;
+
+        mediaRecorder = new window.MediaRecorder(
           stream,
           mimeType
             ? { mimeType, audioBitsPerSecond: 32000 }
             : { audioBitsPerSecond: 32000 }
         );
+        recorder = mediaRecorder;
+        const capture = {
+          id: ++captureSequence,
+          generation,
+          recorder: mediaRecorder,
+          headerChunk: null,
+          answerChunks: [],
+          preRollBuffer: [],
+          monitorOnly: Boolean(options.monitorOnly),
+          speechDetected: false,
+          mimeType: mediaRecorder.mimeType || mimeType,
+        };
+        activeCapture = capture;
+        reportActive(true);
+        mimeType = mediaRecorder.mimeType || mimeType;
 
-        recorder.ondataavailable = (event) => {
+        const onTrackEnded = () =>
+          handleUnexpectedEnd(mediaRecorder, generation, "track-ended");
+        acquiredStream.getTracks().forEach((track) => {
+          track.addEventListener?.("ended", onTrackEnded);
+          trackEndListeners.set(track, onTrackEnded);
+        });
+
+        mediaRecorder.ondataavailable = (event) => {
+          if (
+            recorder !== mediaRecorder ||
+            activeCapture !== capture ||
+            generation !== startGeneration
+          ) {
+            return;
+          }
+          if (event.data?.size && !capture.headerChunk) {
+            capture.headerChunk = event.data;
+          }
+          if (resetWaiter?.capture === capture) {
+            finishReset(capture, event.data);
+            return;
+          }
           if (event.data && event.data.size > 0) {
-            chunks.push(event.data);
+            if (capture.monitorOnly && !capture.speechDetected) {
+              capture.preRollBuffer.push(event.data);
+              if (capture.preRollBuffer.length > preRollChunkCount) {
+                capture.preRollBuffer.shift();
+              }
+              return;
+            }
+            if (event.data !== capture.headerChunk) {
+              capture.answerChunks.push(event.data);
+            }
           }
         };
-        recorder.onstop = () => {
-          onRecordingInterruption?.();
+        mediaRecorder.onstop = () => {
+          if (recorder !== mediaRecorder || generation !== startGeneration) {
+            return;
+          }
+          stopEventReceived = true;
+          if (callbacks.debugAudio) {
+            console.info("[audio-debug] MediaRecorder stop event", {
+              state: mediaRecorder.state || "stopped",
+              audioFlowState:
+                callbacks.getAudioFlowState?.() || "unknown",
+            });
+          }
+          if (stopOperation?.recorder === mediaRecorder) {
+            stopOperation.finish();
+          } else {
+            handleUnexpectedEnd(mediaRecorder, generation, "stop");
+          }
         };
-        recorder.onerror = () => {
-          onRecordingInterruption?.();
+        mediaRecorder.onerror = (event) => {
+          if (recorder !== mediaRecorder || generation !== startGeneration) {
+            return;
+          }
+          if (callbacks.debugAudio) {
+            console.error("[audio-debug] MediaRecorder error event", {
+              state: mediaRecorder.state || "unknown",
+              audioFlowState:
+                callbacks.getAudioFlowState?.() || "unknown",
+              error: event?.error?.name || "unknown",
+            });
+          }
+          handleUnexpectedEnd(mediaRecorder, generation, "error");
         };
 
-        startVoiceActivityDetection(onVoiceActivity);
+        vadAvailable = await startVoiceActivityDetection(generation, capture);
 
-        // 1 s slices: nothing is lost if the tab closes mid-answer
-        recorder.start(1000);
+        if (generation !== startGeneration || stream !== acquiredStream) {
+          if (mediaRecorder) {
+            mediaRecorder.ondataavailable = null;
+            mediaRecorder.onstop = null;
+            mediaRecorder.onerror = null;
+            if (mediaRecorder.state !== "inactive") {
+              try {
+                mediaRecorder.stop();
+              } catch {
+                /* The stale capture is released below. */
+              }
+            }
+          }
+          if (recorder === mediaRecorder) {
+            recorder = null;
+          }
+          if (activeCapture?.recorder === mediaRecorder) {
+            activeCapture = null;
+          }
+          if (stream === acquiredStream) {
+            releaseStream();
+          } else {
+            acquiredStream.getTracks().forEach((track) => track.stop());
+          }
+          return false;
+        }
+
+        // Short slices keep the interruption pre-roll bounded.
+        mediaRecorder.start(250);
         return true;
       } catch (error) {
         console.warn("Answer recording could not start:", error);
-        releaseStream();
-        recorder = null;
+        if (mediaRecorder) {
+          mediaRecorder.ondataavailable = null;
+          mediaRecorder.onstop = null;
+          mediaRecorder.onerror = null;
+          if (mediaRecorder.state !== "inactive") {
+            try {
+              mediaRecorder.stop();
+            } catch {
+              /* The failed capture is released below. */
+            }
+          }
+          if (recorder === mediaRecorder) {
+            recorder = null;
+          }
+          if (activeCapture?.recorder === mediaRecorder) {
+            activeCapture = null;
+          }
+        }
+        if (stream === acquiredStream) {
+          releaseStream();
+        }
+        reportActive(false);
         return false;
       } finally {
-        starting = null;
+        if (starting === operation) {
+          starting = null;
+        }
       }
     })();
 
-    return starting;
+    return operation.promise;
+  };
+
+  const resetForAnswer = () =>
+    new Promise((resolve) => {
+      const capture = activeCapture;
+      if (!isActive() || !capture) {
+        resolve();
+        return;
+      }
+
+      if (resetWaiter) {
+        resetWaiter.resolve();
+        clearTimeout(resetWaiter.timeout);
+      }
+
+      const waiter = {
+        capture,
+        resolve,
+        timeout: null,
+      };
+      resetWaiter = waiter;
+      waiter.timeout = setTimeout(() => {
+        if (resetWaiter === waiter) {
+          finishReset(capture, null);
+        }
+      }, 750);
+
+      try {
+        recorder.requestData();
+      } catch {
+        finishReset(capture, null);
+      }
+    });
+
+  const logStopCapture = (capture, finalChunks, blob) => {
+    if (!AUDIO_DEBUG) {
+      return;
+    }
+
+    void (async () => {
+      const firstFour = blob
+        ? new Uint8Array(await blob.slice(0, 4).arrayBuffer())
+        : new Uint8Array();
+      console.info("[audio-debug] recorder stop capture", {
+        recorderInstanceId: capture?.id ?? null,
+        chunkCount: finalChunks.length,
+        firstFourBytesHex: Array.from(firstFour, (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join(" "),
+        totalBytes: blob?.size || 0,
+        mimeType: blob?.type || capture?.mimeType || "",
+      });
+    })();
   };
 
   /** Stops recording and returns the audio Blob (or null). */
-  const stop = () =>
-    new Promise((resolve) => {
-      if (!recorder) {
-        releaseStream();
-        resolve(null);
+  const stop = () => {
+    if (stopOperation) {
+      return stopOperation.promise;
+    }
+
+    if (!recorder) {
+      if (starting) {
+        cancel();
+        return Promise.resolve(null);
+      }
+      const capture = activeCapture;
+      const finalChunks = getBufferedChunks(capture);
+      const blob = finalChunks.length
+        ? new Blob(finalChunks, {
+            type: capture?.mimeType || mimeType || "audio/webm",
+          })
+        : null;
+      logStopCapture(capture, finalChunks, blob);
+      activeCapture = null;
+      releaseStream();
+      reportActive(false);
+      return Promise.resolve(blob);
+    }
+
+    const current = recorder;
+    let resolveStop;
+    const operation = {
+      recorder: current,
+      promise: new Promise((resolve) => {
+        resolveStop = resolve;
+      }),
+      finish: null,
+    };
+
+    const finish = (cancelled = false) => {
+      if (
+        stopOperation !== operation ||
+        (!cancelled && !stopEventReceived)
+      ) {
         return;
       }
 
-      const current = recorder;
-
-      const finish = () => {
-        const type = mimeType || current.mimeType || "audio/webm";
-        const blob = chunks.length ? new Blob(chunks, { type }) : null;
-        chunks = [];
-        recorder = null;
-        releaseStream();
-        resolve(blob);
-      };
-
-      if (current.state === "inactive") {
-        finish();
-        return;
+      const capture = activeCapture?.recorder === current
+        ? activeCapture
+        : null;
+      const type = capture?.mimeType || mimeType || current.mimeType || "audio/webm";
+      const finalChunks = cancelled ? [] : getBufferedChunks(capture);
+      const blob = finalChunks.length
+        ? new Blob(finalChunks, { type })
+        : null;
+      if (!cancelled) {
+        logStopCapture(capture, finalChunks, blob);
       }
+      if (blob && (callbacks.debugAudio || AUDIO_DEBUG)) {
+        void blob.slice(0, 16).arrayBuffer().then((buffer) => {
+          const bytes = new Uint8Array(buffer);
+          console.info("[audio-debug] recording finalized", {
+            recorderState: current.state,
+            stopEventReceived,
+            mimeType: blob.type,
+            bytes: blob.size,
+            chunks: finalChunks.length,
+            containerHeaderHex: Array.from(bytes, (byte) =>
+              byte.toString(16).padStart(2, "0"),
+            ).join(" "),
+            hasWebmEbmlHeader:
+              bytes[0] === 0x1a &&
+              bytes[1] === 0x45 &&
+              bytes[2] === 0xdf &&
+              bytes[3] === 0xa3,
+            recorderDurationMs: Math.round(
+              performance.now() - recordingStartedAt,
+            ),
+            answerDurationMs: Math.round(
+              performance.now() - answerStartedAt,
+            ),
+            audioFlowState:
+              callbacks.getAudioFlowState?.() || "unknown",
+          });
+        });
+      }
+      cleanupCapture(current);
+      if (activeCapture === capture) {
+        activeCapture = null;
+      }
+      resolveStop(blob);
+    };
 
-      current.onstop = finish;
+    operation.finish = finish;
+    stopOperation = operation;
 
+    if (stopEventReceived) {
+      finish();
+      return operation.promise;
+    }
+
+    if (current.state !== "inactive") {
       try {
-        // flush the last partial slice so the final words are included
+        // Flush the current slice; the stop event follows the final dataavailable event.
         current.requestData();
       } catch {
-        /* ignore */
+        /* The stop event still flushes any remaining data. */
       }
 
       try {
         current.stop();
       } catch {
-        finish();
+        if (stopEventReceived) {
+          finish();
+        }
       }
-    });
+    }
+
+    return operation.promise;
+  };
 
   const cancel = () => {
+    startGeneration += 1;
+    starting = null;
+    const current = recorder;
+    if (stopOperation?.recorder === current) {
+      stopOperation.finish(true);
+    }
     try {
-      if (recorder && recorder.state !== "inactive") {
-        recorder.onstop = null;
-        recorder.stop();
+      if (current && current.state !== "inactive") {
+        current.stop();
       }
     } catch {
       /* ignore */
     }
-    chunks = [];
-    recorder = null;
-    releaseStream();
-  };
-
-  const hasRecording = () => isActive() || chunks.length > 0;
-
-  /** copy of the recording so far (recording keeps running) */
-  const snapshot = () => {
-    if (!isActive() || chunks.length < 2) {
-      return null;
+    if (activeCapture?.recorder === current || !current) {
+      activeCapture = null;
     }
-    const type = mimeType || recorder?.mimeType || "audio/webm";
-    return { blob: new Blob([...chunks], { type }), count: chunks.length };
+    recorder = null;
+    cleanupCapture(current);
   };
 
-  return { start, stop, cancel, isActive, hasRecording, snapshot };
+  const hasRecording = () =>
+    isActive() ||
+    getBufferedChunks(activeCapture).some(
+      (chunk) => chunk !== activeCapture?.headerChunk,
+    );
+
+  const isVoiceActivityAvailable = () =>
+    vadAvailable && audioContext?.state === "running";
+
+  return {
+    start,
+    stop,
+    cancel,
+    isActive,
+    hasRecording,
+    getMimeType: () => mimeType || recorder?.mimeType || "",
+    resetForAnswer,
+    isVoiceActivityAvailable,
+  };
 }
 
 /** Sends one recorded answer to the server; returns the transcript. */
-export async function transcribeAnswer(interviewId, blob) {
+export function audioContainerFromBytes(bytes) {
+  if (
+    bytes?.[0] === 0x1a &&
+    bytes?.[1] === 0x45 &&
+    bytes?.[2] === 0xdf &&
+    bytes?.[3] === 0xa3
+  ) {
+    return "webm";
+  }
+  if (
+    bytes?.[0] === 0x4f &&
+    bytes?.[1] === 0x67 &&
+    bytes?.[2] === 0x67 &&
+    bytes?.[3] === 0x53
+  ) {
+    return "ogg";
+  }
+  if (
+    bytes?.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return "mp4";
+  }
+  if (
+    bytes?.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  ) {
+    return "wav";
+  }
+  if (
+    bytes?.[0] === 0x49 &&
+    bytes?.[1] === 0x44 &&
+    bytes?.[2] === 0x33
+  ) {
+    return "mp3";
+  }
+  if (
+    bytes?.length >= 2 &&
+    bytes[0] === 0xff &&
+    (bytes[1] & 0xe0) === 0xe0
+  ) {
+    return "mp3";
+  }
+  return null;
+}
+
+export function isCurrentAnswerAttempt(expected, current) {
+  return Boolean(
+    expected &&
+      current &&
+      expected.sessionId === current.sessionId &&
+      expected.questionId === current.questionId &&
+      expected.generation === current.generation &&
+      expected.requestId === current.requestId,
+  );
+}
+
+export function resolveFinalAnswerText({
+  hasRecordedAudio,
+  userEdited,
+  typedText,
+  serverText,
+  liveText,
+  allowLiveFallback,
+}) {
+  if (userEdited) {
+    return String(typedText || "").trim();
+  }
+  if (hasRecordedAudio) {
+    return String(serverText || "").trim();
+  }
+  return allowLiveFallback ? String(liveText || "").trim() : "";
+}
+
+async function getAudioDurationSeconds(blob) {
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio();
+  audio.preload = "metadata";
+  audio.src = url;
+
+  const duration = await new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(null), 2000);
+    const finish = (value) => {
+      clearTimeout(timeout);
+      resolve(value);
+    };
+    audio.onloadedmetadata = () =>
+      finish(Number.isFinite(audio.duration) ? audio.duration : null);
+    audio.onerror = () => finish(null);
+  });
+
+  audio.removeAttribute("src");
+  audio.load();
+  URL.revokeObjectURL(url);
+  return duration;
+}
+
+export async function transcribeAnswer(interviewId, blob, requestId) {
   if (!blob || blob.size < 1200) {
     return "";
   }
 
-  const extension = blob.type.includes("ogg")
-    ? "ogg"
-    : blob.type.includes("mp4")
-    ? "mp4"
-    : "webm";
+  const header = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  const container = audioContainerFromBytes(header);
+  if (!container) {
+    throw new Error("Recorded audio has no supported container header.");
+  }
+
+  const mimeType = blob.type.split(";")[0].trim().toLowerCase();
+  const containerMimes = {
+    webm: ["audio/webm", "video/webm"],
+    ogg: ["audio/ogg"],
+    mp4: ["audio/mp4", "audio/x-m4a"],
+    wav: ["audio/wav", "audio/x-wav"],
+    mp3: ["audio/mpeg"],
+  };
+  if (mimeType && !containerMimes[container].includes(mimeType)) {
+    throw new Error("Recorded audio container does not match its MIME type.");
+  }
+  const extension = container === "mp4" ? "mp4" : container;
+  const uploadType = mimeType || containerMimes[container][0];
+  const uploadBlob =
+    blob.type === uploadType
+      ? blob
+      : new Blob([blob], { type: uploadType });
+
+  const inspectionStartedAt = performance.now();
+  if (AUDIO_DEBUG) {
+    const decodedDurationSeconds = await getAudioDurationSeconds(blob);
+
+    console.info("[audio-debug] transcription upload", {
+      requestId: requestId || null,
+      mimeType: uploadType,
+      extension,
+      bytes: blob.size,
+      decodedDurationSeconds,
+      container,
+      headerValid: true,
+      inspectionMs: Math.round(performance.now() - inspectionStartedAt),
+    });
+  }
 
   const form = new FormData();
-  form.append("audio", blob, `answer.${extension}`);
+  form.append("audio", uploadBlob, `answer.${extension}`);
 
-  const response = await api.post(
-    `/interviews/${interviewId}/transcribe`,
-    form,
-    {
-      headers: { "Content-Type": "multipart/form-data" },
-      timeout: 120000,
+  const startedAt = performance.now();
+  let uploadBodySentAt = null;
+  const requestConfig = {
+    headers: {
+      "Content-Type": "multipart/form-data",
+      ...(requestId ? { "X-Answer-Request-ID": requestId } : {}),
+    },
+    timeout: 120000,
+  };
+  if (AUDIO_DEBUG) {
+    requestConfig.onUploadProgress = ({ loaded, total, progress }) => {
+      if (
+        uploadBodySentAt === null &&
+        (progress === 1 || (total && loaded >= total))
+      ) {
+        uploadBodySentAt = performance.now();
+      }
+    };
+  }
+
+  let response;
+  try {
+    response = await api.post(
+      `/interviews/${interviewId}/transcribe`,
+      form,
+      requestConfig,
+    );
+    if (AUDIO_DEBUG) {
+      console.info("[audio-debug] transcription request completed", {
+        requestId: requestId || null,
+        uploadBodyTransferMs:
+          uploadBodySentAt === null
+            ? null
+            : Math.round(uploadBodySentAt - startedAt),
+        requestElapsedMs: Math.round(performance.now() - startedAt),
+        responseCharacters: String(response?.data?.text || "").length,
+      });
     }
-  );
+  } catch (error) {
+    if (AUDIO_DEBUG) {
+      console.error("[audio-debug] transcription request failed", {
+        requestId: requestId || null,
+        uploadBodyTransferMs:
+          uploadBodySentAt === null
+            ? null
+            : Math.round(uploadBodySentAt - startedAt),
+        requestElapsedMs: Math.round(performance.now() - startedAt),
+        status: error?.response?.status || null,
+      });
+    }
+    throw error;
+  }
 
   return String(response?.data?.text || "").trim();
 }

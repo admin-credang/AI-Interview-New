@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { IconCheck, IconEye, IconFileText, IconMic, IconPhone, IconRefresh, IconShield, IconUsers, IconVideo } from "../../components/dashboard/icons";
+import HandMonitorCard from "./HandMonitorCard";
+import api from "../../services/api";
 import "./liveGuardPage.css";
 
 // ============================================================
@@ -14,11 +16,55 @@ import "./liveGuardPage.css";
 const TOOL_URL = "/live-guard/app.html";
 const MIN_HEIGHT = 900;
 
+// platform logos: put the official logo files (from each company's
+// brand / press kit) in frontend/public/brand/ with these names. Until a
+// file is there, the coloured video icon is shown.
 const PLATFORMS = [
-  ["Google Meet", "from-emerald-400 to-teal-600"],
-  ["Zoom", "from-sky-400 to-blue-600"],
-  ["Microsoft Teams", "from-indigo-400 to-violet-600"],
+  ["Google Meet", "from-emerald-400 to-teal-600", "/brand/google-meet.svg"],
+  ["Zoom", "from-sky-400 to-blue-600", "/brand/zoom.svg"],
+  ["Microsoft Teams", "from-indigo-400 to-violet-600", "/brand/microsoft-teams.svg"],
 ];
+
+// our own simple pictures (not the companies' logos) until the official
+// logo files are added: video call, screen / meeting room, team
+const GLYPHS = {
+  "Google Meet": (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+      <rect x="3" y="6" width="12" height="12" rx="3" />
+      <path d="M15 10.5 21 7v10l-6-3.5" />
+    </svg>
+  ),
+  Zoom: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M8 9.5h5.5a1.5 1.5 0 0 1 1.5 1.5v3.5H9.5A1.5 1.5 0 0 1 8 13z" />
+    </svg>
+  ),
+  "Microsoft Teams": (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+      <circle cx="9" cy="8" r="3" />
+      <circle cx="17" cy="9" r="2.2" />
+      <path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5" />
+      <path d="M15 14.2c2.5-.4 4.8 1 5.5 4" />
+    </svg>
+  ),
+};
+
+function PlatformLogo({ name, src, tint }) {
+  const [ok, setOk] = useState(true);
+  if (ok) {
+    return (
+      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-white p-1">
+        <img src={src} alt="" className="h-full w-full object-contain" onError={() => setOk(false)} />
+      </span>
+    );
+  }
+  return (
+    <span className={`ui-icon-3d flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br text-white shadow-[0_6px_14px_-6px_rgba(0,0,0,0.6)] ${tint}`}>
+      {GLYPHS[name] || <IconVideo className="h-3.5 w-3.5" />}
+    </span>
+  );
+}
 const STEPS = [
   ["Join", "Open your Meet, Zoom or Teams call in Chrome."],
   ["Share", "Button 1 — pick the meeting tab, keep tab audio on."],
@@ -31,6 +77,8 @@ const WATCH = [
   [IconUsers, "Extra person"],
   [IconMic, "Voice"],
   [IconFileText, "Q&A notes"],
+  [IconUsers, "ML eye movement (Random Forest)"],
+  [IconEye, "Candidate screen"],
 ];
 
 export default function LiveGuardPage() {
@@ -73,6 +121,13 @@ export default function LiveGuardPage() {
 
   const onLoad = () => {
     setLoaded(true);
+    // v85: the console calls the backend (ML eye-movement Random Forest) through the app's logged-in API client
+    try {
+      const win = frameRef.current?.contentWindow;
+      if (win) win.__lgApiPost = (url, body, timeout = 30000) => api.post(url, body, { timeout }).then((r) => r.data);
+    } catch {
+      /* other origin */
+    }
     try {
       const doc = frameRef.current?.contentDocument;
       // Vite answers unknown files with the React app - then the tool folder is missing
@@ -126,11 +181,9 @@ export default function LiveGuardPage() {
               AI watch-guard for the interviews you take yourself. Runs right here in Chrome — nothing for the candidate to install.
             </p>
             <div className="mt-5 flex flex-wrap gap-2.5">
-              {PLATFORMS.map(([n, tint]) => (
+              {PLATFORMS.map(([n, tint, logo]) => (
                 <span key={n} className="inline-flex items-center gap-2 rounded-xl bg-white/10 py-1.5 pl-1.5 pr-3.5 text-sm font-semibold ring-1 ring-white/15 backdrop-blur">
-                  <span className={`ui-icon-3d flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br ${tint}`}>
-                    <IconVideo className="h-3.5 w-3.5" />
-                  </span>
+                  <PlatformLogo name={n} src={logo} tint={tint} />
                   {n}
                 </span>
               ))}
@@ -202,6 +255,8 @@ export default function LiveGuardPage() {
             </a>
           </span>
         </div>
+        {/* hands & mobile phone use - part of the console, follows its interview */}
+        <HandMonitorCard frameRef={frameRef} />
         <div className="relative bg-[#f6f5fb]">
           {!loaded && (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/70">

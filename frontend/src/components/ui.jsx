@@ -72,7 +72,6 @@ export function SegTabs({ tabs, value, onChange }) {
         return (
           <button
             data-plain
-            data-ui-sound="swipe-pop"
             key={t.id}
             type="button"
             onClick={() => onChange(t.id)}
@@ -103,7 +102,6 @@ export function LineTabs({ tabs, value, onChange }) {
         return (
           <button
             data-plain
-            data-ui-sound="swipe-pop"
             key={t.id}
             type="button"
             onClick={() => onChange(t.id)}

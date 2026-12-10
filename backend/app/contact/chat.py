@@ -16,6 +16,7 @@ from collections import deque
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
+
 from pydantic import BaseModel, Field
 
 from app.config import settings

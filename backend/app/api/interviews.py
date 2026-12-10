@@ -97,11 +97,12 @@ def create_warmup_response(
             detail=str(exc),
         ) from exc
     except Exception as exc:
-        logger.exception("Interview warm-up response generation failed")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Warm-up response is temporarily unavailable.",
-        ) from exc
+        # OpenAI not available: a friendly fixed reply, the warm-up goes on
+        logger.warning("Warm-up reply unavailable, using the standard reply: %s", exc)
+        response = (
+            "Thank you for sharing that. It's great to have you here. "
+            "Let's get started with the interview."
+        )
 
     return {"text": response}
 

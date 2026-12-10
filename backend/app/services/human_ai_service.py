@@ -990,6 +990,32 @@ def build_human_ai_report(
             f"Keyboard-like clicks were heard {typing} time(s) while "
             "answering (searching / chatting?).", 8 if typing < 3 else 15))
 
+    # hand movement monitoring: clues only (people talk with their hands)
+    hand_stats = (liveness or {}).get("hands") or {}
+    near = max(counts.get("hand_near_face", 0), int(hand_stats.get("near_face") or 0))
+    repeated = max(counts.get("repeated_hand_movement", 0), int(hand_stats.get("repeated") or 0))
+    below = max(counts.get("hands_below_frame", 0), int(hand_stats.get("below_frame") or 0))
+    arms = counts.get("arm_movement", 0)
+    if near or repeated or below or arms:
+        bits = []
+        if arms:
+            bits.append(f"arm / elbow / shoulder moved while the hand was out of view {arms} time(s)")
+        if repeated:
+            bits.append(f"repeated back-and-forth hand movement {repeated} time(s)")
+        if below:
+            bits.append(f"hands went down out of the picture again and again {below} time(s)")
+        if near:
+            bits.append(f"a hand was held at the face {near} time(s)")
+        signals.append(_signal(
+            "hands", "face", "Hand movement", "warn",
+            "; ".join(bits).capitalize() + " (phone / notes / earphone?). "
+            "A clue to check with the photos, not proof.",
+            min(15, 5 * (repeated + below + arms) + 3 * near)))
+    elif hand_stats.get("observed_ms"):
+        signals.append(_signal(
+            "hands", "face", "Hand movement", "ok",
+            "No unusual hand pattern.", 0))
+
     summary = (gaze or {}).get("summary") or {}
     if summary:
         reading = int(summary.get("reading_flagged") or 0)

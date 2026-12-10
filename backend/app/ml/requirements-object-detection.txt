@@ -1,0 +1,5 @@
+# YOLO object & person check (AI_CHEATING_DETECTION port) - server side
+# pip install -r app/ml/requirements-object-detection.txt
+onnxruntime>=1.17
+numpy>=1.24
+pillow>=10.0

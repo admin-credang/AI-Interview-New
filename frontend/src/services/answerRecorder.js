@@ -5,6 +5,10 @@
  */
 import api from "../api";
 import { voiceStats } from "./voiceAnalyzer";
+import {
+  RECORDER_STOP_TIMEOUT_MS,
+  TRANSCRIBE_TIMEOUT_MS,
+} from "../config/interviewTiming";
 
 const MIME_CANDIDATES = [
   "audio/webm;codecs=opus",
@@ -764,12 +768,17 @@ export function createAnswerRecorder() {
       finish: null,
     };
 
-    const finish = (cancelled = false) => {
+    let forceTimer = null;
+    const finish = (cancelled = false, forced = false) => {
       if (
         stopOperation !== operation ||
-        (!cancelled && !stopEventReceived)
+        (!cancelled && !forced && !stopEventReceived)
       ) {
         return;
+      }
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
       }
 
       const capture = activeCapture?.recorder === current
@@ -825,6 +834,14 @@ export function createAnswerRecorder() {
       finish();
       return operation.promise;
     }
+
+    // SPEED: some browsers deliver the stop event late (or never).
+    // Do not wait more than RECORDER_STOP_TIMEOUT_MS - use the audio
+    // chunks already collected.
+    forceTimer = setTimeout(() => {
+      forceTimer = null;
+      finish(false, true);
+    }, RECORDER_STOP_TIMEOUT_MS);
 
     if (current.state !== "inactive") {
       try {
@@ -1021,7 +1038,12 @@ async function getAudioDurationSeconds(blob) {
   return duration;
 }
 
-export async function transcribeAnswer(interviewId, blob, requestId) {
+export async function transcribeAnswer(
+  interviewId,
+  blob,
+  requestId,
+  { timeoutMs = TRANSCRIBE_TIMEOUT_MS } = {},
+) {
   if (!blob || blob.size < 1200) {
     return "";
   }
@@ -1052,7 +1074,10 @@ export async function transcribeAnswer(interviewId, blob, requestId) {
 
   const inspectionStartedAt = performance.now();
   if (AUDIO_DEBUG) {
-    const decodedDurationSeconds = await getAudioDurationSeconds(blob);
+    // decoding the duration can take up to 2 s - skip it when speed matters
+    const decodedDurationSeconds = timeoutMs
+      ? null
+      : await getAudioDurationSeconds(blob);
 
     console.info("[audio-debug] transcription upload", {
       requestId: requestId || null,
@@ -1076,7 +1101,8 @@ export async function transcribeAnswer(interviewId, blob, requestId) {
       "Content-Type": "multipart/form-data",
       ...(requestId ? { "X-Answer-Request-ID": requestId } : {}),
     },
-    timeout: 120000,
+    // SPEED: never wait minutes for the server transcript
+    timeout: timeoutMs || 120000,
   };
   if (AUDIO_DEBUG) {
     requestConfig.onUploadProgress = ({ loaded, total, progress }) => {

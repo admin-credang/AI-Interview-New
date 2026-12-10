@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import api from "../../../services/api";
-import { playUiSound } from "../../../services/uiSounds";
 
 /* ------------------------------------------------------------------
  * Connect an interviewer's own Gmail account. Candidate mails
@@ -71,7 +70,6 @@ export default function GmailConnectCard({ onChange }) {
     try {
       await api.delete("/google-oauth/disconnect");
       setMessage("Gmail disconnected. Mails go from the system address again.");
-      playUiSound("delete");
       await load();
       onChange?.();
     } catch (err) {
@@ -119,7 +117,6 @@ export default function GmailConnectCard({ onChange }) {
           <button
             type="button"
             onClick={disconnect}
-            data-ui-sound="delete-success"
             disabled={busy}
             className="bg-white px-4 py-2.5 rounded-xl border border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-500/40 text-xs font-bold transition disabled:opacity-50"
           >

@@ -71,6 +71,7 @@ STRONG_TYPES = {
     "phone_detected", "reading", "ai_wording", "typing_sounds",
     "answer_pasted", "two_voices", "multiple_faces", "multiple_faces_detected",
     "looking_down", "repeated_looking_down", "virtual_camera",
+    "repeated_hand_movement", "hands_below_frame", "object_detected", "arm_movement", "reading_repeat",
 }
 
 # events shown in the timeline / fusion (not information events)
@@ -89,7 +90,15 @@ RISK_EVENTS = {
     "answer_pasted": "Pasted text",
     "typing_sounds": "Typing sounds",
     "virtual_camera": "Virtual camera",
+    "hand_near_face": "Hand at the face",
+    "repeated_hand_movement": "Repeated hand movement",
+    "hands_below_frame": "Hands below the camera",
+    "object_detected": "Book / second device",
+    "arm_movement": "Arm / elbow movement",
+    "reading_repeat": "Read the same spot again",
 }
+
+HAND_EVENTS = {"hand_near_face", "repeated_hand_movement", "hands_below_frame", "arm_movement"}
 
 # what a proof photo shows (snapshots, not timeline events)
 SNAPSHOT_LABELS = {
@@ -99,6 +108,12 @@ SNAPSHOT_LABELS = {
     "repeated_looking_down": "Looking down (repeated)",
     "looking_off": "Looked away 4+ s while answering",
     "reading": "Reading-like eye movement",
+    "hand_near_face": "Hand held at the face",
+    "repeated_hand_movement": "Repeated hand movement",
+    "hands_below_frame": "Hands went below the camera",
+    "object_detected": "Book / second laptop / second screen (YOLO)",
+    "arm_movement": "Arm / elbow moved (hand out of view)",
+    "reading_repeat": "Looked at the SAME spot of the screen again (repeated reading pattern)",
 }
 
 # ---------------------------------------------------------
@@ -412,6 +427,14 @@ def build_integrity(
     typing_by_q = Counter(e["q"] for e in timed_events if e["type"] == "typing_sounds")
     phone_by_q = Counter(e["q"] for e in timed_events if e["type"] == "phone_detected")
     paste_by_q = Counter(e["q"] for e in timed_events if e["type"] == "answer_pasted")
+    # v80: YOLO object & person check (phone / extra person / book, second device)
+    extra_by_q = Counter(e["q"] for e in timed_events if e["type"] in {"multiple_faces", "multiple_faces_detected"})
+    object_by_q = Counter(e["q"] for e in timed_events if e["type"] == "object_detected")
+    repeat_by_q = Counter(e["q"] for e in timed_events if e["type"] == "reading_repeat")
+    hand_by_q: dict = {}
+    for e in timed_events:
+        if e["type"] in HAND_EVENTS and e.get("q"):
+            hand_by_q.setdefault(e["q"], Counter())[e["type"]] += 1
     left_by_q = Counter(
         e["q"] for e in timed_events
         if e["type"] in {"tab_left", "candidate_left_interview_page"}
@@ -523,6 +546,29 @@ def build_integrity(
         if left_by_q.get(m):
             r_pts += 10
             r_why.append(f"left the interview page {left_by_q[m]} time(s) during this answer")
+        hands_q = hand_by_q.get(m) or Counter()
+        phone_hands = hands_q.get("repeated_hand_movement", 0) + hands_q.get("hands_below_frame", 0) + hands_q.get("arm_movement", 0)
+        if phone_hands:
+            r_pts += min(15, 8 * phone_hands)
+            r_why.append(
+                "hands: " + ", ".join(
+                    f"{RISK_EVENTS[k].lower()} x{v}" for k, v in hands_q.items()
+                    if k != "hand_near_face"))
+        if hands_q.get("hand_near_face"):
+            r_pts += 5
+            r_why.append(f"hand held at the face x{hands_q['hand_near_face']}")
+        if phone_by_q.get(m):
+            r_pts += min(40, 25 * phone_by_q[m])
+            r_why.append(f"mobile phone seen by the camera x{phone_by_q[m]}")
+        if extra_by_q.get(m):
+            r_pts += min(40, 25 * extra_by_q[m])
+            r_why.append(f"another person in view x{extra_by_q[m]}")
+        if repeat_by_q.get(m):
+            r_pts += min(50, 30 * repeat_by_q[m])
+            r_why.append(f"looked at the SAME spot of the screen again x{repeat_by_q[m]} (repeated reading pattern)")
+        if object_by_q.get(m):
+            r_pts += min(30, 15 * object_by_q[m])
+            r_why.append(f"book / second laptop / second screen seen x{object_by_q[m]}")
         if break_q == m:
             r_pts += 10
             r_why.append(f"answered after a {round(long_break['gap'] / 3600, 1)} h break")
@@ -572,13 +618,13 @@ def build_integrity(
         # read out = ChatGPT phrases + eyes leaving the screen / typing /
         # leaving the page in the same answer
         backed = (
-            downs >= DOWN_EPISODES_AT or g.get("reading") or typing_by_q.get(m)
+            downs >= DOWN_EPISODES_AT or g.get("reading") or typing_by_q.get(m) or phone_hands
             or left_by_q.get(m) or paste_by_q.get(m) or voice.get("level") == "READ_LIKE"
         )
         read_out = bool(readout) and bool(backed)
         if read_out:
             risk = max(risk, RISK_HIGH_AT)
-        elif readout or downs >= DOWN_EPISODES_AT:
+        elif readout or downs >= DOWN_EPISODES_AT or phone_hands >= 2:
             risk = max(risk, RISK_MEDIUM_AT)
         level_q = (
             "HIGH" if risk >= RISK_HIGH_AT
@@ -653,6 +699,9 @@ def build_integrity(
             eyes.append("Typical ChatGPT phrases in the spoken answer: " + ", ".join(readout[:5]))
         if left_by_q.get(m):
             eyes.append(f"Left the interview page {left_by_q[m]} time(s) during this answer")
+        if hands_q:
+            eyes.append(
+                "Hands: " + ", ".join(f"{RISK_EVENTS[k].lower()} {v} time(s)" for k, v in hands_q.items()))
         if break_q == m:
             eyes.append(
                 f"Came back after a {round(long_break['gap'] / 3600, 1)} h break "
@@ -675,13 +724,22 @@ def build_integrity(
         elif read_out:
             who, who_why = "AI", "ChatGPT answer read aloud (phrases + " + (
                 "looking down / away" if downs >= DOWN_EPISODES_AT
+                else "hand movement" if phone_hands
                 else "typing" if typing_by_q.get(m)
                 else "left the page" if left_by_q.get(m)
                 else "reading eyes / voice") + ")"
+        elif phone_by_q.get(m) or extra_by_q.get(m):  # v80: YOLO saw a phone / another person in this answer
+            who, who_why = "AI", "mobile phone seen" if phone_by_q.get(m) else "another person in view"
+        elif repeat_by_q.get(m):
+            who, who_why = "AI", "same spot read again"
+        elif object_by_q.get(m):
+            who, who_why = "Check", "book / second device seen"
         elif readout:
             who, who_why = "Check", "ChatGPT-style phrases"
         elif downs >= DOWN_EPISODES_AT:
             who, who_why = "Check", f"looked down / away {downs} times"
+        elif phone_hands >= 2:
+            who, who_why = "Check", "repeated hand movement / hands below the camera"
         elif mode == "READING" and (
             struct["label"] == "STRUCTURED" or voice.get("level") == "READ_LIKE"
         ):
@@ -839,6 +897,18 @@ def build_integrity(
     looked_phone = sum(1 for r in rows if r["phone_events"] and (r["structure"] and r["mode"] in {"READING", "MIXED"}))
     if looked_phone:
         lines.append(f"Phone seen while the answer looked read: {looked_phone} answer(s)")
+    hand_stats = liveness.get("hands") or {}
+    hand_counts = {k: counts.get(k, 0) for k in HAND_EVENTS if counts.get(k)}
+    if hand_stats.get("observed_ms") or hand_counts:
+        seen_pct = (
+            round(100 * (hand_stats.get("hand_ms") or 0) / hand_stats["observed_ms"])
+            if hand_stats.get("observed_ms") else None)
+        lines.append(
+            "Hand movement: "
+            + (f"hands in view {seen_pct}% of the time, " if seen_pct is not None else "")
+            + (", ".join(f"{RISK_EVENTS[k].lower()} {v} time(s)" for k, v in hand_counts.items())
+               or "no unusual hand pattern")
+            + ". Hand movement is a clue to check, not proof.")
     if counts.get("typing_sounds"):
         lines.append(
             "Typing sounds: keyboard-like clicks were heard while answering (searching / chatting?). "

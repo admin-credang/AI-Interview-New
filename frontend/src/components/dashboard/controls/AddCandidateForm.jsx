@@ -1,7 +1,6 @@
 import { useState } from "react";
 
 import api from "../../../services/api";
-import { playUiSound } from "../../../services/uiSounds";
 import { EMAIL_RE, readBase64, validResume } from "./shared";
 
 const IconPersonPlus = () => (
@@ -89,7 +88,6 @@ export default function AddCandidateForm({ interviewId, role, t, onAdded, emailO
 
       onAdded(rows);
       setMessage(note);
-      playUiSound("success-tap");
       setName("");
       setEmail("");
       setPhone("");
@@ -198,7 +196,6 @@ export default function AddCandidateForm({ interviewId, role, t, onAdded, emailO
         <button
           type="button"
           onClick={submit}
-          data-ui-sound="success"
           disabled={busy}
  className="w-full mt-4 py-4 rounded-2xl bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm tracking-wide transition-all disabled:opacity-50 shadow-xl active:scale-[0.99]"
         >

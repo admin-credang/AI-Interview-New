@@ -7,7 +7,11 @@ import {
 } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import api, { postStreaming } from "../api";
-import { SILENCE_SECONDS } from "../config/interviewTiming";
+import {
+  ALLOW_VOICE_INTERRUPTION,
+  SILENCE_SECONDS,
+  THINK_TIME_SECONDS,
+} from "../config/interviewTiming";
 import {
   ANSWER_VAD_DEFAULTS,
   canRecordAudio,
@@ -16,6 +20,7 @@ import {
   resolveFinalAnswerText,
   transcribeAnswer,
   analyseAnswerVoice,
+  collapseLoops,
 } from "../services/answerRecorder";
 import { playPcmStream } from "../services/streamingPcm";
 import {
@@ -29,7 +34,43 @@ import {
   GAZE_CONFIG,
 } from "../services/gazeTracker";
 import { createLivenessTracker } from "../services/livenessTracker";
+import {
+  createHandTracker,
+  faceBoxFrom,
+  HAND_MODEL_URL,
+} from "../services/handTracker";
 import { voiceStats } from "../services/voiceAnalyzer";
+// repeated reading pattern (CENTER -> ZONE -> CENTER, same spot again = MATCH)
+import { ReadingPattern } from "../services/readingPattern";
+// ML eye movement (Random Forest, ML_Eye_Movement_RF): the 22 eye features
+import { EyeFeatures } from "../services/eyeFeatures";
+
+// 25 calibration dots (5 x 5, centre included) on a 30 x 19 cm screen, like the project's grid
+const EYE_ML_SCREEN = { w: 30, h: 19 };
+const EYE_ML_DOTS = (() => {
+  const v = [0.08, 0.29, 0.5, 0.71, 0.92];
+  const out = [];
+  v.forEach((fy) => v.forEach((fx) => out.push({ fx, fy })));
+  for (let i = out.length - 1; i > 0; i -= 1) { // random order (time drift does not line up with position)
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+})();
+const eyeSleep = (ms) => new Promise((res) => setTimeout(res, ms));
+// arm / elbow / shoulder movement: the same engine as the Live Interview Guard
+import { createHandAnalyzer, HAND_EVENT_TEXT } from "../features/live-guard/handGuard";
+
+const POSE_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
+// Live Guard alert types that mean "the arm moved while the hand was not in view"
+const ARM_EVENT_TYPES = new Set([
+  "arm_moved",
+  "upper_arm_movement",
+  "shoulder_arm_movement",
+  "hidden_arm_movement",
+  "reaching_down",
+]);
 
 const AUDIO_DEBUG =
   typeof window !== "undefined" &&
@@ -780,13 +821,17 @@ export default function InterviewSession() {
    * enabled = true  -> camera starts automatically and the
    *                    candidate cannot switch it off.
    */
-  const [policy, setPolicy] = useState({
-    loaded: false,
-    enabled: false,
-    face: false,
-    eye: false,
-    phone: false,
-  });
+  const [policy, setPolicy] =
+    useState({
+      loaded: false,
+      enabled: false,
+      face: false,
+      eye: false,
+      phone: false,
+      hand: false,
+      objects: false,
+      eyeML: false,
+    });
 
   const [phoneStatus, setPhoneStatus] = useState("Phone detection OFF");
 
@@ -802,32 +847,43 @@ export default function InterviewSession() {
 
   const logMonitoringEventRef = useRef(null);
 
-  logMonitoringEventRef.current = (type) => {
-    if (!sessionId) {
-      return;
-    }
+  logMonitoringEventRef.current =
+    (type, detail) => {
+      if (!sessionId) {
+        return;
+      }
 
-    const now = Date.now();
+      const now = Date.now();
 
-    if (now - (eventThrottleRef.current[type] || 0) < 15000) {
-      return;
-    }
+      if (now - (eventThrottleRef.current[type] || 0) < 15000) {
+        return;
+      }
 
-    eventThrottleRef.current[type] = now;
+      eventThrottleRef.current[type] = now;
 
-    api
-      .post(`/hiring/sessions/${sessionId}/monitoring-event`, { type })
-      .catch(() => {});
+      api
+        .post(
+          `/hiring/sessions/${sessionId}/monitoring-event`,
+          detail
+            ? { type, detail: String(detail).slice(0, 200) }
+            : { type }
+        )
+        .catch(() => {});
 
-    if (
-      type === "phone_detected" ||
-      type === "multiple_faces" ||
-      type === "looking_down" ||
-      type === "repeated_looking_down"
-    ) {
-      captureEvidenceRef.current?.(type);
-    }
-  };
+      if (
+        type === "phone_detected" ||
+        type === "multiple_faces" ||
+        type === "looking_down" ||
+        type === "repeated_looking_down" ||
+        type === "hand_near_face" ||
+        type === "repeated_hand_movement" ||
+        type === "hands_below_frame" ||
+        type === "arm_movement" ||
+        type === "reading_repeat"
+      ) {
+        captureEvidenceRef.current?.(type);
+      }
+    };
 
   const evidenceRef = useRef({ count: 0, last: {} });
   const captureEvidenceRef = useRef(null);
@@ -1017,22 +1073,90 @@ export default function InterviewSession() {
     });
   }
 
-  const flushLivenessRef = useRef(null);
-  flushLivenessRef.current = () => {
-    const snap = livenessRef.current?.snapshot() || { observed_ms: 0 };
-    const voice = voiceStats.snapshot();
-    if (!sessionId || (snap.observed_ms <= 0 && voice.speech_ms <= 0)) {
-      return;
-    }
+  // hand movement monitoring: patterns -> monitoring events + photos
+  const handTrackerRef =
+    useRef(null);
 
-    api
-      .post(`/hiring/sessions/${sessionId}/liveness`, { ...snap, voice })
-      .catch((error) => {
-        console.warn("Liveness report upload failed:", error);
+  if (handTrackerRef.current === null) {
+    handTrackerRef.current =
+      createHandTracker({
+        onEvent: (type) =>
+          logMonitoringEventRef.current?.(type),
       });
-  };
+  }
 
-  const gazeAnsweringRef = useRef(false);
+  // face box of the last frame (hand-near-face check)
+  const faceBoxRef =
+    useRef(null);
+
+  const flushLivenessRef =
+    useRef(null);
+
+  const readingPatternRef =
+    useRef(null);
+
+  // ML eye movement (Random Forest): off -> calibrating -> live (or failed)
+  const eyeMLRef =
+    useRef({ phase: "off", extractor: null, queue: [], collect: null, calls: 0 });
+  const [
+    eyeCal,
+    setEyeCal,
+  ] = useState(null);
+
+  flushLivenessRef.current =
+    () => {
+      const snap =
+        livenessRef.current?.snapshot() || {
+          observed_ms: 0,
+        };
+
+      // voice check (human voice or AI voice) goes in the same flag
+      const voice =
+        voiceStats.snapshot();
+
+      if (
+        !sessionId ||
+        (snap.observed_ms <= 0 &&
+          voice.speech_ms <= 0)
+      ) {
+        return;
+      }
+
+      const hands =
+        handTrackerRef.current?.snapshot();
+
+      const rpAll =
+        readingPatternRef.current?.summary();
+      const readingPattern =
+        rpAll && rpAll.frames
+          ? {
+              ...rpAll,
+              comparisons: rpAll.comparisons.slice(-40),
+              occurrences: rpAll.occurrences.slice(-80),
+              // why the server's Random Forest did not run (shown in the report)
+              why: eyeMLRef.current.why || "",
+            }
+          : null;
+
+      api
+        .post(
+          `/hiring/sessions/${sessionId}/liveness`,
+          {
+            ...snap,
+            voice,
+            ...(hands && hands.observed_ms > 0
+              ? { hands }
+              : {}),
+            ...(readingPattern
+              ? { reading_pattern: readingPattern }
+              : {}),
+          }
+        )
+        .catch(() => {});
+    };
+
+  const gazeAnsweringRef =
+    useRef(false);
 
   // true while the phone detector can see a phone (read by the gaze report)
   const phoneVisibleRef = useRef(false);
@@ -2126,8 +2250,14 @@ export default function InterviewSession() {
           getAudioFlowState: () =>
             bargeInControllerRef.current.getState().phase,
           onVoiceActivity: () => speechActivityRef.current?.(),
-          onSpeechStart: () =>
-            handleBargeInRef.current?.(performance.now(), token),
+          onSpeechStart: () => {
+            // the question is read completely unless voice
+            // interruption is switched on (see interviewTiming.js)
+            if (!ALLOW_VOICE_INTERRUPTION) {
+              return;
+            }
+            handleBargeInRef.current?.(performance.now(), token);
+          },
           onStateChange: (active) => {
             if (mountedRef.current) {
               setRecordingActive(active);
@@ -3717,10 +3847,17 @@ export default function InterviewSession() {
       generation: answerAttemptGenerationRef.current,
       requestId: activeAnswerRequestIdRef.current,
     };
+    // Before the first word: thinking time (never cut the candidate
+    // off for not having started). After speech started: a pause of
+    // SILENCE_SECONDS means the answer is finished.
+    const candidateHasSpoken = lastSpeechActivityAtRef.current !== null;
+    const waitMs = candidateHasSpoken
+      ? SILENCE_SECONDS * 1000
+      : THINK_TIME_SECONDS * 1000;
     mainSilenceTimerRef.current = scheduleAnswerAttemptTimeout(() => {
       mainSilenceTimerRef.current = null;
       finishAfterSilenceRef.current?.();
-    }, SILENCE_SECONDS * 1000, expectedAttempt, () => ({
+    }, waitMs, expectedAttempt, () => ({
       sessionId: currentSessionIdRef.current,
       questionId: currentQuestionRef.current?.id,
       generation: answerAttemptGenerationRef.current,
@@ -3989,6 +4126,35 @@ export default function InterviewSession() {
             if (!isCurrentAttempt()) {
               return;
             }
+            /*
+             * SPEED FALLBACK: the server transcript was too slow
+             * (> TRANSCRIBE_TIMEOUT_MS) or unavailable. If the browser's
+             * live transcript caught the answer, use it right away
+             * instead of making the candidate repeat the answer.
+             */
+            const liveFallbackText = collapseLoops(
+              String(
+                answerText ||
+                  answerValueRef.current ||
+                  latestSpeechRef.current ||
+                  "",
+              ).trim(),
+            );
+            if (liveFallbackText) {
+              console.warn(
+                "Server transcript too slow/unavailable; using live transcript.",
+              );
+              finalText = liveFallbackText;
+              if (mountedRef.current) {
+                setAnswer(liveFallbackText);
+              }
+              analyseAnswerVoice(
+                submittedSessionId,
+                blob,
+                Number(currentQuestionRef.current?.question_number),
+                finalText,
+              );
+            } else {
             setTranscribing(false);
             setIsListening(false);
             if (interruptionContext && interruptionIsCurrent()) {
@@ -4015,6 +4181,7 @@ export default function InterviewSession() {
               );
             }
             return;
+            }
           }
         } else if (!userEditedAtStart) {
           if (isCurrentAttempt()) {
@@ -4317,7 +4484,9 @@ export default function InterviewSession() {
       if (recognition) {
         await new Promise((resolve) => {
           let settled = false;
-          const timeout = setTimeout(finish, 800);
+          // SPEED: the server transcript is used anyway; do not wait
+          // long for the browser's last live result
+          const timeout = setTimeout(finish, 400);
 
           function finish() {
             if (settled) {
@@ -5522,7 +5691,24 @@ export default function InterviewSession() {
 
         const phone = enabled && Boolean(raw.phone);
 
-        gazeTrackerRef.current?.setLevel(raw.gaze_level);
+        // hand movement monitoring (own switch, needs monitoring ON)
+        const hand =
+          enabled &&
+          raw.hand !== false;
+
+        // YOLO object & person check (own switch, needs monitoring ON)
+        const objects =
+          enabled &&
+          raw.objects !== false;
+
+        // ML eye movement (Random Forest) - own switch, needs monitoring ON
+        const eyeML =
+          enabled &&
+          raw.eye_ml !== false;
+
+        gazeTrackerRef.current?.setLevel(
+          raw.gaze_level
+        );
 
         setPolicy({
           loaded: true,
@@ -5530,6 +5716,9 @@ export default function InterviewSession() {
           face,
           eye,
           phone,
+          hand,
+          objects,
+          eyeML,
         });
       } catch (err) {
         console.warn(
@@ -5545,6 +5734,8 @@ export default function InterviewSession() {
             face: false,
             eye: false,
             phone: false,
+            hand: false,
+            objects: false,
           });
         }
       }
@@ -6270,6 +6461,451 @@ export default function InterviewSession() {
 
   /*
    * ============================================================
+   * HAND MOVEMENT MONITORING
+   * ============================================================
+   *
+   * Runs when monitoring is ON and "Hand movement monitoring" is
+   * on. 5 checks a second with MediaPipe Hand Landmarker; patterns
+   * (hand at the face, repeated back-and-forth, hands going down
+   * out of the picture) become monitoring events with a photo.
+   */
+
+  const [
+    handStatus,
+    setHandStatus,
+  ] = useState(
+    "Hand monitoring OFF"
+  );
+
+  useEffect(() => {
+    if (!policy.hand) {
+      setHandStatus(
+        "Hand monitoring OFF"
+      );
+      return undefined;
+    }
+
+    if (!cameraEnabled) {
+      setHandStatus(
+        "Waiting for camera..."
+      );
+      return undefined;
+    }
+
+    let cancelled = false;
+    let timer = null;
+    let landmarker = null;
+    // arm / elbow / shoulder movement (pose), like the Live Interview Guard
+    let pose = null;
+    let poseTick = 0;
+    let lastPose = null;
+    const armAnalyzer = createHandAnalyzer({
+      onEvent: (type, info) => {
+        if (ARM_EVENT_TYPES.has(type)) {
+          logMonitoringEventRef.current?.(
+            "arm_movement",
+            `${HAND_EVENT_TEXT[type] || type}${info?.detail ? ` (${info.detail})` : ""}`
+          );
+          setHandStatus("Arm / elbow moving");
+        }
+      },
+    });
+
+    const check = () => {
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        completedRef.current ||
+        terminatedRef.current
+      ) {
+        return;
+      }
+
+      const video =
+        videoRef.current;
+
+      if (
+        !landmarker ||
+        !video ||
+        video.readyState <
+          HTMLMediaElement.HAVE_CURRENT_DATA
+      ) {
+        return;
+      }
+
+      try {
+        const now =
+          performance.now();
+
+        const result =
+          landmarker.detectForVideo(
+            video,
+            now
+          );
+
+        // pose every 2nd frame (~2.5 / s): shoulders, elbows, wrists
+        poseTick += 1;
+        if (pose && poseTick % 2 === 0) {
+          try {
+            lastPose =
+              pose.detectForVideo(video, now + 1)?.landmarks?.[0] || null;
+          } catch {
+            lastPose = null;
+          }
+        }
+        armAnalyzer.process(
+          now,
+          result?.landmarks || [],
+          result?.handedness || [],
+          lastPose
+        );
+
+        const live =
+          handTrackerRef.current?.sample(
+            now,
+            result?.landmarks || [],
+            result?.handedness || [],
+            faceBoxRef.current
+          );
+
+        if (live) {
+          setHandStatus(
+            live.hands === 0
+              ? "No hands in view"
+              : live.nearFace
+              ? "Hand near face"
+              : live.moving
+              ? `Hand moving ${live.direction || ""}`.trim()
+              : `${live.hands} hand(s) still`
+          );
+        }
+      } catch (err) {
+        console.error(
+          "Hand monitoring frame error:",
+          err
+        );
+      }
+    };
+
+    async function startHandMonitoring() {
+      try {
+        setHandStatus(
+          "Loading hand monitoring..."
+        );
+
+        const {
+          HandLandmarker,
+          FilesetResolver,
+        } = await import(
+          "@mediapipe/tasks-vision"
+        );
+
+        const vision =
+          await FilesetResolver.forVisionTasks(
+            MEDIAPIPE_WASM_URL
+          );
+
+        if (cancelled) {
+          return;
+        }
+
+        landmarker =
+          await HandLandmarker.createFromOptions(
+            vision,
+            {
+              baseOptions: {
+                modelAssetPath:
+                  HAND_MODEL_URL,
+                delegate: "CPU",
+              },
+              runningMode: "VIDEO",
+              numHands: 2,
+              minHandDetectionConfidence: 0.5,
+              minHandPresenceConfidence: 0.5,
+              minTrackingConfidence: 0.5,
+            }
+          );
+
+        if (cancelled) {
+          landmarker.close();
+          landmarker = null;
+          return;
+        }
+
+        // arm / elbow monitoring needs the pose model (optional: hands go on without it)
+        try {
+          const { PoseLandmarker } = await import("@mediapipe/tasks-vision");
+          pose = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate: "CPU" },
+            runningMode: "VIDEO",
+            numPoses: 1,
+          });
+          if (cancelled) {
+            pose.close();
+            pose = null;
+          }
+        } catch (err) {
+          console.warn("Arm monitoring (pose) could not start:", err);
+          pose = null;
+        }
+
+        setHandStatus(
+          "Hand monitoring active"
+        );
+
+        timer = setInterval(
+          check,
+          200
+        );
+      } catch (err) {
+        // never stops the interview
+        console.warn(
+          "Hand monitoring could not start:",
+          err
+        );
+        setHandStatus(
+          "Hand monitoring unavailable"
+        );
+      }
+    }
+
+    startHandMonitoring();
+
+    return () => {
+      cancelled = true;
+      if (timer) {
+        clearInterval(timer);
+      }
+      try {
+        landmarker?.close();
+        pose?.close();
+      } catch {
+        /* ignore */
+      }
+      landmarker = null;
+      pose = null;
+    };
+  }, [
+    policy.hand,
+    cameraEnabled,
+  ]);
+
+  /*
+   * ============================================================
+   * ML EYE MOVEMENT (Random Forest, from ML_Eye_Movement_RF)
+   * ============================================================
+   * 1) 25 dots: the candidate looks at each one; 22 eye features + the dot's
+   *    X / Y (cm) are sent to the server, which trains the candidate's own
+   *    Random Forest classifier (9 directions) + regressor (X / Y cm).
+   * 2) live: the features of every frame go to the server once a second;
+   *    it predicts the direction + X / Y and runs the repeated reading
+   *    tracker. A MATCH (same spot again within 2 cm) = event + photo.
+   * Never stops the interview: any failure just switches this part off.
+   */
+  useEffect(() => {
+    const em = eyeMLRef.current;
+    if (!policy.eyeML || !cameraEnabled || !sessionId || !currentQuestion || em.phase !== "off") {
+      return undefined;
+    }
+    // v88: the run is NOT cancelled when the question changes (that left the screen stuck on
+    // "preparing your interview" and stopped the live frames after Q1); only when the page closes.
+    em.cancelled = false;
+    let timer = null;
+    let countdown = null;
+    const isCancelled = () => !!em.cancelled;
+    const run = async () => {
+      em.phase = "calibrating";
+      const samples = [];
+      try {
+        await eyeSleep(1500);
+        for (let i = 0; i < EYE_ML_DOTS.length && !isCancelled() && !em.skip; i += 1) {
+          const d = EYE_ML_DOTS[i];
+          setEyeCal({ ...d, i: i + 1, n: EYE_ML_DOTS.length });
+          await eyeSleep(900); // the eyes land on the dot
+          const x = (d.fx - 0.5) * EYE_ML_SCREEN.w;
+          const y = (d.fy - 0.5) * EYE_ML_SCREEN.h;
+          em.collect = (f) => samples.push({ f, x, y, target: i });
+          await eyeSleep(650);
+          em.collect = null;
+        }
+        if (isCancelled() || em.skip) {
+          setEyeCal(null);
+          em.phase = "failed";
+          em.why = em.skip ? "the candidate skipped the 25-dot eye calibration" : "the calibration was interrupted";
+          return;
+        }
+        if (samples.length < 40) {
+          setEyeCal(null);
+          em.phase = "failed";
+          em.why = `only ${samples.length} clear eye frames during the 25 dots (face / light / glasses?)`;
+          return;
+        }
+        // v88: at most 10 s on this screen (countdown), then the interview page opens on its own;
+        // the model keeps training in the background and switches on when it is ready.
+        let left = 10;
+        setEyeCal({ training: true, left });
+        countdown = setInterval(() => {
+          left -= 1;
+          if (left <= 0 || isCancelled() || em.calHidden) {
+            clearInterval(countdown);
+            countdown = null;
+            setEyeCal(null);
+          } else {
+            setEyeCal({ training: true, left });
+          }
+        }, 1000);
+        const res = await api.post(
+          `/hiring/sessions/${sessionId}/eye-ml/train`,
+          { samples, screen_w: EYE_ML_SCREEN.w, screen_h: EYE_ML_SCREEN.h },
+          { timeout: 90000 }
+        );
+        if (countdown) {
+          clearInterval(countdown);
+          countdown = null;
+        }
+        setEyeCal(null);
+        if (isCancelled() || !res.data?.enabled || !res.data?.ok) {
+          em.phase = "failed";
+          em.why = res.data?.reason || "the server could not train the model";
+          return;
+        }
+        em.phase = "live";
+        em.queue = [];
+        timer = em.timer = setInterval(async () => {
+          if (em.sending) return;
+          const done = completedRef.current || terminatedRef.current;
+          const frames = em.queue.splice(0, em.queue.length);
+          if (!frames.length && !done) return;
+          em.sending = true;
+          em.calls += 1;
+          try {
+            const r2 = await api.post(
+              `/hiring/sessions/${sessionId}/eye-ml/frames`,
+              { frames, summary: done || em.calls % 15 === 0 },
+              { timeout: 20000 }
+            );
+            if ((r2.data?.matches || []).length) {
+              captureEvidenceRef.current?.("reading_repeat");
+            }
+          } catch {
+            /* next time */
+          } finally {
+            em.sending = false;
+          }
+          if (done) {
+            clearInterval(timer);
+            em.phase = "done";
+          }
+        }, 1000);
+      } catch (err) {
+        if (countdown) {
+          clearInterval(countdown);
+          countdown = null;
+        }
+        setEyeCal(null);
+        em.phase = "failed";
+        em.why = `server not reachable for the eye model (${err?.response?.status || err?.message || "error"})`;
+      }
+    };
+    run();
+    return undefined; // stopped only when the page closes (effect below)
+  }, [policy.eyeML, cameraEnabled, sessionId, currentQuestion]);
+
+  useEffect(() => () => {
+    const em = eyeMLRef.current;
+    em.cancelled = true;
+    if (em.timer) clearInterval(em.timer);
+  }, []);
+
+  /*
+   * ============================================================
+   * OBJECT & PERSON CHECK (YOLOv8 on the server)
+   * ============================================================
+   * From the AI_CHEATING_DETECTION project. Every 2 s one camera
+   * picture goes to the server, which finds a phone, an extra
+   * person, a book / second laptop / second screen and saves the
+   * event + a photo with the boxes. Never stops the interview.
+   */
+  const [
+    objectStatus,
+    setObjectStatus,
+  ] = useState("Object check OFF");
+
+  useEffect(() => {
+    if (!policy.objects || !sessionId) {
+      setObjectStatus("Object check OFF");
+      return undefined;
+    }
+    if (!cameraEnabled) {
+      setObjectStatus("Waiting for camera...");
+      return undefined;
+    }
+    let cancelled = false;
+    let busy = false;
+    let off = false;
+    const canvas = document.createElement("canvas");
+    const tick = async () => {
+      const video = videoRef.current;
+      if (
+        cancelled || busy || off ||
+        completedRef.current || terminatedRef.current ||
+        !video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth
+      ) {
+        return;
+      }
+      busy = true;
+      try {
+        const w = Math.min(640, video.videoWidth);
+        const h = Math.round((video.videoHeight * w) / video.videoWidth);
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext("2d").drawImage(video, 0, 0, w, h);
+        const dbg = gazeTrackerRef.current?.debug || {};
+        const look = dbg.off ? (/down/i.test(dbg.reason || "") ? "down" : "away") : "forward";
+        const res = await api.post(
+          `/hiring/sessions/${sessionId}/object-check`,
+          {
+            image: canvas.toDataURL("image/jpeg", 0.7),
+            look,
+            question: gazeTrackerRef.current?.currentQuestion || null,
+          },
+          { timeout: 15000 },
+        );
+        const d = res.data || {};
+        if (cancelled) return;
+        if (!d.enabled) {
+          off = true; // the server has no YOLO package: stop asking
+          setObjectStatus("Object check not installed on the server");
+          return;
+        }
+        const names = (d.objects || []).map((o) => o.name).filter((n) => n !== "cell phone");
+        setObjectStatus(
+          d.alerts?.length
+            ? d.alerts.map((a) => a.message).join(" / ")
+            : d.phones
+            ? "Phone in view"
+            : d.persons > 1
+            ? `${d.persons} persons in view`
+            : names.length
+            ? `Seen: ${[...new Set(names)].join(", ")}`
+            : "Clear"
+        );
+      } catch {
+        // network / server busy: try again next time
+      } finally {
+        busy = false;
+      }
+    };
+    setObjectStatus("Object check active");
+    const timer = setInterval(tick, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [policy.objects, cameraEnabled, sessionId]);
+
+  /*
+   * ============================================================
    * PHONE DETECTION
    * ============================================================
    *
@@ -6842,10 +7478,73 @@ export default function InterviewSession() {
           },
         ]
       : []),
+    ...(policy.objects
+      ? [
+          {
+            label: "Objects",
+            value: objectStatus,
+            good: objectStatus === "Clear" || objectStatus === "Object check active",
+            bad: /Phone|persons|Extra|Book|laptop|screen/i.test(objectStatus),
+          },
+        ]
+      : []),
+    ...(policy.hand
+      ? [
+          {
+            label: "Hands",
+            value: handStatus,
+            good: handStatus === "Hand monitoring active" || /still|No hands/.test(handStatus),
+            bad: handStatus === "Hand near face" || handStatus === "Arm / elbow moving",
+          },
+        ]
+      : []),
   ];
 
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-navy-900 font-sans lg:h-screen lg:overflow-hidden">
+      {/* ML EYE MOVEMENT CALIBRATION: look at each dot (about 35 s) */}
+      {eyeCal && (
+        <div className="fixed inset-0 z-[60] bg-slate-950">
+          {eyeCal.training ? (
+            <div className="absolute inset-0 flex items-center justify-center text-white text-lg font-semibold">
+              <div className="text-center">
+                <div>Eye calibration done - your interview starts in {eyeCal.left ?? 10}...</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    eyeMLRef.current.calHidden = true;
+                    setEyeCal(null);
+                  }}
+                  className="mt-4 rounded-md border border-white/30 px-3 py-1 text-sm font-normal text-white/80 hover:text-white"
+                >
+                  Start now
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="absolute left-1/2 top-4 -translate-x-1/2 text-center text-white/80 text-sm">
+                Eye calibration {eyeCal.i} / {eyeCal.n}: keep your head still and look at the white dot.
+                <button
+                  type="button"
+                  onClick={() => {
+                    eyeMLRef.current.skip = true;
+                    setEyeCal(null);
+                  }}
+                  className="ml-3 rounded-md border border-white/30 px-2 py-0.5 text-xs text-white/70 hover:text-white"
+                >
+                  Skip
+                </button>
+              </div>
+              <div
+                className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_18px_6px_rgba(255,255,255,0.55)]"
+                style={{ left: `${eyeCal.fx * 100}%`, top: `${eyeCal.fy * 100}%` }}
+              />
+            </>
+          )}
+        </div>
+      )}
+
       {/* CAMERA REQUIRED (only when the interviewer turned monitoring on) */}
       {policy.loaded && policy.enabled && !cameraEnabled && (
         <div className="fixed inset-0 z-50 bg-navy-950/60 backdrop-blur-sm flex items-center justify-center p-6">

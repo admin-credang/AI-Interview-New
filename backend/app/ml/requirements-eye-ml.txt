@@ -1,0 +1,4 @@
+# ML eye movement detection (Random Forest, ML_Eye_Movement_RF port) - server side
+# pip install -r app/ml/requirements-eye-ml.txt
+scikit-learn>=1.3
+numpy>=1.24

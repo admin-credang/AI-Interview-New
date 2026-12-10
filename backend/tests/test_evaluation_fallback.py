@@ -60,6 +60,12 @@ class TranscriptionQuota(unittest.TestCase):
                     "audio/webm",
                 )
         self.assertEqual(tw.call_count, 1)
+        # the next answers skip OpenAI for a while (no waiting)
+        with mock.patch.object(ts, "_transcribe_with") as tw2:
+            with self.assertRaises(RuntimeError):
+                ts._best_transcript("y.webm")
+        self.assertEqual(tw2.call_count, 0)
+        ts._ACCOUNT_DOWN_UNTIL = 0.0
 
 
 if __name__ == "__main__":

@@ -498,6 +498,8 @@ async def upload_report(
     row.report_filename = (pdf.filename or "Interview_Report.pdf")[:255]
     row.final_status = str(status.get("level") or "")[:60] or None
     row.report_at = datetime.now(timezone.utc)
+    # a hand monitoring section that arrived before this report: add it now
+    _attach_pending_hand(row, user)
     db.commit()
     return {"saved": True, "final_status": row.final_status}
 
@@ -510,6 +512,151 @@ def download_report(interview_id: UUID, db: Session = Depends(get_db), user: Use
     name = (row.report_filename or "Interview_Report.pdf").replace('"', "")
     return Response(content=row.report_pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# ------------------------------------------------------------------ hand monitoring report
+#
+# The Live Guard page follows the candidate's hands on the shared meeting
+# video (handGuard.js). When the interview ends it sends the summary and a
+# few proof photos here: we build a "Hand, finger and arm monitoring" PDF
+# section, return it for download and add it to the end of the interview's
+# saved Live Guard report. When the tool's report is not saved yet, the
+# section waits (30 min) and is added as soon as the report arrives.
+
+HAND_PENDING_MINUTES = 30
+_HAND_PENDING: dict = {}  # user id -> {"pdf", "summary", "at"}
+_HAND_LOCK = threading.Lock()
+
+
+class HandPhoto(BaseModel):
+    type: str = Field(..., max_length=40)
+    t: int = Field(0, ge=0, le=86_400)
+    image: str = Field(..., max_length=400_000)
+
+
+class HandReportRequest(BaseModel):
+    summary: dict
+    photos: list[HandPhoto] = Field(default_factory=list, max_length=12)
+    title: str | None = Field(None, max_length=120)
+    attach: bool = True
+
+
+def _merge_hand(row: LiveGuardInterview, pdf: bytes, summary: dict) -> None:
+    from .hand_report import append_pdf, hand_level
+
+    level, why = hand_level(summary)
+    report = dict(row.report_json or {})
+    report["hand_monitoring"] = {**summary, "level": level, "why": why}
+    row.report_json = report
+    merged = append_pdf(row.report_pdf, pdf) if row.report_pdf else None
+    if merged:
+        row.report_pdf = merged
+
+
+def _attach_pending_hand(row: LiveGuardInterview, user: User) -> None:
+    with _HAND_LOCK:
+        item = _HAND_PENDING.pop(str(user.id), None)
+    if not item:
+        return
+    if datetime.now(timezone.utc) - item["at"] > timedelta(minutes=HAND_PENDING_MINUTES):
+        return
+    try:
+        _merge_hand(row, item["pdf"], item["summary"])
+    except Exception:  # never break the report upload
+        pass
+
+
+@router.post("/hand-report")
+def hand_report(payload: HandReportRequest, db: Session = Depends(get_db), user: User = Depends(_hiring_user)):
+    """Hand, finger and arm monitoring section -> PDF download, and added to
+    the interview's saved Live Guard report (now or when it is saved)."""
+    from .hand_report import build_hand_report_pdf
+
+    photos = [p.model_dump() for p in payload.photos]
+    pdf = build_hand_report_pdf(payload.summary, photos, payload.title)
+    attached_to = ""
+    if payload.attach:
+        since = datetime.now(timezone.utc) - timedelta(minutes=HAND_PENDING_MINUTES)
+        row = (
+            db.query(LiveGuardInterview)
+            .filter(LiveGuardInterview.created_by == user.id,
+                    LiveGuardInterview.report_pdf.isnot(None),
+                    LiveGuardInterview.report_at >= since)
+            .order_by(LiveGuardInterview.report_at.desc())
+            .first()
+        )
+        if row is not None:
+            _merge_hand(row, pdf, payload.summary)
+            db.commit()
+            attached_to = row.candidate_name or "the interview"
+        else:
+            with _HAND_LOCK:
+                _HAND_PENDING[str(user.id)] = {
+                    "pdf": pdf, "summary": payload.summary, "at": datetime.now(timezone.utc)}
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="Hand_Monitoring_Report.pdf"',
+            "X-Attached-To": attached_to[:80].encode("ascii", "ignore").decode(),
+            "Access-Control-Expose-Headers": "X-Attached-To",
+        },
+    )
+
+
+class ObjectCheckRequest(BaseModel):
+    image: str = Field(..., min_length=100, max_length=400_000)
+    look: str | None = Field("forward", max_length=20)
+    run: str = Field("live", max_length=40)
+    count_persons: bool = True
+
+
+@router.post("/object-check")
+def object_check(payload: ObjectCheckRequest, user: User = Depends(_hiring_user)):
+    """YOLOv8 object & person check (AI_CHEATING_DETECTION) on the candidate's
+    picture from the meeting. Alerts come back with a photo (boxes drawn)."""
+    from app.services import object_detection
+
+    if not payload.image.startswith("data:image/"):
+        raise HTTPException(status_code=422, detail="Image expected")
+    try:
+        return object_detection.check_picture(
+            f"lg:{user.id}:{payload.run}", payload.image, payload.look or "forward", payload.count_persons)
+    except Exception as exc:  # never break the guard
+        return {"enabled": False, "reason": f"check failed: {exc}", "alerts": []}
+
+
+class EyeMLTrain(BaseModel):
+    run: str = Field("live", max_length=40)
+    samples: list[dict] = Field(..., max_length=4000)
+    screen_w: float | None = None
+    screen_h: float | None = None
+
+
+class EyeMLFrames(BaseModel):
+    run: str = Field("live", max_length=40)
+    frames: list[dict] = Field(default_factory=list, max_length=600)
+    summary: bool = False
+
+
+@router.post("/eye-ml/train")
+def eye_ml_train(payload: EyeMLTrain, user: User = Depends(_hiring_user)):
+    """ML eye movement (Random Forest) for the candidate in the meeting: trained
+    from the console's 9-number gaze calibration."""
+    from app.services import eye_ml
+    try:
+        return eye_ml.train(f"lg:{user.id}:{payload.run}", payload.samples, payload.screen_w, payload.screen_h)
+    except Exception as exc:
+        return {"enabled": False, "reason": f"training failed: {exc}"}
+
+
+@router.post("/eye-ml/frames")
+def eye_ml_frames(payload: EyeMLFrames, user: User = Depends(_hiring_user)):
+    from app.services import eye_ml
+    try:
+        return eye_ml.frames(f"lg:{user.id}:{payload.run}", payload.frames, want_summary=payload.summary)
+    except Exception as exc:
+        return {"enabled": False, "reason": f"prediction failed: {exc}", "matches": []}
 
 
 # ------------------------------------------------------------------ candidate (no login)

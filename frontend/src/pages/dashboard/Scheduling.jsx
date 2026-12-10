@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import api from "../../services/api";
-import { confirmUiAction, playUiSound } from "../../services/uiSounds";
 import AddCandidateForm from "../../components/dashboard/controls/AddCandidateForm";
 import { useDashboard } from "../../context/DashboardContext";
 import { IconCalendar, IconMail, IconPlus } from "../../components/dashboard/icons";
@@ -191,7 +190,6 @@ export default function Scheduling() {
       });
       setInvitations(inv.interview_id, res.data.invitations);
       setNotice({ msg: `Invitation sent again to ${inv.name || inv.email}.`, err: "" });
-      playUiSound("success-tap");
     } catch (err) {
       setNotice({ msg: "", err: err?.response?.data?.detail || "Could not resend the invitation." });
     } finally {
@@ -200,7 +198,7 @@ export default function Scheduling() {
   };
 
   const cancel = async (inv) => {
-    const ok = confirmUiAction(
+    const ok = window.confirm(
       `Cancel the invitation for ${inv.name || inv.email}?\n\nTheir Interview ID (${inv.code || "old invite"}) will stop working.`
     );
     if (!ok) return;
@@ -212,7 +210,6 @@ export default function Scheduling() {
       });
       setInvitations(inv.interview_id, res.data.invitations);
       setNotice({ msg: `Invitation for ${inv.name || inv.email} was cancelled.`, err: "" });
-      playUiSound("delete");
     } catch (err) {
       setNotice({ msg: "", err: err?.response?.data?.detail || "Could not cancel the invitation." });
     } finally {
@@ -352,10 +349,10 @@ export default function Scheduling() {
                       )}
                       {waiting && (
                         <>
-                          <button data-plain data-ui-sound="success" disabled={isBusy} onClick={() => resend(inv)} className="ui-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">
+                          <button data-plain disabled={isBusy} onClick={() => resend(inv)} className="ui-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">
                             Resend
                           </button>
-                          <button data-plain data-ui-sound="delete-success" disabled={isBusy} onClick={() => cancel(inv)} className="rounded-xl border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-600 transition hover:bg-rose-50 disabled:opacity-50">
+                          <button data-plain disabled={isBusy} onClick={() => cancel(inv)} className="rounded-xl border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-600 transition hover:bg-rose-50 disabled:opacity-50">
                             Cancel
                           </button>
                         </>

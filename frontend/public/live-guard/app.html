@@ -59,17 +59,44 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
     <label><span class="muted">Who is who (interviewer / candidate)</span><select id="roleMode"><option value="headset" selected>I use headphones (microphone hears only me)</option><option value="auto">Laptop speakers (auto-detect echo)</option></select></label>
   </div>
   <p class="muted" style="margin:6px 0 0">Tip: choose the language the CANDIDATE really speaks. Tamil answer = Tamil (India); English answer = English (India). Wrong language gives garbage words (e.g. "beta science"). Use headphones, speak in full sentences, and keep the candidate near the mic.</p>
-  <div class="grid two" style="margin-top:10px">
+  <div class="grid two" style="margin-top:10px;display:none" id="paidAiBox">
     <label><span class="muted">Optional AI key (not needed if the site already has ANTHROPIC_API_KEY set in Netlify)</span><input id="apiKey" type="password" placeholder="sk-ant-… (leave empty for offline scoring)" autocomplete="off"></label>
     <label><span class="muted">AI model</span><input id="apiModel" value="claude-haiku-5-5"></label>
   </div>
-  <p class="muted" style="margin:6px 0 0">Without a key, scores are an offline estimate. With a key, the questions and answers (text only) are sent to the AI provider once, when you click End. The key stays in this page and is never saved.</p>
+  <p class="muted" style="margin:6px 0 0;display:none">Without a key, scores are an offline estimate. With a key, the questions and answers (text only) are sent to the AI provider once, when you click End. The key stays in this page and is never saved.</p>
   <label class="notice" style="display:block;cursor:pointer"><input id="consentConfirmed" type="checkbox" style="width:auto;margin-right:8px"> I confirm that the candidate has been informed about camera/audio analysis, transcription, optional screen sharing, the snapshot of the candidate and of their ID document, and report generation, and has agreed to proceed.</label>
 </section>
 
 <div style="margin:12px 0">
   <button id="share">1. Share meeting WINDOW / TAB (candidate video)</button> <button id="shareAudio">1b. Share SYSTEM AUDIO (candidate voice)</button> <span class="muted">(you can click again any time to re-share)</span>
 </div>
+<section class="box" id="ssCard">
+  <h2>Candidate screen share</h2>
+  <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+    <label>Ask the candidate to share their screen
+      <select id="ssMode"><option value="off">Off</option><option value="ask" selected>Ask - follow it when shared</option><option value="required">Required - alert if not shared</option></select></label>
+    <label>Meeting app
+      <select id="ssPlatform"><option value="meet">Google Meet</option><option value="zoom">Zoom</option><option value="teams">Microsoft Teams</option></select></label>
+    <span id="ssStatus" class="pill">Off</span>
+  </div>
+  <div id="ssFaceWarn" class="notice" style="display:none;margin-top:8px;border:2px solid #dc2626;background:#fef2f2;color:#991b1b;font-weight:600"></div>
+  <div class="grid two" style="margin-top:8px;align-items:start">
+    <div>
+      <span class="muted">1. Copy this message and paste it in the meeting chat:</span>
+      <textarea id="ssMsg" readonly rows="5" style="width:100%;margin-top:4px;font-size:12px"></textarea>
+      <button id="ssCopy" type="button">Copy message for the candidate</button>
+      <p class="muted" id="ssTip" style="margin:6px 0 0"></p>
+      <p class="notice" id="ssSetup" style="margin:6px 0 0;font-size:12px"></p>
+    </div>
+    <div>
+      <span class="muted">2. Candidate's screen (found automatically in the meeting picture):</span>
+      <canvas id="ssThumb" width="320" height="180" style="display:block;width:100%;max-width:320px;margin-top:4px;border-radius:8px;background:#1f2430"></canvas>
+      <button id="ssDraw" class="secondary" type="button">Not found? Draw the box myself</button>
+      <button id="ssAuto" class="secondary" type="button">Back to automatic</button>
+      <p class="muted" style="margin:6px 0 0">Ask for the ENTIRE screen (not one window). Keep the candidate's camera visible next to their screen in your meeting layout. Shown in the report: how long it was shared, when it stopped, big changes (window / app switch) per question, and a photo every 30 s.</p>
+    </div>
+  </div>
+</section>
 <section hidden style="display:none" class="box" id="advancedChecks">
   <h2>Advanced optional monitoring</h2>
   <p class="muted">These checks are optional. Start the interview first. They provide review signals, not proof of misconduct.</p>
@@ -131,6 +158,7 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
   </div>
 </section>
 
+<section class="box" id="smBox"><h2>Live screen map (eye movement)</h2><p class="muted" style="margin:0 0 8px">Where the candidate is looking on their screen right now: the zone lights up in its colour, white/red dot = gaze point. <b>Random Forest</b> after calibration 3 (9 numbers), otherwise an estimate.</p><canvas id="smCanvas" width="300" height="208" style="max-width:100%;border-radius:8px;background:#fff"></canvas></section>
 <section class="box"><h2>Proctor monitoring flags</h2><div id="fusion" class="notice" style="margin:0 0 10px">Behaviour fusion: waiting for Start</div><div id="counts"></div><div id="log"></div></section>
 <p class="muted">This page does not need the Chrome extension. It does need Chrome / Edge with audio-track speech recognition support and permission to share the meeting tab's audio. If tab audio is unavailable, candidate answers cannot be transcribed automatically.</p>
 <footer>Live Interview Guard · For interviewer review only · Webcam indicators are not proof of misconduct.</footer>
@@ -139,19 +167,21 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <script src="vendor/jspdf.plugin.autotable.min.js?v=29"></script>
 <script src="knowledge.js?v=64"></script>
 <script src="speechFix.js?v=66"></script>
-<script src="analysis.js?v=64b"></script>
+<script src="analysis.js?v=71"></script>
 <script src="challengeCore.js?v=30"></script>
-<script src="voiceGuard.js?v=31"></script>
-<script src="whisper.js?v=52"></script>
+<script src="voiceGuard.js?v=78"></script>
+<script src="whisper.js?v=83"></script>
 <script src="behaviourFusion.js?v=31"></script>
-<script src="report.js?v=64"></script>
+<script src="report.js?v=87"></script>
 <script src="reviewPolicy.js?v=311"></script>
 <script src="candidateLevel.js?v=47"></script>
 <script src="idCheck.js?v=47"></script>
 <script src="insights.js?v=54"></script>
 <script src="aiAnswer.js?v=68"></script>
-<script src="riskModel.js?v=67"></script>
-<script src="app.js?v=68"></script>
+<script src="riskModel.js?v=84"></script>
+<script src="screenShare.js?v=74"></script>
+<script src="readingPattern.js?v=87"></script>
+<script src="app.js?v=87"></script>
 <script>/* v55: Chrome autofill sometimes puts your own e-mail into the Role box - clear it */(function(){var r=document.getElementById("crole");if(!r)return;var fix=function(){if(/@/.test(r.value)){r.value="";}};[0,300,1000,2500].forEach(function(t){setTimeout(fix,t)});r.addEventListener("change",fix);r.addEventListener("blur",fix);})();</script>
 <script src="platform.js?v=1"></script>
 </body></html>

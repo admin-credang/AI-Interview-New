@@ -1,5 +1,7 @@
 """Build the candidate interview report PDF (interviewer copy)."""
 
+from app.services.reading_pattern_report import reading_pattern_story, summary_line as rp_summary_line
+from app.services.eye_ml_report import eye_ml_story, summary_line as eml_summary_line
 from collections import Counter
 from datetime import datetime
 from io import BytesIO
@@ -74,6 +76,12 @@ EVENT_LABELS = {
     "virtual_camera": "Virtual camera app used",
     "answer_pasted": "Text pasted into the answer box",
     "typing_sounds": "Keyboard-like typing sounds while answering",
+    "hand_near_face": "Hand held at the face (mouth / ear)",
+    "repeated_hand_movement": "Repeated back-and-forth hand movement (phone / typing?)",
+    "hands_below_frame": "Hands went down out of the picture again and again",
+    "object_detected": "Book / notes, a second laptop or a second screen seen by the camera (YOLO)",
+    "arm_movement": "Arm / elbow / shoulder moved while the hand was out of view",
+    "reading_repeat": "Looked at the SAME spot of the screen again and again (repeated reading pattern MATCH)",
     "looking_off": "Looked away for 4+ s while answering (phone / notes?)",
     "reading": "Reading-like eye movement while answering",
 }
@@ -424,6 +432,8 @@ def collect_report_data(db: Session, session_id) -> dict:
         "qa": qa,
         "events": events,
         "gaze": gaze,
+        "reading_pattern": (liveness or {}).get("reading_pattern"),
+        "eye_ml": (liveness or {}).get("eye_ml"),
         "terminated_reason": review.termination_reason if review else None,
         "decision": decision,
         "canonical": canonical,
@@ -1076,7 +1086,8 @@ def _evidence_story(items, st: dict, started_at=None) -> list:
         Paragraph(
             "Taken automatically while the candidate answered: phone in view, "
             "looking down / away for a long time, reading-like eye movement, "
-            "extra person. Time = minutes:seconds from the start.",
+            "extra person, hand at the face, repeated hand movement, hands going below the camera. "
+            "Time = minutes:seconds from the start.",
             st["small"],
         ),
         table,
@@ -1324,6 +1335,19 @@ def _monitoring_lines(data: dict) -> list:
     return lines or ["No monitoring events were recorded."]
 
 
+
+def _eye_movement_data(data: dict) -> dict | None:
+    """The trained Random Forest summary, else the browser's estimated-gaze tracker (same shape)."""
+    ml = data.get("eye_ml") or {}
+    if ml.get("trained"):
+        return ml
+    rp = data.get("reading_pattern") or {}
+    if rp.get("frames"):
+        rp = dict(rp)
+        rp["why"] = rp.get("why") or ml.get("why") or ""
+        return rp
+    return None
+
 def build_report_pdf(data: dict) -> bytes:
     """Candidate Interview Report - the interviewer PDF."""
 
@@ -1492,12 +1516,20 @@ def build_report_pdf(data: dict) -> bytes:
     )
     story += [
         Paragraph("Monitoring summary (face / eye detection)", st["h2"]),
-        bullets(sections.monitoring_lines(integrity, _monitoring_lines(data))),
+        bullets(sections.monitoring_lines(integrity, _monitoring_lines(data))
+                + [x for x in [eml_summary_line(_eye_movement_data(data)) or rp_summary_line(data.get("reading_pattern"))] if x]),
     ]
     if integrity:
         story += sections.answer_check_story(data, st)
         story += sections.pattern_story(integrity, st)
         story += sections.timeline_story(integrity, st)
+        # v86: ONE "Eye Movement Detection" section: the Random Forest when it ran, else the same report
+        # from the estimated gaze (older interviews keep their old reading-pattern section)
+        eml = _eye_movement_data(data)
+        if eml:
+            story += eye_ml_story(eml, st)
+        else:
+            story += reading_pattern_story(data.get("reading_pattern"), st, data.get("started_at"))
         story += _evidence_story(data.get("evidence"), st, data.get("started_at"))
     else:
         story += _evidence_story(data.get("evidence"), st)

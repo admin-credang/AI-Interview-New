@@ -125,6 +125,9 @@ def test_non_answer_guard_does_not_save_or_advance_answer(
             + ", ".join(sorted(kwargs))
         )
 
+    # this test covers the full (synchronous) evaluation path; the
+    # fast path is covered in test_fast_answer_flow.py
+    monkeypatch.setattr(answer_service, "FAST_NEXT_QUESTION_ENABLED", False)
     monkeypatch.setattr(answer_service, "evaluate_answer", evaluate_answer)
     monkeypatch.setattr(
         answer_service,

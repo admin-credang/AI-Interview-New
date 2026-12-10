@@ -665,6 +665,16 @@ class MonitoringEventRequest(BaseModel):
         "virtual_camera",
         "answer_pasted",
         "typing_sounds",
+        # hand movement monitoring
+        "hand_near_face",
+        "repeated_hand_movement",
+        "hands_below_frame",
+        # YOLO object & person check
+        "object_detected",
+        # arm / elbow / shoulder movement (pose, same engine as the Live Guard)
+        "arm_movement",
+        # repeated reading pattern: looked at the SAME spot of the screen again
+        "reading_repeat",
     ]
     detail: str | None = Field(None, max_length=200)
 
@@ -3229,6 +3239,22 @@ class VoiceStatsRequest(BaseModel):
     typing_bursts: int = Field(0, ge=0, le=10_000)
 
 
+class HandStatsRequest(BaseModel):
+    # running totals from the hand movement monitor (browser)
+    observed_ms: int = Field(0, ge=0, le=14_400_000)
+    hand_ms: int = Field(0, ge=0, le=14_400_000)
+    two_hands_ms: int = Field(0, ge=0, le=14_400_000)
+    moving_ms: int = Field(0, ge=0, le=14_400_000)
+    still_ms: int = Field(0, ge=0, le=14_400_000)
+    near_face_ms: int = Field(0, ge=0, le=14_400_000)
+    fast_moves: int = Field(0, ge=0, le=1_000_000)
+    near_face: int = Field(0, ge=0, le=10_000)
+    repeated: int = Field(0, ge=0, le=10_000)
+    below_frame: int = Field(0, ge=0, le=10_000)
+    exits_bottom: int = Field(0, ge=0, le=100_000)
+    moves: dict[str, int] | None = None
+
+
 class LivenessRequest(BaseModel):
     # running totals for the whole interview
     observed_ms: int = Field(..., ge=0, le=14_400_000)
@@ -3250,6 +3276,10 @@ class LivenessRequest(BaseModel):
     # lips moving while no voice is heard (miming)
     mouthing_ms: int = Field(0, ge=0, le=14_400_000)
     recording_face_ms: int = Field(0, ge=0, le=14_400_000)
+    # hand movement monitoring totals
+    hands: HandStatsRequest | None = None
+    # repeated reading pattern (centre -> zone -> centre looks compared, see readingPattern.js)
+    reading_pattern: dict | None = None
 
 
 @router.post("/sessions/{session_id}/liveness")
@@ -3303,6 +3333,31 @@ def liveness_summary(
     if voice:
         merged["voice"] = voice
 
+    # hand totals: keep the longest measurement
+    old_hands = dict(old.get("hands") or {})
+    new_hands = entry.get("hands") or {}
+    if (new_hands.get("observed_ms") or 0) >= (old_hands.get("observed_ms") or 0):
+        hands = new_hands or old_hands
+    else:
+        hands = old_hands
+    if hands:
+        merged["hands"] = hands
+    else:
+        merged.pop("hands", None)
+
+    # reading pattern: keep the one with more recorded looks (the browser sends running totals)
+    old_rp = old.get("reading_pattern") or {}
+    new_rp = entry.get("reading_pattern") or {}
+    rp = new_rp if len(new_rp.get("occurrences") or []) >= len(old_rp.get("occurrences") or []) else old_rp
+    if rp:
+        merged["reading_pattern"] = rp
+    else:
+        merged.pop("reading_pattern", None)
+
+    # ML eye movement summary is written by /eye-ml/frames, never by the browser totals
+    if old.get("eye_ml"):
+        merged["eye_ml"] = old["eye_ml"]
+
 
     review.liveness = merged
 
@@ -3328,6 +3383,12 @@ class EvidenceRequest(BaseModel):
         "repeated_looking_down",
         "looking_off",
         "reading",
+        "hand_near_face",
+        "repeated_hand_movement",
+        "hands_below_frame",
+        "object_detected",
+        "arm_movement",
+        "reading_repeat",
     ]
     image: str = Field(..., min_length=100, max_length=MAX_EVIDENCE_IMAGE)
     question: int | None = Field(None, ge=0, le=500)
@@ -3367,6 +3428,138 @@ def save_evidence(
     db.commit()
 
     return {"success": True, "stored": True}
+
+
+# =========================================================
+# CANDIDATE BROWSER -> OBJECT & PERSON CHECK (YOLOv8, from AI_CHEATING_DETECTION)
+# One camera picture every ~2 s. The server finds a phone, an extra person,
+# a book / second laptop / second screen and saves the event + a photo with
+# the boxes drawn. Needs requirements-object-detection.txt; without it the
+# answer is {"enabled": false} and the interview goes on.
+# =========================================================
+
+class ObjectCheckRequest(BaseModel):
+    image: str = Field(..., min_length=100, max_length=400_000)
+    look: str | None = Field("forward", max_length=20)
+    question: int | None = Field(None, ge=0, le=500)
+
+
+# =========================================================
+# CANDIDATE BROWSER -> ML EYE MOVEMENT (Random Forest, ML_Eye_Movement_RF)
+# 1) dot calibration -> /eye-ml/train (22 features + the dot's X / Y cm)
+# 2) live frames in batches -> /eye-ml/frames: direction + X / Y cm per frame,
+#    repeated reading tracker; a MATCH is saved as a "reading_repeat" event
+# 3) the summary for the report is kept in review.liveness["eye_ml"]
+# =========================================================
+
+class EyeMLTrainRequest(BaseModel):
+    samples: list[dict] = Field(..., max_length=4000)
+    screen_w: float | None = Field(None, ge=10, le=80)
+    screen_h: float | None = Field(None, ge=6, le=60)
+
+
+class EyeMLFramesRequest(BaseModel):
+    frames: list[dict] = Field(default_factory=list, max_length=400)
+    summary: bool = False
+
+
+@router.post("/sessions/{session_id}/eye-ml/train")
+def eye_ml_train(
+    session_id: UUID,
+    body: EyeMLTrainRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import eye_ml
+
+    session = _own_session(db, current_user, session_id)
+    try:
+        return eye_ml.train(f"ai:{session.id}", body.samples, body.screen_w, body.screen_h)
+    except Exception as exc:  # never break the interview
+        return {"enabled": False, "reason": f"training failed: {exc}"}
+
+
+@router.post("/sessions/{session_id}/eye-ml/frames")
+def eye_ml_frames(
+    session_id: UUID,
+    body: EyeMLFramesRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import eye_ml
+
+    session = _own_session(db, current_user, session_id)
+    try:
+        res = eye_ml.frames(f"ai:{session.id}", body.frames, want_summary=body.summary)
+    except Exception as exc:
+        return {"enabled": False, "reason": f"prediction failed: {exc}", "matches": []}
+
+    matches = res.get("matches") or []
+    if matches or res.get("summary"):
+        review = _get_or_create_review(db, session.id)
+        if matches:
+            events = list(review.proctoring_events or [])
+            now = datetime.now(timezone.utc).isoformat()
+            for c in matches:
+                if len(events) < 200:
+                    s2 = c.get("second") or {}
+                    events.append({"type": "reading_repeat", "at": now, "detail": (
+                        f"ML (Random Forest): {c['zone']} again at {s2.get('x_cm')}, {s2.get('y_cm')} cm "
+                        f"(dX {c['dx_cm']}, dY {c['dy_cm']}, dDist {c['distance_difference_cm']} cm, gap {c['gap_s']} s)")[:200]})
+            review.proctoring_events = events
+        if res.get("summary"):
+            live = dict(review.liveness or {})
+            live["eye_ml"] = res["summary"]
+            review.liveness = live
+        db.commit()
+    res.pop("summary", None)
+    res["matches"] = [{"zone": c["zone"], "gap_s": c["gap_s"]} for c in matches]
+    return res
+
+
+@router.post("/sessions/{session_id}/object-check")
+def object_check(
+    session_id: UUID,
+    body: ObjectCheckRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import object_detection
+
+    session = _own_session(db, current_user, session_id)
+
+    if not body.image.startswith("data:image/"):
+        raise HTTPException(status_code=422, detail="Image expected")
+
+    try:
+        result = object_detection.check_picture(f"ai:{session.id}", body.image, body.look or "forward")
+    except Exception as exc:  # never break the interview
+        return {"enabled": False, "reason": f"check failed: {exc}", "alerts": []}
+
+    alerts = result.get("alerts") or []
+    if alerts:
+        review = _get_or_create_review(db, session.id)
+        events = list(review.proctoring_events or [])
+        evidence = list(review.evidence or [])
+        now = datetime.now(timezone.utc).isoformat()
+        for a in alerts:
+            if len(events) < 200:
+                events.append({"type": a["type"], "detail": f"YOLO: {a['message']} ({a['conf']:.2f})"[:200], "at": now})
+            image = a.get("image") or ""
+            if image and len(evidence) < MAX_EVIDENCE and len(image) <= MAX_EVIDENCE_IMAGE:
+                evidence.append({"type": a["type"], "question": body.question, "at": now, "image": image, "source": "yolo"})
+        review.proctoring_events = events
+        review.evidence = evidence
+        db.commit()
+
+    return {
+        "enabled": result.get("enabled", False),
+        "reason": result.get("reason", ""),
+        "persons": result.get("persons", 0),
+        "phones": result.get("phones", 0),
+        "objects": result.get("objects", []),
+        "alerts": [{"type": a["type"], "level": a["level"], "message": a["message"]} for a in alerts],
+    }
 
 
 # =========================================================

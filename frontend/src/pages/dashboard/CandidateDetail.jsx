@@ -3,7 +3,6 @@ import { useLocation, useNavigate, useParams } from "react-router-dom";
 
 import api from "../../services/api";
 import { takePrefetchedCandidate } from "../../services/prefetch";
-import { confirmUiAction, playUiSound } from "../../services/uiSounds";
 import {
   DecisionBadge,
   SkillBar,
@@ -88,7 +87,7 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
   const decide = async (decision) => {
     if (
       decision === "rejected" &&
-      !confirmUiAction("Reject this candidate? They will receive a rejection email.")
+      !window.confirm("Reject this candidate? They will receive a rejection email.")
     ) {
       return;
     }
@@ -111,7 +110,6 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
           ? "Saved. The candidate was already emailed for this decision."
           : "Saved."
       );
-      playUiSound("success-tap");
 
       await load();
       reloadHiring?.();
@@ -548,7 +546,6 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
 
             <div className="grid grid-cols-1 gap-3">
               <button
-                data-ui-sound="success"
                 disabled={Boolean(busy)}
                 onClick={() => decide("selected")}
  className="py-3 rounded-xl font-semibold text-white bg-emerald-600 hover:bg-emerald-700 shadow-sm shadow-emerald-600/20 transition disabled:opacity-50"
@@ -556,7 +553,6 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
                 {busy === "selected" ? "Saving..." : "Select candidate"}
               </button>
               <button
-                data-ui-sound="success"
                 disabled={Boolean(busy)}
                 onClick={() => decide("on_hold")}
                 className="py-3 rounded-xl font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 transition disabled:opacity-50"
@@ -564,7 +560,6 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
                 {busy === "on_hold" ? "Saving..." : "Put on hold"}
               </button>
               <button
-                data-ui-sound="success"
                 disabled={Boolean(busy)}
                 onClick={() => decide("rejected")}
                 className="py-3 rounded-xl font-semibold text-rose-700 bg-white border border-rose-200 hover:bg-rose-50 transition disabled:opacity-50"

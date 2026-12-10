@@ -1,13 +1,7 @@
-"""Speech-to-text for interview answers (server side).
-
-The browser's built-in speech recognition drops words, stops after short
-silences and mishears technical terms. Instead the browser records the
-whole answer as audio and this service transcribes the complete
-recording, word for word.
-"""
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -16,16 +10,29 @@ from app.services.transcript_normalizer import normalize_transcript
 
 logger = logging.getLogger(__name__)
 
-MAX_AUDIO_BYTES = 24 * 1024 * 1024  # OpenAI limit is 25 MB
+MAX_AUDIO_BYTES = 24 * 1024 * 1024
 MIN_AUDIO_BYTES = 1200
 
-# gpt-4o-mini-transcribe is the fastest accurate model; set
-# OPENAI_TRANSCRIBE_MODEL=gpt-4o-transcribe for the larger one.
-PRIMARY_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+PRIMARY_MODEL = os.getenv(
+    "OPENAI_TRANSCRIBE_MODEL",
+    "gpt-4o-mini-transcribe",
+)
 FALLBACK_MODEL = "whisper-1"
 
-# Shown to the model as "what the speaker said before". It biases the
-# spelling of technical words and keeps filler words / every word.
+# ---------------------------------------------------------------------------
+# SPEED: the whole answer transcription must finish inside this budget
+# (seconds). The browser waits about the same time and then uses its own
+# live transcript, so the interview never hangs on "Transcribing...".
+# Override with STT_TOTAL_BUDGET_SECONDS in .env (e.g. 3 or 5).
+# ---------------------------------------------------------------------------
+STT_TOTAL_BUDGET_S = float(os.getenv("STT_TOTAL_BUDGET_SECONDS", "4.5"))
+# a fallback model is only tried when at least this much time is left
+STT_MIN_ATTEMPT_S = float(os.getenv("STT_MIN_ATTEMPT_SECONDS", "1.5"))
+
+# After an OpenAI quota/authentication error, avoid repeated failing requests.
+ACCOUNT_RETRY_AFTER_S = 300
+_ACCOUNT_DOWN_UNTIL = 0.0
+
 TRANSCRIBE_PROMPT = (
     "Interview answer by an Indian-English speaker about data science, "
     "machine learning, Python and SQL. Spelled-out letters are acronyms: "
@@ -53,53 +60,86 @@ class _LazyOpenAI:
 
     def __getattr__(self, name):
         if _LazyOpenAI._inst is None:
-            key = (settings.openai_api_key or os.getenv("OPENAI_API_KEY") or "").strip()
+            key = (
+                settings.openai_api_key
+                or os.getenv("OPENAI_API_KEY")
+                or ""
+            ).strip()
+
             if not key:
                 raise RuntimeError("OPENAI_API_KEY is not configured.")
+
             from openai import OpenAI
 
-            _LazyOpenAI._inst = OpenAI(api_key=key)
+            # No hidden SDK retries (default 2) and no 10-minute default
+            # timeout: every call gets its own short deadline instead.
+            _LazyOpenAI._inst = OpenAI(
+                api_key=key,
+                max_retries=0,
+                timeout=STT_TOTAL_BUDGET_S,
+            )
+
         return getattr(_LazyOpenAI._inst, name)
 
 
 client = _LazyOpenAI()
 
 
-def audio_suffix(content_type: str | None, filename: str | None) -> str:
+def audio_suffix(
+    content_type: str | None,
+    filename: str | None,
+) -> str:
     base = (content_type or "").split(";")[0].strip().lower()
+
     if base in _ALLOWED_SUFFIX:
         return _ALLOWED_SUFFIX[base]
+
     suffix = Path(filename or "").suffix.lower()
-    if suffix in {".webm", ".ogg", ".mp4", ".mp3", ".wav", ".m4a"}:
+
+    if suffix in {
+        ".webm",
+        ".ogg",
+        ".mp4",
+        ".mp3",
+        ".wav",
+        ".m4a",
+    }:
         return suffix
+
     return ".webm"
 
 
 def audio_container(audio_bytes: bytes) -> str:
-    """Identify common recording container headers without decoding audio."""
+    """Identify common recording container headers."""
     if audio_bytes.startswith(b"\x1a\x45\xdf\xa3"):
         return "webm"
+
     if audio_bytes.startswith(b"OggS"):
         return "ogg"
+
     if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
         return "mp4"
+
     if (
         len(audio_bytes) >= 12
         and audio_bytes[:4] == b"RIFF"
         and audio_bytes[8:12] == b"WAVE"
     ):
         return "wav"
+
     if audio_bytes.startswith(b"ID3") or (
         len(audio_bytes) >= 2
         and audio_bytes[0] == 0xFF
         and audio_bytes[1] & 0xE0 == 0xE0
     ):
         return "mp3"
+
     return "unknown"
 
 
 def audio_signature_matches_suffix(
-    audio_bytes: bytes, suffix: str
+    audio_bytes: bytes,
+    suffix: str,
 ) -> bool:
     expected_container = {
         ".webm": "webm",
@@ -109,6 +149,7 @@ def audio_signature_matches_suffix(
         ".wav": "wav",
         ".mp3": "mp3",
     }.get(suffix)
+
     return (
         expected_container is None
         or audio_container(audio_bytes) == expected_container
@@ -123,12 +164,14 @@ def _transcribe_with(
     *,
     temperature: float = 0.0,
     use_prompt: bool = True,
+    timeout: float | None = None,
 ) -> str:
     kwargs = {
         "model": model,
         "language": "en",
         "temperature": temperature,
     }
+
     if use_prompt:
         kwargs["prompt"] = TRANSCRIBE_PROMPT
 
@@ -137,7 +180,14 @@ def _transcribe_with(
         if content_type
         else (filename, audio_bytes)
     )
-    result = client.audio.transcriptions.create(file=audio_file, **kwargs)
+
+    if timeout is not None:
+        kwargs["timeout"] = max(0.5, float(timeout))
+
+    result = client.audio.transcriptions.create(
+        file=audio_file,
+        **kwargs,
+    )
 
     return (getattr(result, "text", "") or "").strip()
 
@@ -146,83 +196,191 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
+def is_degenerate_transcript(text: str) -> bool:
+    """Detect an obvious repeated phrase loop in a transcript."""
+    words = re.findall(r"[\w']+", (text or "").lower())
+
+    if len(words) < 12:
+        return False
+
+    max_phrase_size = min(8, len(words) // 3)
+
+    for phrase_size in range(3, max_phrase_size + 1):
+        for start in range(
+            len(words) - (3 * phrase_size) + 1
+        ):
+            phrase = words[start:start + phrase_size]
+
+            first_repeat = words[
+                start + phrase_size:start + (2 * phrase_size)
+            ]
+
+            second_repeat = words[
+                start + (2 * phrase_size):start + (3 * phrase_size)
+            ]
+
+            if (
+                phrase == first_repeat
+                and phrase == second_repeat
+            ):
+                return True
+
+    return False
+
+
 def _best_transcript(
-    audio_bytes: bytes,
-    filename: str,
-    content_type: str | None,
+    audio_bytes: bytes | str,
+    filename: str | None = None,
+    content_type: str | None = None,
     request_id: str = "untracked",
 ) -> str:
-    """Retry only after an STT error or empty result."""
-    primary = (PRIMARY_MODEL, {"temperature": 0.0, "use_prompt": True})
-    fallbacks = [
-        ("gpt-4o-transcribe", {"temperature": 0.0, "use_prompt": False}),
-        (FALLBACK_MODEL, {"temperature": 0.2, "use_prompt": False}),
-    ]
-    attempts = [primary] + fallbacks
+    global _ACCOUNT_DOWN_UNTIL
 
-    for attempt_number, (model, opts) in enumerate(attempts, start=1):
+    if time.monotonic() < _ACCOUNT_DOWN_UNTIL:
+        raise RuntimeError(
+            "OpenAI account problem (retry after cooldown)."
+        )
+
+    primary = (
+        PRIMARY_MODEL,
+        {
+            "temperature": 0.0,
+            "use_prompt": True,
+        },
+    )
+
+    fallbacks = [
+        (
+            "gpt-4o-transcribe",
+            {
+                "temperature": 0.0,
+                "use_prompt": False,
+            },
+        ),
+        (
+            FALLBACK_MODEL,
+            {
+                "temperature": 0.2,
+                "use_prompt": False,
+            },
+        ),
+    ]
+
+    attempts = [primary] + fallbacks
+    deadline = time.perf_counter() + STT_TOTAL_BUDGET_S
+
+    for attempt_number, (model, opts) in enumerate(
+        attempts,
+        start=1,
+    ):
         attempt_started = time.perf_counter()
+        remaining = deadline - attempt_started
+
+        # Never start a new model when the time budget is used up:
+        # the browser transcript is faster than a slow retry.
+        if attempt_number > 1 and remaining < STT_MIN_ATTEMPT_S:
+            logger.warning(
+                "STT time budget used up request_id=%s "
+                "skipped_model=%s remaining_seconds=%.3f",
+                request_id,
+                model,
+                remaining,
+            )
+            break
+
         try:
             text = _transcribe_with(
                 model,
                 audio_bytes,
                 filename,
                 content_type,
+                timeout=max(remaining, STT_MIN_ATTEMPT_S),
                 **opts,
             )
+
         except Exception as error:
             error_text = str(error).lower()
-            if (
+            error_type = type(error).__name__
+
+            account_error = (
                 "insufficient_quota" in error_text
                 or "credit_balance_exhausted" in error_text
-                or type(error).__name__
-                in {"AuthenticationError", "PermissionDeniedError"}
-            ):
+                or "exceeded your current quota" in error_text
+                or error_type in {
+                    "AuthenticationError",
+                    "PermissionDeniedError",
+                }
+            )
+
+            if account_error:
                 logger.error(
-                    "Transcription stopped for an OpenAI account error "
-                    "request_id=%s error_type=%s",
+                    "OpenAI account error request_id=%s "
+                    "error_type=%s",
                     request_id,
-                    type(error).__name__,
+                    error_type,
                 )
+
+                _ACCOUNT_DOWN_UNTIL = (
+                    time.monotonic() + ACCOUNT_RETRY_AFTER_S
+                )
+
                 raise RuntimeError(
-                    f"OpenAI account problem: {error}"
+                    "OpenAI account problem."
                 ) from error
+
             logger.exception(
-                "STT attempt failed request_id=%s attempt=%s model=%s "
-                "elapsed_seconds=%.3f error_type=%s",
+                "STT attempt failed request_id=%s attempt=%s "
+                "model=%s elapsed_seconds=%.3f error_type=%s",
                 request_id,
                 attempt_number,
                 model,
                 time.perf_counter() - attempt_started,
-                type(error).__name__,
+                error_type,
             )
+
             continue
 
         attempt_seconds = time.perf_counter() - attempt_started
+
         if not text:
             logger.info(
-                "STT attempt returned empty text request_id=%s attempt=%s "
-                "model=%s elapsed_seconds=%.3f",
+                "STT attempt returned empty text request_id=%s "
+                "attempt=%s model=%s elapsed_seconds=%.3f",
                 request_id,
                 attempt_number,
                 model,
                 attempt_seconds,
             )
-            if attempt_number < len(attempts):
-                continue
-            return ""
+            continue
+
+        if is_degenerate_transcript(text):
+            logger.warning(
+                "Degenerate transcript request_id=%s "
+                "attempt=%s model=%s; accepting non-empty result",
+                request_id,
+                attempt_number,
+                model,
+            )
         logger.info(
-            "STT attempt succeeded request_id=%s attempt=%s model=%s "
-            "elapsed_seconds=%.3f transcript_characters=%s",
+            "STT attempt succeeded request_id=%s attempt=%s "
+            "model=%s elapsed_seconds=%.3f "
+            "transcript_characters=%s",
             request_id,
             attempt_number,
             model,
             attempt_seconds,
             len(text),
         )
+
         return text
 
-    raise RuntimeError("All transcription attempts failed")
+    logger.warning(
+        "All STT attempts returned no usable transcript "
+        "request_id=%s",
+        request_id,
+    )
+
+    return ""
 
 
 def transcribe_answer_audio(
@@ -235,14 +393,22 @@ def transcribe_answer_audio(
     if len(audio_bytes) < MIN_AUDIO_BYTES:
         return ""
 
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise ValueError("Audio file exceeds the maximum allowed size.")
+
     request_id = request_id or "untracked"
     started = time.perf_counter()
 
     prepare_started = time.perf_counter()
-    audio_filename = "answer" + audio_suffix(content_type, filename)
+
+    audio_filename = (
+        "answer" + audio_suffix(content_type, filename)
+    )
+
     prepare_seconds = time.perf_counter() - prepare_started
 
     stt_started = time.perf_counter()
+
     try:
         text = _best_transcript(
             audio_bytes,
@@ -250,24 +416,29 @@ def transcribe_answer_audio(
             content_type,
             request_id=request_id,
         )
+
     except Exception as error:
         logger.exception(
-            "STT pipeline failed request_id=%s elapsed_seconds=%.3f "
-            "error_type=%s",
+            "STT pipeline failed request_id=%s "
+            "elapsed_seconds=%.3f error_type=%s",
             request_id,
             time.perf_counter() - stt_started,
             type(error).__name__,
         )
         raise
+
     stt_seconds = time.perf_counter() - stt_started
 
     normalize_started = time.perf_counter()
+
     normalized_text = normalize_transcript(text)
+
     normalize_seconds = time.perf_counter() - normalize_started
 
     logger.info(
-        "Transcription pipeline completed request_id=%s bytes=%s "
-        "audio_prepare_seconds=%.3f stt_seconds=%.3f normalize_seconds=%.3f "
+        "Transcription pipeline completed request_id=%s "
+        "bytes=%s audio_prepare_seconds=%.3f "
+        "stt_seconds=%.3f normalize_seconds=%.3f "
         "total_seconds=%.3f transcript_characters=%s",
         request_id,
         len(audio_bytes),

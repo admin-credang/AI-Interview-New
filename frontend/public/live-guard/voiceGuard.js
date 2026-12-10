@@ -18,8 +18,8 @@
     sameMin: 3.0, sameMax: 6.0,// dB (RMS over bands, gain removed): learned "same voice" limit is kept between these
     diffGap: 1.5,              // "clearly different" = same limit + this many dB
     f0Close: 0.18, f0Far: 0.30,// |ln(f0 ratio)|
-    confirmWindows: 3,         // a different voice must be heard in this many windows before it is reported
-    typingWindowMs: 2500, typingMinClicks: 4,
+    confirmWindows: 2,         // a different voice must be heard in this many windows before it is reported
+    typingWindowMs: 2500, typingMinClicks: 3, // v78: was 4
   };
 
   // ---------------------------------------------------------------- small DSP helpers

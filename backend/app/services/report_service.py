@@ -4,12 +4,20 @@ from app.models.answer import Answer
 from app.models.question import Question
 from app.models.score import Score
 from app.models.report import Report
+from app.services.background_evaluation import ensure_session_answers_scored
 
 
 def generate_interview_report(
     db: Session,
     session_id,
 ):
+    # =========================================================
+    # FAST NEXT QUESTION: answers may still be scored in the
+    # background - wait for them / score any missing one first.
+    # =========================================================
+
+    ensure_session_answers_scored(db, session_id)
+
     # =========================================================
     # GET ALL ANSWERS
     # =========================================================

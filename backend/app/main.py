@@ -1,17 +1,13 @@
 
 from contextlib import asynccontextmanager
 
-from dotenv import load_dotenv
-
-# Load local environment variables before importing settings.
-load_dotenv()
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
-
-from app.config import settings
+from app.api.interview_speech import router as interview_speech_router
+from app.api.interview_transcription import router as interview_transcription_router
 from app.database import engine
+from app.config import settings
 from app.services.url_config import is_vercel_deployment
 
 # =========================================================
@@ -36,11 +32,6 @@ from app import dashboard
 from app.api.interviews import router as interview_router
 from app.api.interview_configurations import (
     router as interview_configuration_router,
-)
-
-from app.api.interview_speech import router as interview_speech_router
-from app.api.interview_transcription import (
-    router as interview_transcription_router,
 )
 
 # =========================================================
@@ -70,17 +61,130 @@ from app.api.hiring import router as hiring_router
 from app.api.company_intro import router as company_intro_router
 from app.api.candidate_resume import router as candidate_resume_router
 
+from app.models.session_review import SessionReview
+from app.models.identity_verification import IdentityVerification
+from dotenv import load_dotenv
+load_dotenv()
+
+# =========================================================
+# DATABASE COMPATIBILITY
+# =========================================================
+
+def initialize_database_compatibility():
+    """Apply compatibility changes to an existing database."""
+
+    try:
+        SessionReview.__table__.create(
+            bind=engine,
+            checkfirst=True,
+        )
+    except Exception as exc:
+        print(f"SessionReview table setup skipped: {exc}")
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE session_reviews "
+                    "ADD COLUMN IF NOT EXISTS gaze_metrics JSON"
+                )
+            )
+    except Exception as exc:
+        print(f"gaze_metrics setup skipped: {exc}")
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE session_reviews "
+                    "ADD COLUMN IF NOT EXISTS liveness JSON"
+                )
+            )
+    except Exception as exc:
+        print(f"liveness setup skipped: {exc}")
+
+    for column in ("evidence", "voice_answers", "ai_text_check"):
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "ALTER TABLE session_reviews "
+                        f"ADD COLUMN IF NOT EXISTS {column} JSON"
+                    )
+                )
+        except Exception as exc:
+            print(f"{column} setup skipped: {exc}")
+
+    # ID card verification (new table, nothing existing is altered)
+    try:
+        IdentityVerification.__table__.create(
+            bind=engine,
+            checkfirst=True,
+        )
+    except Exception as exc:
+        print(f"IdentityVerification table setup skipped: {exc}")
+
+    gmail_statements = [
+        """
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS gmail_email VARCHAR(255)
+        """,
+        """
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS gmail_refresh_token_enc TEXT
+        """,
+    ]
+
+    for statement in gmail_statements:
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except Exception as exc:
+            print(f"Gmail column setup skipped: {exc}")
+
+    index_statements = [
+        """
+        CREATE INDEX IF NOT EXISTS ix_interviews_created_by
+        ON interviews (created_by)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_sessions_candidate_id
+        ON sessions (candidate_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_sessions_interview_id
+        ON sessions (interview_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_reports_session_id
+        ON reports (session_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_questions_session_id
+        ON questions (session_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_answers_session_id
+        ON answers (session_id)
+        """,
+    ]
+
+    for statement in index_statements:
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except Exception as exc:
+            print(f"Index setup skipped: {exc}")
+
+
 # =========================================================
 # APPLICATION LIFESPAN
 # =========================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Do not run database migrations or ALTER TABLE
-    # operations during server startup.
-    print("AI Interview API starting...")
+    initialize_database_compatibility()
     yield
-    print("AI Interview API shutting down...")
 
 
 # =========================================================
@@ -117,35 +221,27 @@ allowed_origins.extend(
     if origin.strip()
 )
 
-# Explicit stable Preview branch domain.
-allowed_origins.append(
-    "https://ai-interview-version-b-git-merge-old-code-ai-interview10.vercel.app"
-)
-
-# Local development origins.
+# Vite's default local development origins are allowed only outside Vercel.
 if not is_vercel_deployment():
-    allowed_origins.extend([
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://localhost:5173",
-        "https://127.0.0.1:5173",
-        "https://10.13.212.48:5173",
-        "http://10.13.212.48:5173",
-    ])
+    allowed_origins.extend(
+        [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://localhost:5173",
+            "https://127.0.0.1:5173",
+            "https://10.13.212.48:5173",
+            "http://10.13.212.48:5173",
+        ]
+    )
 
-# Remove duplicates and empty values.
-allowed_origins = list(dict.fromkeys(
-    origin for origin in allowed_origins if origin
-))
+# Remove duplicate origins
+allowed_origins = list(dict.fromkeys(allowed_origins))
 
 print("CORS allowed origins:", allowed_origins)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=(
-        r"https://ai-interview-version-[a-z0-9]+-ai-interview10\.vercel\.app"
-    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -163,7 +259,6 @@ async def strip_api_prefix(request, call_next):
 
     if path == "/api":
         request.scope["path"] = "/"
-
     elif path.startswith("/api/"):
         request.scope["path"] = path[4:]
 
@@ -176,7 +271,7 @@ async def strip_api_prefix(request, call_next):
 
 app.include_router(auth_router)
 app.include_router(google_auth_router)
-app.include_router(google_signin_router)
+app.include_router(google_signin_router)  # must be before gmail_oauth_router
 app.include_router(gmail_oauth_router)
 
 
@@ -196,7 +291,6 @@ app.include_router(interview_configuration_router)
 app.include_router(company_intro_router)
 app.include_router(interview_speech_router)
 app.include_router(interview_transcription_router)
-
 
 # =========================================================
 # INTERVIEW PROCESS ROUTES
@@ -228,22 +322,12 @@ app.include_router(interview_monitoring_router)
 app.include_router(hiring_router)
 app.include_router(candidate_resume_router)
 
-
-# =========================================================
-# LIVE INTERVIEW GUARD
-# =========================================================
-
+# Live Interview Guard (separate feature: app/live_guard/)
 from app.live_guard import register_live_guard
-
 register_live_guard(app)
 
-
-# =========================================================
-# CONTACT US
-# =========================================================
-
+# Contact Us (separate feature: app/contact/)
 from app.contact import register_contact
-
 register_contact(app)
 
 
@@ -260,10 +344,12 @@ def debug_dialogflow_routes():
             hasattr(route, "path")
             and "/dialogflow" in route.path
         ):
-            routes.append({
-                "path": route.path,
-                "methods": list(route.methods or []),
-            })
+            routes.append(
+                {
+                    "path": route.path,
+                    "methods": list(route.methods or []),
+                }
+            )
 
     return {"dialogflow_routes": routes}
 
@@ -275,8 +361,7 @@ def debug_dialogflow_routes():
 @app.get("/")
 def root():
     return {
-        "message": "AI Interview Agent API is running",
-        "status": "healthy",
+        "message": "AI Interview Agent API is running"
     }
 
 
@@ -286,10 +371,7 @@ def root():
 
 @app.get("/health")
 def health():
-    return {
-        "status": "healthy",
-        "service": "AI Interview Agent API",
-    }
+    return {"status": "healthy"}
 
 
 # =========================================================
@@ -308,7 +390,7 @@ def database_health():
         }
 
     except Exception as exc:
-        print("Database health check failed:", str(exc))
+        print(f"Database health check failed: {exc}")
 
         return {
             "status": "unhealthy",

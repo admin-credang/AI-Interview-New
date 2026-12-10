@@ -50,14 +50,13 @@ export function StatusBadge({ status }) {
   );
 }
 
-export function Toggle({ checked, onChange, disabled = false, label, soundOnSuccess = false }) {
+export function Toggle({ checked, onChange, disabled = false, label }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      data-ui-sound={soundOnSuccess ? "success" : undefined}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative w-12 h-6 rounded-full transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed ${
@@ -123,6 +122,12 @@ export const MONITOR_LABELS = {
   virtual_camera: "Virtual camera app used (possible fake video)",
   answer_pasted: "Text pasted into the answer box",
   typing_sounds: "Keyboard-like typing sounds while answering",
+  hand_near_face: "Hand held at the face (mouth / ear)",
+  repeated_hand_movement: "Repeated back-and-forth hand movement (phone / typing?)",
+  hands_below_frame: "Hands went down out of the picture again and again",
+  object_detected: "Book / notes, second laptop or second screen seen (YOLO)",
+  arm_movement: "Arm / elbow / shoulder moved while the hand was out of view",
+  reading_repeat: "Looked at the SAME spot of the screen again (repeated reading pattern)",
 };
 
 export const prettyReason = (reason) =>

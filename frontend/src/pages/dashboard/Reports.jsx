@@ -7,6 +7,34 @@ import { prefetchCandidate } from "../../services/prefetch";
 import { DecisionBadge, downloadCsv, recommendation, scoreBar, scoreText } from "../../components/dashboard/hiring";
 import { IconBarChart, IconFileText, IconSearch } from "../../components/dashboard/icons";
 import { Avatar, Card, EmptyState, PageHeader, SegTabs, Table } from "../../components/ui";
+import useRememberedFilters from "../../hooks/useRememberedFilters";
+
+// filter choices (dropdowns above the table)
+const SCORE_RANGES = [
+  ["all", "All scores"],
+  ["90", "90 – 100"],
+  ["75", "75 – 89"],
+  ["55", "55 – 74"],
+  ["0", "Below 55"],
+  ["none", "Not scored"],
+];
+const SCORE_LIMITS = { 90: [90, 101], 75: [75, 90], 55: [55, 75], 0: [0, 55] };
+const RECOMMENDATIONS = ["Strong match", "Worth a call", "Weak match"];
+const DECISION_CHOICES = [
+  ["pending", "Pending review"],
+  ["on_hold", "On hold"],
+  ["selected", "Selected"],
+  ["rejected", "Rejected"],
+];
+const FILTER_DEFAULTS = { q: "", tab: "all", interview: "all", score: "all", rec: "all", decision: "all" };
+
+function inScore(range, score) {
+  if (range === "all") return true;
+  if (range === "none") return score === null || score === undefined;
+  if (score === null || score === undefined) return false;
+  const [lo, hi] = SCORE_LIMITS[range];
+  return score >= lo && score < hi;
+}
 
 // ============================================================
 // INTERVIEW REPORTS
@@ -26,15 +54,34 @@ export default function Reports() {
     [hiring]
   );
 
-  const [q, setQ] = useState("");
-  const [tab, setTab] = useState("all");
+  // search + filters stay as this interviewer left them (next visit too)
+  const [filters, setFilter, resetFilters] = useRememberedFilters("reports", FILTER_DEFAULTS);
+  const { q, tab } = filters;
+  const setQ = (v) => setFilter("q", v);
+  const setTab = (v) => setFilter("tab", v);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+
+  const interviews = useMemo(
+    () => [...new Set(reports.map((c) => c.interview_title).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
+    [reports]
+  );
 
   const s = q.trim().toLowerCase();
   const rows = reports
     .filter((c) => tab === "all" || c.decision === tab || (tab === "flagged" && c.proctoring?.flagged))
-    .filter((c) => !s || c.candidate.name?.toLowerCase().includes(s) || c.interview_title?.toLowerCase().includes(s));
+    .filter((c) => filters.interview === "all" || c.interview_title === filters.interview)
+    .filter((c) => inScore(filters.score, c.score === null || c.score === undefined ? null : Math.round(c.score)))
+    .filter((c) => filters.rec === "all" || recommendation(c.score)?.label === filters.rec)
+    .filter((c) => filters.decision === "all" || (c.decision || "pending") === filters.decision)
+    .filter(
+      (c) =>
+        !s ||
+        c.candidate.name?.toLowerCase().includes(s) ||
+        c.candidate.email?.toLowerCase().includes(s) ||
+        c.interview_title?.toLowerCase().includes(s)
+    );
+  const activeFilters = ["interview", "score", "rec", "decision"].filter((k) => filters[k] !== "all").length + (s ? 1 : 0);
 
   const scored = reports.filter((c) => c.score !== null && c.score !== undefined);
   const avg = scored.length ? Math.round(scored.reduce((a, c) => a + Number(c.score), 0) / scored.length) : null;
@@ -122,7 +169,54 @@ export default function Reports() {
           />
           <div className="relative">
             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><IconSearch /></span>
-            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search reports…" className="ui-input py-2 pl-10 lg:w-64" />
+            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, email, interview…" className="ui-input py-2 pl-10 lg:w-64" />
+          </div>
+        </div>
+
+        {/* dropdown filters - remembered for this interviewer */}
+        <div className="grid gap-3 border-b border-slate-100 px-4 py-3 sm:grid-cols-2 sm:px-6 lg:grid-cols-[repeat(4,minmax(0,1fr))_auto]">
+          <label className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+            Interview
+            <select value={filters.interview} onChange={(e) => setFilter("interview", e.target.value)} className="ui-input mt-1 w-full py-2 text-sm normal-case tracking-normal">
+              <option value="all">All interviews</option>
+              {interviews.map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+            Overall score
+            <select value={filters.score} onChange={(e) => setFilter("score", e.target.value)} className="ui-input mt-1 w-full py-2 text-sm normal-case tracking-normal">
+              {SCORE_RANGES.map(([v, l]) => (
+                <option key={v} value={v}>{l}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+            Recommendation
+            <select value={filters.rec} onChange={(e) => setFilter("rec", e.target.value)} className="ui-input mt-1 w-full py-2 text-sm normal-case tracking-normal">
+              <option value="all">All recommendations</option>
+              {RECOMMENDATIONS.map((r) => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+            Decision
+            <select value={filters.decision} onChange={(e) => setFilter("decision", e.target.value)} className="ui-input mt-1 w-full py-2 text-sm normal-case tracking-normal">
+              <option value="all">All decisions</option>
+              {DECISION_CHOICES.map(([v, l]) => (
+                <option key={v} value={v}>{l}</option>
+              ))}
+            </select>
+          </label>
+          <div className="flex items-end justify-between gap-3 lg:justify-end">
+            <span className="text-xs text-slate-500">{rows.length} of {reports.length}</span>
+            {activeFilters || tab !== "all" ? (
+              <button data-plain type="button" onClick={resetFilters} className="ui-btn-ghost px-3 py-2 text-xs">
+                Clear filters
+              </button>
+            ) : null}
           </div>
         </div>
 

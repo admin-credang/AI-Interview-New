@@ -143,15 +143,12 @@ def transcribe_interview_answer(
             audio.filename,
             request_id=request_id,
         )
-    except Exception:
-        logger.exception(
-            "Answer transcription failed request_id=%s",
-            request_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Transcription is temporarily unavailable",
-        )
+    except Exception as exc:
+        # OpenAI not available: answer 200 with empty text - the browser
+        # then keeps its own live transcript (no error, interview goes on)
+        logger.warning("Answer transcription unavailable, browser text is used: %s", exc)
+        return {"text": "", "fallback": True}
+
 
     logger.info(
         "Transcription endpoint completed request_id=%s "

@@ -97,6 +97,40 @@ FEATURES: list[dict[str, Any]] = [
          label="Cheating detection", legacy=True,
          description="AI proctoring for the whole interview. The camera starts automatically and the candidate cannot turn it off. It detects cheating signs: no face or more than one face, eyes looking away from the screen, and mobile phone use. Findings appear in the gaze report in each candidate's results."),
 
+    dict(key="hand_monitoring", group="monitoring", default=False,
+         parent="monitoring", label="Hand movement monitoring (switched off for now)",
+         description="Works with Cheating detection. The camera follows the "
+                     "candidate's hands (MediaPipe, 21 points per hand) and "
+                     "flags three patterns with a photo: a hand held at the "
+                     "face (covering the mouth / earphone), repeated "
+                     "back-and-forth hand movement (phone scrolling / typing) "
+                     "and hands going down out of the picture again and again "
+                     "(phone or notes under the desk). Clues for you to check, "
+                     "never proof; the interview is never stopped."),
+
+    dict(key="eye_ml", group="monitoring", default=True,
+         parent="monitoring", label="ML eye movement (Random Forest)",
+         description="Works with Cheating detection. At the start the "
+                     "candidate looks at 25 dots on the screen (about 35 s); "
+                     "a Random Forest learns from it where on the screen they "
+                     "look (9 directions + X / Y in cm). During the interview "
+                     "every frame is placed on the screen and a CENTER -> ZONE "
+                     "-> CENTER look that repeats the same spot (within 2 cm) "
+                     "is flagged as repeated reading, with a photo. From the "
+                     "ML_Eye_Movement_RF project. Needs the server package "
+                     "app/ml/requirements-eye-ml.txt."),
+
+    dict(key="object_detection", group="monitoring", default=True,
+         parent="monitoring", label="Object & person check (YOLO)",
+         description="Works with Cheating detection. Every ~2 s the server "
+                     "checks one camera picture with YOLOv8 (from the "
+                     "AI_CHEATING_DETECTION project): a mobile phone at the "
+                     "candidate, an extra person, a book / notes, a second "
+                     "laptop or a second screen. Each finding is saved with a "
+                     "photo (boxes drawn). Needs the server package "
+                     "requirements-object-detection.txt; clues only, the "
+                     "interview is never stopped."),
+
     dict(key="id_verification", group="monitoring", default=True, parent=None,
          label="ID card verification",
          description="ON = in the lobby the camera automatically takes a "
@@ -277,9 +311,27 @@ def monitoring_policy(configuration) -> dict:
 
     raw = _extra(configuration).get("proctoring") or {}
 
-    return monitoring_flags(
+    flags = monitoring_flags(
         raw.get("enabled", False), raw.get("gaze_level")
     )
+    # hand movement monitoring: own switch, only with monitoring ON
+    try:
+        flags["hand"] = flags["enabled"] and bool(resolve(configuration)["hand_monitoring"]["on"])
+    except Exception:  # never break the policy
+        flags["hand"] = flags["enabled"]
+    # v85: hand / arm movement detection is switched OFF for now (asked by the team) - code kept for later
+    flags["hand"] = False
+    # ML eye movement (Random Forest): own switch, only with monitoring ON
+    try:
+        flags["eye_ml"] = flags["enabled"] and bool(resolve(configuration)["eye_ml"]["on"])
+    except Exception:
+        flags["eye_ml"] = flags["enabled"]
+    # YOLO object & person check: own switch, only with monitoring ON
+    try:
+        flags["objects"] = flags["enabled"] and bool(resolve(configuration)["object_detection"]["on"])
+    except Exception:
+        flags["objects"] = flags["enabled"]
+    return flags
 
 
 # ---------------------------------------------------------

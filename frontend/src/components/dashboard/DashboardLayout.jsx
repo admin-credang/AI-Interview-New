@@ -337,7 +337,6 @@ export default function DashboardLayout() {
       >
         <div
           onClick={() => setMobileOpen(false)}
-          data-ui-sound="soft-pop"
           className={`absolute inset-0 bg-navy-950/50 backdrop-blur-sm transition-opacity ${mobileOpen ? "opacity-100" : "opacity-0"}`}
         />
         <aside
@@ -364,7 +363,6 @@ export default function DashboardLayout() {
           <div className="flex h-16 items-center gap-3 px-4 sm:px-6 lg:px-8">
             <button
               data-plain
-              data-ui-sound="soft-pop"
               aria-label="Open menu"
               onClick={() => setMobileOpen(true)}
               className="rounded-lg p-2 text-white/80 hover:bg-white/10 hover:text-white lg:hidden"
@@ -412,7 +410,6 @@ export default function DashboardLayout() {
                 <button
                   data-plain
                   aria-label="Notifications"
-                  aria-expanded={showNotifications}
                   onClick={() => setShowNotifications((v) => !v)}
                   className="relative rounded-xl border border-white/15 bg-white/10 p-2 text-white shadow-[0_3px_0_rgba(0,0,0,0.25)] transition hover:bg-white/20"
                 >
@@ -456,7 +453,6 @@ export default function DashboardLayout() {
               <div className="relative" ref={profileRef}>
                 <button
                   data-plain
-                  aria-expanded={showProfileMenu}
                   onClick={() => setShowProfileMenu((v) => !v)}
                   className="flex items-center gap-2 rounded-xl border border-white/15 bg-white/10 py-1 pl-1 pr-2 text-white shadow-[0_3px_0_rgba(0,0,0,0.25)] transition hover:bg-white/20"
                 >

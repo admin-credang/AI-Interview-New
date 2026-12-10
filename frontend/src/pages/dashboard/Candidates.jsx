@@ -406,7 +406,6 @@ export function ReviewTable({ r, t }) {
                 {list.map((c) => (
                   <tr
                     key={c.session_id}
-                    data-ui-sound="swipe-pop"
                     onClick={() => openCandidate(c.session_id)}
                     onMouseEnter={() => prefetchCandidate(c.session_id)}
                     onFocus={() => prefetchCandidate(c.session_id)}

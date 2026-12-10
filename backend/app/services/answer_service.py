@@ -32,6 +32,14 @@ from app.services.report_service import generate_interview_report
 from app.services.interview_policy import max_follow_ups
 from app.services.interruption_service import InterviewGuardDecision
 from app.services.request_tracking import answer_request_id
+from app.services.background_evaluation import (
+    FAST_NEXT_QUESTION_ENABLED,
+    PENDING_FEEDBACK_TEXT,
+    quick_guard,
+    quick_guard_with_follow_up,
+    schedule_answer_evaluation,
+    schedule_report_generation,
+)
 
 
 # =========================================================
@@ -593,6 +601,32 @@ def process_answer(
         )
 
         candidate_skipped = is_skip_answer(answer_text)
+
+        # =================================================
+        # 10A. FAST NEXT QUESTION
+        #
+        # Normal case: no follow-up is due and another main
+        # question follows. Then the slow AI scoring is NOT
+        # awaited - the answer is saved, the next question is
+        # returned at once and the scoring runs in the
+        # background while the candidate hears the question.
+        # =================================================
+
+        if FAST_NEXT_QUESTION_ENABLED:
+            fast_result = _fast_next_question(
+                db=db,
+                session=session,
+                question=question,
+                configuration=configuration,
+                answer_data=answer_data,
+                answer_text=answer_text,
+                is_follow_up=is_follow_up,
+                candidate_skipped=candidate_skipped,
+                request_id=request_id,
+                processing_started=processing_started,
+            )
+            if fast_result is not None:
+                return fast_result
 
         # =================================================
         # 11. AI EVALUATION
@@ -1399,3 +1433,240 @@ def process_answer(
                 "Failed to process interview answer"
             ),
         )
+
+
+def _pending_evaluation_response(
+    answer: Answer,
+    *,
+    next_action: str,
+    next_question: Question | None = None,
+    follow_up_question: str | None = None,
+    follow_up_question_id=None,
+) -> EvaluationResponse:
+    return EvaluationResponse(
+        answer_id=answer.id,
+        relevance=0,
+        accuracy=0,
+        technical_knowledge=0,
+        completeness=0,
+        communication=0,
+        overall_score=0,
+        feedback_text=PENDING_FEEDBACK_TEXT,
+        follow_up_required=bool(follow_up_question),
+        follow_up_question=follow_up_question,
+        follow_up_question_id=follow_up_question_id,
+        next_action=next_action,
+        next_question=(
+            NextQuestionResponse(
+                id=next_question.id,
+                question=next_question.question,
+                category=next_question.category,
+                difficulty=next_question.difficulty,
+                type=next_question.type,
+                question_order=next_question.question_order,
+            )
+            if next_question is not None
+            else None
+        ),
+    )
+
+
+def _fast_next_question(
+    *,
+    db: Session,
+    session: InterviewSession,
+    question: Question,
+    configuration: InterviewConfiguration,
+    answer_data: AnswerCreate,
+    answer_text: str,
+    is_follow_up: bool,
+    candidate_skipped: bool,
+    request_id: str,
+    processing_started: float,
+) -> EvaluationResponse | InterviewGuardDecision | None:
+    """Answer -> next step in about 3-5 seconds.
+
+    The slow AI scoring (up to 3 x 20 s) is NEVER awaited here. Only one
+    short AI call runs in the foreground (guard, or guard + follow-up
+    question), then the answer is saved and the candidate moves on:
+      * normal question  -> next main question
+      * follow-up due    -> follow-up offer (question written in the
+                            same short call)
+      * last question    -> interview completed, report is built in
+                            the background
+    Scores + feedback are written in the background while the candidate
+    is already hearing the next question.
+
+    Returns None only in an unexpected state; then the full
+    synchronous path runs.
+    """
+
+    # ---- is a follow-up due on this main question?
+    follow_up_due = False
+    follow_ups_used = 0
+    if not is_follow_up:
+        follow_ups_used = get_follow_up_count(
+            db=db,
+            session_id=answer_data.session_id,
+        )
+        follow_up_limit = max_follow_ups(configuration)
+        follow_up_slots = get_follow_up_slots(
+            db=db,
+            session_id=answer_data.session_id,
+            limit=follow_up_limit,
+        )
+        slots_reached = sum(
+            1 for slot in follow_up_slots
+            if slot <= question.question_order
+        )
+        follow_up_due = (
+            slots_reached > follow_ups_used
+            and follow_ups_used < follow_up_limit
+            and not candidate_skipped
+            and str(question.category or "").lower() != "compulsory"
+        )
+
+    # ---- ONE short AI call: guard (+ follow-up text when due)
+    follow_up_text = None
+    if not candidate_skipped:
+        guard_started = perf_counter()
+        if follow_up_due:
+            decision, follow_up_text = quick_guard_with_follow_up(
+                question.question,
+                answer_text,
+                difficulty=configuration.difficulty,
+                knowledge_expectation=configuration.knowledge_expectation,
+                request_id=request_id,
+            )
+        else:
+            decision = quick_guard(
+                question.question,
+                answer_text,
+                request_id=request_id,
+            )
+        logger.info(
+            "Fast path guard request_id=%s elapsed_seconds=%.3f "
+            "outcome=%s follow_up_due=%s follow_up_ready=%s",
+            request_id,
+            perf_counter() - guard_started,
+            decision.category if decision else "ANSWER",
+            follow_up_due,
+            bool(follow_up_text),
+        )
+        if decision is not None:
+            db.rollback()
+            return decision
+
+    # ---- save the answer
+    answer = Answer(
+        session_id=answer_data.session_id,
+        question_id=answer_data.question_id,
+        answer_text=answer_text,
+        audio_url=answer_data.audio_url,
+    )
+    db.add(answer)
+    db.flush()
+
+    # ---- A. follow-up offer
+    if follow_up_due and follow_up_text:
+        existing_follow_up = (
+            db.query(Question)
+            .filter(
+                Question.session_id == answer_data.session_id,
+                Question.parent_question_id == question.id,
+            )
+            .first()
+        )
+        if existing_follow_up is not None:
+            follow_up_record = existing_follow_up
+        else:
+            follow_up_record = Question(
+                session_id=answer_data.session_id,
+                parent_question_id=question.id,
+                question=follow_up_text,
+                category=question.category,
+                difficulty=question.difficulty,
+                type=question.type,
+                question_order=question.question_order,
+                created_at=datetime.now(timezone.utc),
+            )
+            db.add(follow_up_record)
+
+        # counts this follow-up immediately; the background job fills
+        # in the real feedback text later
+        db.add(
+            Feedback(
+                answer_id=answer.id,
+                feedback_text=PENDING_FEEDBACK_TEXT,
+                follow_up_required=True,
+                follow_up_question=follow_up_record.question,
+            )
+        )
+        db.flush()
+        db.commit()
+
+        schedule_answer_evaluation(
+            answer_data.session_id,
+            answer.id,
+            request_id=request_id,
+        )
+        logger.info(
+            "Fast follow-up offer returned request_id=%s "
+            "total_seconds=%.3f follow_ups_used=%s",
+            request_id,
+            perf_counter() - processing_started,
+            follow_ups_used + 1,
+        )
+        return _pending_evaluation_response(
+            answer,
+            next_action="ask_follow_up_confirmation",
+            follow_up_question=follow_up_record.question,
+            follow_up_question_id=follow_up_record.id,
+        )
+
+    # ---- B. next main question / C. interview complete
+    next_question = move_to_next_question(
+        db=db,
+        session_id=answer_data.session_id,
+        interview_session=session,
+    )
+    if next_question is not None and next_question.parent_question_id is not None:
+        # unexpected - undo and let the full path decide
+        db.rollback()
+        return None
+
+    if next_question is None:
+        session.status = "completed"
+        if session.ended_at is None:
+            session.ended_at = datetime.now(timezone.utc)
+        db.add(session)
+
+    db.commit()
+
+    schedule_answer_evaluation(
+        answer_data.session_id,
+        answer.id,
+        request_id=request_id,
+    )
+
+    if next_question is None:
+        schedule_report_generation(answer_data.session_id)
+        logger.info(
+            "Fast completion returned request_id=%s total_seconds=%.3f "
+            "(evaluation + report continue in background)",
+            request_id,
+            perf_counter() - processing_started,
+        )
+        return _pending_evaluation_response(answer, next_action="complete")
+
+    logger.info(
+        "Fast next question returned request_id=%s total_seconds=%.3f "
+        "(evaluation continues in background)",
+        request_id,
+        perf_counter() - processing_started,
+    )
+    return _pending_evaluation_response(
+        answer,
+        next_action="next_question",
+        next_question=next_question,
+    )

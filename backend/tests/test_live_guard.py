@@ -250,6 +250,62 @@ class LiveGuardApi(unittest.TestCase):
         self.current = self.other
         self.assertEqual(self.client.post(f"/live-guard/interviews/{d['id']}/command", json={"type": "calibrate"}).status_code, 404)
 
+    # ---------- hand, finger and arm monitoring ----------
+    HAND = {"observed_s": 600, "both_hands_pct": 40, "one_hand_pct": 20, "partial_pct": 5,
+            "no_hands_pct": 35, "arm_only_pct": 20, "moving_pct": 25, "finger_active_pct": 8,
+            "monitoring_quality": "Partial",
+            "events": {"finger_typing_motion": 2, "hidden_arm_movement": 1, "hand_near_face": 1},
+            "timeline": [{"t": 75, "type": "finger_typing_motion", "detail": "Right hand"},
+                         {"t": 190, "type": "hidden_arm_movement", "detail": "Left arm"}]}
+
+    def test_hand_section_waits_for_the_report_and_is_added(self):
+        from app.live_guard.hand_report import build_hand_report_pdf, hand_level
+        d = self._zoom()
+        lg._HAND_PENDING.clear()
+        # the console report is not saved yet -> the section waits
+        res = self.client.post("/live-guard/hand-report", json={"summary": self.HAND, "photos": []})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.content.startswith(b"%PDF"))
+        self.assertEqual(res.headers.get("x-attached-to"), "")
+        self.assertIn(str(self.me.id), lg._HAND_PENDING)
+        # the console saves its report -> the hand section is added to it
+        main = build_hand_report_pdf({"observed_s": 1, "events": {}}, [], "main report stand-in")
+        url = f"/live-guard/interviews/{d['id']}/report"
+        ok = self.client.post(url, files={"pdf": ("r.pdf", main, "application/pdf")}, data={"report": "{}"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        row = self.db.tables[LiveGuardInterview][0]
+        self.assertEqual(row.report_json["hand_monitoring"]["level"], "HIGH")
+        self.assertGreater(len(row.report_pdf), len(main))
+        self.assertNotIn(str(self.me.id), lg._HAND_PENDING)
+        self.assertEqual(hand_level({"events": {}})[0], "LOW")
+
+    def test_hand_section_needs_a_hiring_user(self):
+        self.current = _user(role="candidate", name="Cand")
+        res = self.client.post("/live-guard/hand-report", json={"summary": self.HAND})
+        self.assertIn(res.status_code, (401, 403))
+
+    def test_object_check_yolo(self):
+        import base64, io
+        from unittest import mock
+        from app.services import object_detection as od
+        try:
+            from PIL import Image
+        except Exception:
+            self.skipTest("pillow not installed")
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (90, 90, 90)).save(buf, "JPEG")
+        img = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        fake = {"enabled": True, "persons": 1, "phones": 1, "objects": [], "counts": {},
+                "alerts": [{"type": "phone_detected", "level": "HIGH", "message": "Phone Detected", "conf": 0.7, "image": img}]}
+        with mock.patch.object(od, "check_picture", return_value=fake) as cp:
+            res = self.client.post("/live-guard/object-check", json={"image": img, "run": "r1"})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["alerts"][0]["type"], "phone_detected")
+        self.assertTrue(cp.call_args[0][0].endswith(":r1"))
+        self.current = _user(role="candidate", name="Cand")
+        res = self.client.post("/live-guard/object-check", json={"image": img})
+        self.assertIn(res.status_code, (401, 403))
+
     # ---------- report ----------
     def test_report_upload_and_download(self):
         d = self._zoom()

@@ -306,6 +306,135 @@
       y += 6;
     }
 
+    // ---- v72: the candidate's shared screen
+    const sh = d.screenShare;
+    if (sh && sh.mode && sh.mode !== "off") {
+      ensure(120); heading("Candidate screen (shared in the meeting)");
+      const st = !sh.starts ? "NEVER SEEN" : sh.stops || sh.seenPct < 70 ? "PARTLY SHARED" : "SHARED";
+      font(10, "bold", st === "SHARED" ? GREEN : st === "NEVER SEEN" ? RED : AMBER); doc.text(safe(`Screen share: ${st}${sh.mode === "required" ? " (required)" : " (asked)"}`), M, y); y += 14;
+      bullets([
+        sh.starts ? `Seen in the meeting for ${sh.seenPct}% of the interview, first at ${sh.firstOn}.` : "The candidate's screen was never seen in the meeting picture (not shared, or the meeting layout hid it).",
+        `Share stopped ${sh.stops} time(s)${sh.missing ? `; reported as NOT shared ${sh.missing} time(s)` : ""}.`,
+        ...(sh.faceHiddenSec ? [`Candidate's face NOT visible while sharing: about ${sh.faceHiddenSec} s (${sh.faceHiddenTimes} time(s)) - the meeting layout showed only the screen, so the camera checks could not run then (not counted against the candidate).`] : []),
+        `Large changes on the candidate's screen (window / app / tab switch, or a normal page update): ${sh.changes}${sh.perQ && sh.perQ.length ? " - " + sh.perQ.map((x) => `${x.label}: ${x.n}`).join(", ") : ""}.`,
+        "Look at the photos below for ChatGPT / notes / chat windows. Only the shared screen is visible: a second monitor or a phone is not.",
+      ], { size: 9, color: INK });
+      if (sh.shots && sh.shots.length) {
+        const cols = 3, gap = 8, cw = (W - gap * (cols - 1)) / cols; let col = 0, rowH = 0, rowTop = y;
+        for (const e of sh.shots.slice(0, 12)) {
+          const ih = Math.min(cw * 0.75, cw * (e.h || 9) / (e.w || 16)), cell = ih + 22;
+          if (col === 0) { ensure(cell); rowTop = y; rowH = 0; }
+          const x = M + col * (cw + gap);
+          try { doc.addImage(e.img, "JPEG", x, rowTop, cw, ih); } catch {}
+          font(8, "bold", INK); doc.text(safe(`${e.clock}  ${e.why || ""}`), x, rowTop + ih + 11);
+          rowH = Math.max(rowH, cell); col++;
+          if (col === cols) { y = rowTop + rowH; col = 0; }
+        }
+        if (col !== 0) y = rowTop + rowH;
+        y += 6;
+      }
+    }
+
+    // ---- v84: REPEATED READING PATTERN (same layout as the AI_CHEATING_DETECTION report)
+    // ---- v85: ML EYE MOVEMENT DETECTION - RANDOM FOREST (same sections as the ML_Eye_Movement_RF report)
+    const ml = d.eyeML;
+    if (ml && (ml.trained || ml.frames)) {
+      const f2 = (v, n = 2) => (typeof v === "number" && isFinite(v) ? v.toFixed(n) : "--");
+      const st0 = ml.started_ms || 0;
+      const rel = (ms) => { const s = Math.max(0, (ms - st0) / 1000); return `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(1).padStart(4, "0")}`; };
+      const clock = (ms) => { try { return new Date(ms).toLocaleTimeString([], { hour12: false }); } catch { return "-"; } };
+      const tbl = (head, body, extra) => {
+        doc.autoTable({ startY: y, margin: { left: M, right: M }, tableWidth: W, theme: "grid", head: [head], body,
+          styles: { font: "helvetica", fontSize: 7.2, cellPadding: 2.5, textColor: INK, lineColor: LINE, lineWidth: 0.4, valign: "middle" },
+          headStyles: { fillColor: [28, 27, 58], textColor: 255, fontStyle: "bold" }, ...(extra || {}) });
+        y = doc.lastAutoTable.finalY + 10;
+      };
+      const sub2 = (t) => { ensure(50); font(9.5, "bold", INK); doc.text(safe(t), M, y); y += 8; };
+      const tr = ml.tracker || {}, mt = ml.metrics || {}, ti = ml.training || {};
+      ensure(160); heading(ml.trained ? "Eye Movement Detection - Random Forest" : "Eye Movement Detection - estimated gaze");
+      font(8.5, "normal", GREY);
+      const how = ml.trained
+        ? `Random Forest classifier (9 directions) and regressor (X, Y in cm; centre = 0,0; up = negative Y) trained on the candidate's OWN 9-number calibration (${(ml.screen_cm || [30, 19]).join(" x ")} cm screen).`
+        : `The Random Forest did NOT run (${ml.why || "no calibration"}). X / Y are ESTIMATED from ${ml.mapped ? "the 9-number gaze map" : "the head / eye angles against the candidate's first seconds"} on a ${(ml.screen_cm || [30, 19]).join(" x ")} cm screen - less exact.`;
+      const intro = doc.splitTextToSize(safe(`${how} Repeated reading tracker: CENTER -> ZONE -> CENTER occurrences, each compared with the previous one in the same zone 5-300 s later; MATCH = |dX|, |dY| and |dDistance| all <= 2 cm. Indicators for review, not proof.`), W);
+      doc.text(intro, M, y); y += intro.length * 10 + 4;
+      sub2("1. Report summary");
+      const kv = [["Total Frames Processed", ml.frames], ["Valid Predictions", ml.valid], ["Detection Failures", ml.failures], ["Directions Detected", `${ml.detected} / 9`],
+        ["Session Duration", `${f2(ml.duration_s, 1)} seconds`], ["Unique Directions", ml.detected], ["Total Comparisons", tr.total_comparisons || 0], ["MATCH (flag raised)", tr.match || 0],
+        ["NO MATCH", tr.no_match || 0], ["X tol (cm)", f2(tr.x_tolerance_cm)], ["Y tol (cm)", f2(tr.y_tolerance_cm)], ["Distance tol (cm)", f2(tr.distance_tolerance_cm)],
+        ["Min gap (s)", f2(tr.min_gap_s)], ["Max gap (s)", f2(tr.max_gap_s)]];
+      const body = []; for (let i = 0; i < kv.length; i += 2) body.push([kv[i][0], String(kv[i][1]), kv[i + 1] ? kv[i + 1][0] : "", kv[i + 1] ? String(kv[i + 1][1]) : ""]);
+      tbl(["Metric", "Result", "Metric", "Result"], body);
+      font(8, "normal", GREY); doc.text(safe(`Session started: ${clock(ml.started_ms)}   Session ended: ${clock(ml.ended_ms)}${ml.fail_by && Object.keys(ml.fail_by).length ? "   Failures: " + Object.entries(ml.fail_by).map(([k, v]) => `${k} ${v}`).join(", ") : ""}`), M, y); y += 12;
+      sub2("2. Direction comparison");
+      tbl(["Direction", "Occurrences", "Percentage"], (ml.directions || []).map((x) => [x.dir, String(x.n), `${f2(x.pct)}%`]));
+      { // v87 screen map = draw_screen_map() of the project's visualization.py, for the whole interview
+        const [wc, hc] = (ml.screen_cm || [30, 19]).map(Number);
+        const MW = Math.min(W, 330), MH = MW * hc / wc;
+        ensure(MH + 40); sub2("Screen map - where the candidate looked on the screen during the interview");
+        const x0 = M, y0 = y, BG = [40, 40, 40];
+        const COL = { TOP_LEFT: [0, 150, 255], TOP: [0, 200, 255], TOP_RIGHT: [0, 255, 200], LEFT: [200, 0, 255], CENTER: [0, 220, 0], RIGHT: [255, 200, 0], BOTTOM_LEFT: [255, 0, 180], BOTTOM: [255, 120, 0], BOTTOM_RIGHT: [255, 0, 0] };
+        const GRID = [["TOP_LEFT", "TOP", "TOP_RIGHT"], ["LEFT", "CENTER", "RIGHT"], ["BOTTOM_LEFT", "BOTTOM", "BOTTOM_RIGHT"]];
+        const pct = {}; (ml.directions || []).forEach((r) => { pct[r.dir] = Number(r.pct) || 0; });
+        const top = Math.max(0, ...Object.values(pct));
+        doc.setFillColor(...BG); doc.rect(x0, y0, MW, MH, "F");
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+          const name = GRID[r][c], p = pct[name] || 0, zx = x0 + c * MW / 3, zy = y0 + r * MH / 3;
+          if (p > 0 && top > 0) { const a = 0.18 + 0.67 * p / top; doc.setFillColor(...COL[name].map((v, i) => Math.round(BG[i] + (v - BG[i]) * a))); doc.rect(zx, zy, MW / 3, MH / 3, "F"); }
+          font(6.5, "normal", [255, 255, 255]); doc.text(name.replace("_", " "), zx + 4, zy + 9);
+          font(9, "bold", [255, 255, 255]); doc.text(`${p.toFixed(1)}%`, zx + MW / 3 - 4, zy + MH / 3 - 5, { align: "right" });
+        }
+        doc.setDrawColor(160, 160, 160); doc.setLineWidth(1.2);
+        for (let c = 1; c < 3; c++) doc.line(x0 + c * MW / 3, y0, x0 + c * MW / 3, y0 + MH);   // 2 vertical grid lines
+        for (let r = 1; r < 3; r++) doc.line(x0, y0 + r * MH / 3, x0 + MW, y0 + r * MH / 3);   // 2 horizontal grid lines
+        doc.setDrawColor(255, 255, 255); doc.setLineWidth(1.6); doc.rect(x0, y0, MW, MH, "S"); // outer border
+        const cx = x0 + MW / 2, cy = y0 + MH / 2; doc.setDrawColor(160, 160, 160); doc.setLineWidth(0.8);
+        doc.line(cx - 5, cy, cx + 5, cy); doc.line(cx, cy - 5, cx, cy + 5);                     // centre marker
+        const toPt = (xc, yc) => [x0 + (Math.max(-wc / 2, Math.min(wc / 2, xc)) / wc + 0.5) * MW, y0 + (Math.max(-hc / 2, Math.min(hc / 2, yc)) / hc + 0.5) * MH];
+        doc.setFillColor(205, 205, 205);
+        for (const rec of ml.records || []) if (typeof rec.x === "number" && typeof rec.y === "number") { const [px, py] = toPt(rec.x, rec.y); doc.circle(px, py, 1.1, "F"); }
+        for (const cmp of ml.comparisons || []) {
+          if (cmp.result !== "MATCH") continue;
+          for (const [o, rad] of [[cmp.first || {}, 3.2], [cmp.second || {}, 4.2]]) {
+            if (typeof o.x_cm !== "number" || typeof o.y_cm !== "number") continue;
+            const [px, py] = toPt(o.x_cm, o.y_cm);
+            doc.setFillColor(0, 0, 0); doc.circle(px, py, rad + 1.2, "F"); doc.setFillColor(255, 255, 255); doc.circle(px, py, rad, "F"); doc.setFillColor(220, 38, 38); doc.circle(px, py, rad * 0.45, "F");
+          }
+        }
+        doc.setLineWidth(0.4); y = y0 + MH + 10;
+        font(7.5, "normal", GREY); doc.text(safe(`screen ${wc} x ${hc} cm  -  grey dots = gaze, white/red dots = same spot looked at again (MATCH)`), M, y); y += 14;
+      }
+      if (!ml.trained) { sub2("3. Model performance / 4. Model training"); font(8.5, "normal", GREY); doc.text(safe(`Not available: the Random Forest was not trained (${ml.why || "no calibration"}).`), M, y); y += 12; }
+      if (ml.trained) {
+      sub2("3. Model performance - validation on the candidate's calibration (not the live session)");
+      tbl(["Classifier metric", "Value"], [["Validation method", mt.validation || "--"], ["Accuracy", f2(mt.accuracy)], ["Macro precision", f2(mt.precision_macro)], ["Macro recall", f2(mt.recall_macro)], ["Macro F1-score", f2(mt.f1_macro)], ["Validation samples", String(mt.clf_samples ?? "--")]]);
+      tbl(["Regressor metric", "Value"], [["X MAE", `${f2(mt.mae_x_cm)} cm`], ["Y MAE", `${f2(mt.mae_y_cm)} cm`], ["X RMSE", `${f2(mt.rmse_x_cm)} cm`], ["Y RMSE", `${f2(mt.rmse_y_cm)} cm`], ["Mean distance error", `${f2(mt.mean_distance_error_cm)} cm`], ["Median distance error", `${f2(mt.median_distance_error_cm)} cm`], ["90th percentile error", `${f2(mt.p90_distance_error_cm)} cm`], ["XY-derived direction accuracy", f2(mt.direction_accuracy_from_xy)], ["Validation samples", String(mt.reg_samples ?? "--")]]);
+      sub2("4. Model training information");
+      tbl(["Training detail", "Value"], [["Training samples", String(ti.samples ?? "--")], ["Calibration points", String(ti.targets ?? "--")], ["Screen size", ti.screen || "--"], ["Scikit-learn version", ti.sklearn || "--"], ["Model created", ti.created || "--"]]);
+      }
+      sub2("5. First vs second occurrence comparison");
+      const comps = ml.comparisons || [];
+      if (comps.length) {
+        const rows = [];
+        comps.forEach((c) => {
+          const a = c.first || {}, b = c.second || {}, hit = c.result === "MATCH", hot = hit ? { fillColor: [253, 236, 236] } : {};
+          const cell = (v, extra) => ({ content: String(v), styles: { ...hot, ...(extra || {}) } });
+          rows.push([cell(c.id), cell(c.zone), cell("First"), cell(f2(a.x_cm)), cell(f2(a.y_cm)), cell(f2(a.distance_cm)), cell(`${f2(a.duration_s)} s`), cell(rel(a.start_time * 1000)), cell("--"), cell("--"), cell("--"), cell("--"), cell("--"), cell("--")]);
+          rows.push([cell(c.id), cell(c.zone), cell("Second"), cell(f2(b.x_cm)), cell(f2(b.y_cm)), cell(f2(b.distance_cm)), cell(`${f2(b.duration_s)} s`), cell(rel(b.start_time * 1000)), cell(f2(c.dx_cm)), cell(f2(c.dy_cm)), cell(f2(c.distance_difference_cm)), cell(`${f2(c.gap_s)} s`), cell(c.result, hit ? { textColor: [220, 38, 38], fontStyle: "bold" } : {}), cell(c.flag, hit ? { textColor: [220, 38, 38], fontStyle: "bold" } : {})]);
+        });
+        tbl(["ID", "Zone", "Occ.", "X", "Y", "Dist.", "Dur.", "Start", "dX", "dY", "dDist.", "Gap", "Result", "Flag"], rows);
+      } else { font(8.5, "normal", GREY); doc.text("No comparison: no zone was visited twice 5-300 s apart.", M, y); y += 12; }
+      sub2("6. Evidence for flagged patterns (photos: 'Read the SAME spot again' in the evidence snapshots)");
+      const fl = comps.filter((c) => c.result === "MATCH");
+      tbl(["ID", "Zone", "First occurrence", "Second occurrence", "Start", "End", "Duration"], fl.length ? fl.map((c) => { const a = c.first || {}, b = c.second || {}; return [String(c.id), c.zone, `#${a.id} (${f2(a.x_cm)}, ${f2(a.y_cm)})`, `#${b.id} (${f2(b.x_cm)}, ${f2(b.y_cm)})`, rel(b.start_time * 1000), rel(b.end_time * 1000), `${f2(b.duration_s)} s`]; }) : [["--", "No flagged patterns", "--", "--", "--", "--", "--"]]);
+      sub2("7. All recorded tracker occurrences");
+      const occ = ml.occurrences || [];
+      tbl(["ID", "Zone", "Occ. #", "X (cm)", "Y (cm)", "Dist. (cm)", "Start", "End", "Dur. (s)", "Samples", "Question", "Status"], occ.length ? occ.map((o) => [String(o.id), o.zone, String(o.number), f2(o.x_cm), f2(o.y_cm), f2(o.distance_cm), rel(o.start_time * 1000), rel(o.end_time * 1000), f2(o.duration_s), String(o.samples), o.tag ? `Q${o.tag}` : "-", o.status]) : [["--", "No CENTER -> ZONE -> CENTER occurrence", "", "", "", "", "", "", "", "", "", ""]]);
+      const recs = ml.records || [];
+      sub2(`8. Evidence - live prediction records (${recs.length} of ${ml.records_total ?? recs.length} kept, spread over the interview; Held = blink)`);
+      tbl(["Time", "Clock", "Direction", "X (cm)", "Y (cm)", "Confidence", "Status", "Question"], recs.map((r) => [rel(r.t), clock(r.t), r.dir || "--", f2(r.x), f2(r.y), f2(r.conf), r.status, r.tag ? `Q${r.tag}` : "-"]));
+    }
+
     // ---- question-by-question
     heading("Question-by-question feedback");
     if (!d.rows.length) bullets(["No interviewer questions were detected. Check that the meeting tab audio and the microphone were both shared and recognised."]);

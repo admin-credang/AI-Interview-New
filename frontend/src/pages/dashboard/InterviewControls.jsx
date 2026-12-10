@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import api from "../../services/api";
-import { confirmUiAction, playUiSound } from "../../services/uiSounds";
 import InterviewSettingsForm from "../../components/dashboard/InterviewSettingsForm";
 import StatCard from "../../components/dashboard/StatCard";
 import AddCandidateForm from "../../components/dashboard/controls/AddCandidateForm";
@@ -67,7 +66,6 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
     try {
       const res = await api.post(`/hiring/interviews/${item.id}/status`, { open });
       setAccepting(res.data.accepting);
-      playUiSound("toggle-snap");
     } catch (err) {
       window.alert(err?.response?.data?.detail || "Could not change the interview status.");
     } finally {
@@ -107,7 +105,6 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
         role: inv.role || undefined,
       });
       setInvitations(res.data.invitations);
-      playUiSound("success-tap");
     } catch (err) {
       setNotice({ msg: "", err: err?.response?.data?.detail || "Could not resend the email." });
     } finally {
@@ -117,7 +114,7 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
 
   const removeCandidate = async (inv) => {
     const taken = ["started", "completed", "ended"].includes(inv.status);
-    const ok = confirmUiAction(
+    const ok = window.confirm(
       `Delete ${inv.name || inv.email} from this interview?\n\n` +
         `Their Interview ID (${inv.code || "old invite"}) will stop working.` +
         (taken ? "\nThe interview they already took stays in the Candidates results page." : "")
@@ -132,7 +129,6 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
       });
       setInvitations(res.data.invitations);
       setNotice({ msg: `${inv.name || inv.email} was deleted from this interview.`, err: "" });
-      playUiSound("delete");
     } catch (err) {
       setNotice({ msg: "", err: err?.response?.data?.detail || "Could not delete the candidate." });
     } finally {
@@ -200,7 +196,6 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
               label="Accepting candidates"
               checked={accepting}
               disabled={busy}
-              soundOnSuccess
               onChange={toggleAccepting}
             />
           </div>

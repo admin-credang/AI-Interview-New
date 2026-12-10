@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import api from "../services/api";
+import { playUiSound } from "../services/uiSounds";
 import WizardHeader from "../components/WizardHeader";
 import { FlowSteps } from "../components/dashboard/hiring";
 
@@ -92,6 +93,8 @@ function CreateInterview() {
 
         return;
       }
+
+      playUiSound("success-tap");
 
       /* -----------------------------------------
          Go directly to configuration
@@ -261,6 +264,7 @@ function CreateInterview() {
 
             <button
               type="submit"
+              data-ui-sound="success"
               disabled={loading}
               className="w-full rounded-xl bg-brand-600 hover:bg-brand-700 px-5 py-3 font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >

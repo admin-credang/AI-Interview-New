@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import api from "../../services/api";
+import { playUiSound } from "../../services/uiSounds";
 import { Toggle } from "./hiring";
 import CompanyIntroEditor from "./CompanyIntroEditor";
 import { IconShield } from "./icons";
@@ -103,6 +104,7 @@ export default function InterviewSettingsForm({
       });
 
       setMessage("Saved.");
+      playUiSound("success-tap");
       onSaved?.({
         resumeQuestions,
         followUps: {
@@ -327,6 +329,7 @@ export default function InterviewSettingsForm({
 
       <button
         onClick={save}
+        data-ui-sound="success"
         disabled={saving}
  className="px-8 py-3.5 bg-brand-600 hover:bg-brand-700 text-white rounded-2xl font-bold shadow-lg active:scale-95 transition disabled:opacity-50"
       >

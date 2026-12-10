@@ -130,6 +130,7 @@ export default function Sessions() {
             {rows.map((c) => (
               <tr
                 key={c.session_id}
+                data-ui-sound="swipe-pop"
                 onMouseEnter={() => prefetchCandidate(c.session_id)}
                 onClick={() => navigate(`/dashboard/candidates/${c.session_id}`, { state: { back: "/dashboard/sessions" } })}
                 className="cursor-pointer transition hover:bg-brand-50/40"

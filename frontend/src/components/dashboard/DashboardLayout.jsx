@@ -337,6 +337,7 @@ export default function DashboardLayout() {
       >
         <div
           onClick={() => setMobileOpen(false)}
+          data-ui-sound="soft-pop"
           className={`absolute inset-0 bg-navy-950/50 backdrop-blur-sm transition-opacity ${mobileOpen ? "opacity-100" : "opacity-0"}`}
         />
         <aside
@@ -363,6 +364,7 @@ export default function DashboardLayout() {
           <div className="flex h-16 items-center gap-3 px-4 sm:px-6 lg:px-8">
             <button
               data-plain
+              data-ui-sound="soft-pop"
               aria-label="Open menu"
               onClick={() => setMobileOpen(true)}
               className="rounded-lg p-2 text-white/80 hover:bg-white/10 hover:text-white lg:hidden"

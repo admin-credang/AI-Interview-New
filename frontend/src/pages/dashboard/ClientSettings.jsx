@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import api from "../../services/api";
+import { playUiSound } from "../../services/uiSounds";
 import { Toggle } from "../../components/dashboard/hiring";
 import { IconSettings, IconUsers } from "../../components/dashboard/icons";
 import { RoleResumeDropdown } from "./InterviewControls";
@@ -62,7 +63,7 @@ function ToggleRow({ title, hint, checked, onChange, disabled, label, children }
       {hint && <p className="text-xs text-slate-500 mt-1">{hint}</p>}
       <div className="flex items-center justify-between mt-3 bg-white p-4 rounded-xl border border-slate-200">
         <span className="text-xs font-medium text-slate-600">{checked ? "Enabled" : "Disabled"}</span>
-        <Toggle label={label} checked={checked} disabled={disabled} onChange={onChange} />
+        <Toggle label={label} checked={checked} disabled={disabled} soundOnSuccess onChange={onChange} />
       </div>
       {children}
     </div>
@@ -85,6 +86,7 @@ function ModuleList({ catalog, groups, state, busyKey, onToggle, extras }) {
             label={m.label}
             checked={st.on && parentActive}
             disabled={busyKey === m.key || !parentActive}
+            soundOnSuccess
             onChange={(v) => onToggle(m.key, v)}
           />
         </div>
@@ -123,6 +125,7 @@ function ModuleList({ catalog, groups, state, busyKey, onToggle, extras }) {
                           label={m.label}
                           checked={st.on}
                           disabled={busyKey === m.key}
+                          soundOnSuccess
                           onChange={(v) => onToggle(m.key, v)}
                         />
                       </div>
@@ -169,6 +172,7 @@ function SettingsColumn({
     try {
       const res = await api.post(`/hiring/interviews/${item.id}/status`, { open });
       setAccepting(res.data.accepting);
+      playUiSound("toggle-snap");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not change the interview toggle.");
     } finally {
@@ -184,6 +188,7 @@ function SettingsColumn({
         features: { [key]: value },
       });
       onFeatureState(res.data.features);
+      playUiSound("toggle-snap");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not change this module.");
     } finally {
@@ -199,6 +204,7 @@ function SettingsColumn({
         follow_ups: { enabled: true, count },
       });
       onFollowCount(count);
+      playUiSound("selection-tick");
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not change the follow-up count.");
     } finally {
@@ -213,6 +219,7 @@ function SettingsColumn({
         <select
           value={followCount}
           disabled={busy === "follow_count"}
+          data-no-ui-sound
           onChange={(e) => saveFollowCount(Number(e.target.value))}
           className={`px-3 py-1.5 rounded-lg border ${t.input} text-xs outline-none focus:ring-2 focus:ring-slate-400 bg-white text-slate-900`}
         >
@@ -328,6 +335,7 @@ function EmailStatusBox() {
       const res = await api.post("/hiring/email-test", null, { timeout: 90000 });
       setResult(res.data);
       setStatus(res.data.status || status);
+      if (res.data.sent) playUiSound("success-tap");
     } catch (err) {
       setResult({ sent: false, info: err?.response?.data?.detail || "Test mail failed." });
     } finally {
@@ -363,6 +371,7 @@ function EmailStatusBox() {
       <button
         type="button"
         onClick={sendTest}
+        data-ui-sound="success"
         disabled={busy}
         className="bg-white w-full py-2.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50"
       >
@@ -400,6 +409,7 @@ function InterviewerBox({ item, t, onSaved }) {
         interviewer: { name: name.trim(), email: email.trim().toLowerCase() },
       });
       setMessage("Interviewer saved successfully.");
+      playUiSound("success-tap");
       onSaved?.();
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not save the interviewer.");
@@ -444,6 +454,7 @@ function InterviewerBox({ item, t, onSaved }) {
       <button
         type="button"
         onClick={save}
+        data-ui-sound="success"
         disabled={busy}
         className="bg-white mt-4 w-full py-2.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50"
       >
@@ -590,6 +601,7 @@ function CandidatesColumn({ invitations, t, onResend, resending, emailOn, resume
                   {emailOn && (
                     <button
                       type="button"
+                      data-ui-sound="success"
                       disabled={resending === inv.email || inv.mail_status === "pending"}
                       onClick={() => onResend(inv)}
                       className="bg-white flex-1 py-2 px-3 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition disabled:opacity-50"
@@ -619,6 +631,7 @@ function CandidatesColumn({ invitations, t, onResend, resending, emailOn, resume
                   <div className="flex items-center justify-between pt-1">
                     <button data-plain
                       type="button"
+                      data-ui-sound="delete-success"
                       disabled={resume.resumeBusy === inv.email}
                       onClick={() => resume.removeResume(inv.email)}
                       className="text-[11px] text-rose-600 hover:underline font-bold disabled:opacity-50"
@@ -742,6 +755,7 @@ function AddCandidateColumn({ interviewId, t, onAdded, emailOn, cvOn }) {
 
       onAdded(rows);
       setMessage(note);
+      playUiSound("success-tap");
       setName("");
       setEmail("");
       setPhone("");
@@ -842,6 +856,7 @@ function AddCandidateColumn({ interviewId, t, onAdded, emailOn, cvOn }) {
         <button
           type="button"
           onClick={submit}
+          data-ui-sound="success"
           disabled={busy}
  className="w-full mt-4 py-4 rounded-2xl bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm tracking-wide transition-all disabled:opacity-50 shadow-xl active:scale-[0.99]"
         >
@@ -924,6 +939,7 @@ export default function ClientSettings() {
         role: inv.role || undefined,
       });
       setInvitations(res.data.invitations);
+      playUiSound("success-tap");
     } catch (err) {
       window.alert(err?.response?.data?.detail || "Could not resend the email.");
     } finally {
@@ -958,6 +974,7 @@ export default function ClientSettings() {
       );
       setInvitations(res.data.invitations);
       setResumeMsg(res.data.note || `Resume added for ${email}.`);
+      playUiSound("success-tap");
     } catch (err) {
       setResumeErr(err?.response?.data?.detail || "Could not upload the resume.");
     } finally {
@@ -972,6 +989,7 @@ export default function ClientSettings() {
       const res = await api.patch(`/hiring/interviews/${item.id}/resume`, { email, enabled });
       setInvitations(res.data.invitations);
       setResumeMsg(res.data.note || `Resume questions ${enabled ? "ON" : "OFF"} for ${email}.`);
+      playUiSound("toggle-snap");
     } catch (err) {
       setResumeErr(err?.response?.data?.detail || "Could not change the resume setting.");
     } finally {
@@ -988,6 +1006,7 @@ export default function ClientSettings() {
       });
       setInvitations(res.data.invitations);
       setResumeMsg(`Resume removed for ${email}.`);
+      playUiSound("delete");
     } catch (err) {
       setResumeErr(err?.response?.data?.detail || "Could not remove the resume.");
     } finally {

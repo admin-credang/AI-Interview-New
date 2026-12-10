@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import api from "../../services/api";
+import { confirmUiAction, playUiSound } from "../../services/uiSounds";
 
 const DEFAULT_T = {
   input:
@@ -79,7 +80,7 @@ export default function CompanyIntroEditor({
     if (
       text.trim() &&
       text.trim() !== saved.text.trim() &&
-      !window.confirm("Replace the text you are editing with a new AI draft?")
+      !confirmUiAction("Replace the text you are editing with a new AI draft?")
     ) {
       return;
     }
@@ -108,6 +109,7 @@ export default function CompanyIntroEditor({
       setNotice(
         "Draft ready. Read it, edit anything you like, then approve it below."
       );
+      playUiSound("success-tap");
     } catch (err) {
       const detail = err?.response?.data?.detail;
 
@@ -153,6 +155,11 @@ export default function CompanyIntroEditor({
           ? "Approved. Candidates will hear this before the first question."
           : "Saved as a draft. Candidates will NOT hear it until you approve it."
       );
+      if (textOverride === "") {
+        playUiSound("delete");
+      } else {
+        playUiSound("success-tap");
+      }
     } catch (err) {
       const detail = err?.response?.data?.detail;
 
@@ -193,6 +200,7 @@ export default function CompanyIntroEditor({
         <button
           type="button"
           onClick={generate}
+          data-ui-sound="success"
           disabled={busy || loading}
           className="shrink-0 px-5 py-3 rounded-xl border border-slate-300 bg-slate-100 text-slate-700 text-sm font-semibold hover:bg-slate-100 transition disabled:opacity-50"
         >
@@ -243,6 +251,7 @@ export default function CompanyIntroEditor({
         <button
           type="button"
           onClick={() => persist(true)}
+          data-ui-sound="success"
           disabled={busy || !text.trim() || (saved.approved && !dirty)}
  className="px-6 py-3 bg-brand-600 hover:bg-brand-700 text-white rounded-2xl text-sm font-bold shadow-lg active:scale-95 transition disabled:opacity-50"
         >
@@ -252,6 +261,7 @@ export default function CompanyIntroEditor({
         <button
           type="button"
           onClick={() => persist(false)}
+          data-ui-sound="success"
           disabled={busy || !text.trim()}
           className="bg-white text-navy-800 px-5 py-3 rounded-2xl border border-slate-200 text-sm font-semibold hover:bg-slate-50 transition disabled:opacity-50"
         >
@@ -262,6 +272,7 @@ export default function CompanyIntroEditor({
           <button
             type="button"
             onClick={() => persist(false, "")}
+            data-ui-sound="delete-success"
             disabled={busy}
             className="bg-white px-5 py-3 rounded-2xl border border-rose-500/30 text-rose-700 text-sm font-semibold hover:bg-rose-500/10 transition disabled:opacity-50"
           >

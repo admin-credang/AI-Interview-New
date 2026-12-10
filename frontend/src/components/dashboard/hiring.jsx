@@ -50,13 +50,14 @@ export function StatusBadge({ status }) {
   );
 }
 
-export function Toggle({ checked, onChange, disabled = false, label }) {
+export function Toggle({ checked, onChange, disabled = false, label, soundOnSuccess = false }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      data-ui-sound={soundOnSuccess ? "success" : undefined}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative w-12 h-6 rounded-full transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed ${

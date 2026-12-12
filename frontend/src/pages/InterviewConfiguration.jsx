@@ -338,9 +338,9 @@ function InterviewConfiguration() {
                 disabled={loading}
                 className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-300"
               >
-                <option value="easy">Easy</option>
-                <option value="medium">Medium</option>
-                <option value="hard">Hard</option>
+                <option value="easy">Junior</option>
+                <option value="medium">Intermediate</option>
+                <option value="hard">Senior</option>
               </select>
             </div>
 

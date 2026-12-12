@@ -4,6 +4,7 @@ import api from "../../services/api";
 import { playUiSound } from "../../services/uiSounds";
 import { Toggle } from "./hiring";
 import CompanyIntroEditor from "./CompanyIntroEditor";
+import JobDetailsFields from "./JobDetailsFields";
 import { IconShield } from "./icons";
 
 // Works inside AND outside the dashboard theme provider.
@@ -28,6 +29,7 @@ export default function InterviewSettingsForm({
   // true = only job details + company intro (monitoring, follow-ups and
   // resume questions are switched in Interview Controls > Features)
   jobOnly = false,
+  hideJobDetails = false,
 }) {
   const inputCls = `w-full px-4 py-3 rounded-xl border ${t.input} outline-none focus:ring-2 focus:ring-slate-400 text-sm`;
 
@@ -64,8 +66,8 @@ export default function InterviewSettingsForm({
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const setField = (key) => (e) =>
-    setJob((prev) => ({ ...prev, [key]: e.target.value }));
+  const setField = (key, value) =>
+    setJob((prev) => ({ ...prev, [key]: value }));
 
   const save = async () => {
     setSaving(true);
@@ -274,32 +276,14 @@ export default function InterviewSettingsForm({
         </>
       )}
 
-      {/* JOB DETAILS */}
-      <div className="space-y-4">
-        <div>
-          <h3 className="font-bold">Job details</h3>
-          <p className="text-xs opacity-60">
-            The AI uses all of these (role, location, experience, skills, responsibilities) to write
-            the company introduction. Candidates themselves only see the role.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <input className={inputCls} placeholder="Job role (e.g. Full Stack Developer)" value={job.role} onChange={setField("role")} />
-          <input className={inputCls} placeholder="Company" value={job.company} onChange={setField("company")} />
-          <input className={inputCls} placeholder="Location (e.g. Remote, Chennai)" value={job.location} onChange={setField("location")} />
-          <input className={inputCls} placeholder="Experience (e.g. 0-2 years)" value={job.experience} onChange={setField("experience")} />
-          <input className={inputCls} placeholder="Skills, comma separated" value={job.skillsText} onChange={setField("skillsText")} />
-        </div>
-
-        <textarea
-          rows={4}
-          className={inputCls}
-          placeholder="Responsibilities / what the candidate will do"
-          value={job.responsibilities}
-          onChange={setField("responsibilities")}
+      {!hideJobDetails && (
+        <JobDetailsFields
+          job={job}
+          inputCls={inputCls}
+          onFieldChange={setField}
+          disabled={saving}
         />
-      </div>
+      )}
 
       {/* COMPANY INTRODUCTION (own approve/save buttons) */}
       <CompanyIntroEditor

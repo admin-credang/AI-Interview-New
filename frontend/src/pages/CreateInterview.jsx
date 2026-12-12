@@ -5,6 +5,7 @@ import api from "../services/api";
 import { playUiSound } from "../services/uiSounds";
 import WizardHeader from "../components/WizardHeader";
 import { FlowSteps } from "../components/dashboard/hiring";
+import JobDetailsFields from "../components/dashboard/JobDetailsFields";
 
 function CreateInterview() {
   const navigate = useNavigate();
@@ -19,6 +20,17 @@ function CreateInterview() {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [createdInterviewId, setCreatedInterviewId] = useState(null);
+  const [job, setJob] = useState({
+    role: "",
+    company: "",
+    location: "",
+    experience: "",
+    responsibilities: "",
+    skillsText: "",
+  });
+  const jobInputCls =
+    "w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60";
 
   const handleChange = (event) => {
     const {
@@ -30,6 +42,10 @@ function CreateInterview() {
       ...previous,
       [name]: value,
     }));
+  };
+
+  const handleJobFieldChange = (field, value) => {
+    setJob((previous) => ({ ...previous, [field]: value }));
   };
 
   const handleSubmit = async (event) => {
@@ -60,59 +76,59 @@ function CreateInterview() {
 
     setLoading(true);
 
+    let newlyCreated = false;
+
     try {
-      /* -----------------------------------------
-         Create real interview
-      ----------------------------------------- */
+      let interviewId = createdInterviewId;
 
-      const response = await api.post(
-        "/interviews",
-        {
+      if (!interviewId) {
+        const response = await api.post("/interviews", {
           title: form.title.trim(),
+          description: form.description.trim() || null,
+          duration: Number(form.duration),
+        });
 
-          description:
-            form.description.trim() ||
-            null,
+        interviewId = response.data?.id;
 
-          duration:
-            Number(form.duration),
+        if (!interviewId) {
+          setError("Interview was created, but no interview ID was returned.");
+          return;
         }
-      );
 
-      const interview =
-        response.data;
-
-      /* -----------------------------------------
-         Make sure backend returned ID
-      ----------------------------------------- */
-
-      if (!interview?.id) {
-        setError(
-          "Interview was created, but no interview ID was returned."
-        );
-
-        return;
+        setCreatedInterviewId(interviewId);
+        newlyCreated = true;
       }
 
+      await api.put(`/hiring/interviews/${interviewId}/settings`, {
+        job: {
+          role: job.role,
+          company: job.company,
+          location: job.location,
+          experience: job.experience,
+          responsibilities: job.responsibilities,
+          skills: job.skillsText
+            .split(",")
+            .map((skill) => skill.trim())
+            .filter(Boolean),
+        },
+      });
+
       playUiSound("success-tap");
-
-      /* -----------------------------------------
-         Go directly to configuration
-      ----------------------------------------- */
-
-      navigate(
-        `/interviews/${interview.id}/configuration`
-      );
+      navigate(`/interviews/${interviewId}/configuration`);
 
     } catch (err) {
-      console.error(
-        "Create interview failed:",
-        err
-      );
+      console.error("Create interview failed:", err);
 
+      const detail = err.response?.data?.detail;
       setError(
-        err.response?.data?.detail ||
-          "Unable to create interview. Please try again."
+        (typeof detail === "string"
+          ? detail
+          : detail
+            ? JSON.stringify(detail)
+            : "") ||
+          (createdInterviewId || newlyCreated
+            ? "Interview was created, but Job Details could not be saved. Please try again."
+            : "Unable to create interview. Please try again.")
       );
     } finally {
       setLoading(false);
@@ -161,88 +177,81 @@ function CreateInterview() {
 
         <div className="ui-card p-6 sm:p-8">
 
-          <form
-            onSubmit={handleSubmit}
-            className="space-y-6"
-          >
+          <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
 
-            {/* -----------------------------------------
-                Title
-            ----------------------------------------- */}
+                <label
+                  htmlFor="title"
+                  className="mb-2 block text-sm font-medium text-slate-600"
+                >
+                  Interview Title
+                </label>
 
-            <div>
+                <input
+                  id="title"
+                  name="title"
+                  type="text"
+                  value={form.title}
+                  onChange={handleChange}
+                  placeholder="Example: Python Developer Interview"
+                  disabled={loading || Boolean(createdInterviewId)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+                />
 
-              <label
-                htmlFor="title"
-                className="mb-2 block text-sm font-medium text-slate-600"
-              >
-                Interview Title
-              </label>
+              </div>
 
-              <input
-                id="title"
-                name="title"
-                type="text"
-                value={form.title}
-                onChange={handleChange}
-                placeholder="Example: Python Developer Interview"
+              <div>
+
+                <label
+                  htmlFor="description"
+                  className="mb-2 block text-sm font-medium text-slate-600"
+                >
+                  Description
+                </label>
+
+                <textarea
+                  id="description"
+                  name="description"
+                  value={form.description}
+                  onChange={handleChange}
+                  rows={5}
+                  placeholder="Describe the purpose and expectations of this interview..."
+                  disabled={loading || Boolean(createdInterviewId)}
+                  className="w-full resize-none rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+                />
+
+              </div>
+
+              <div>
+
+                <label
+                  htmlFor="duration"
+                  className="mb-2 block text-sm font-medium text-slate-600"
+                >
+                  Duration (minutes)
+                </label>
+
+                <input
+                  id="duration"
+                  name="duration"
+                  type="number"
+                  min="1"
+                  value={form.duration}
+                  onChange={handleChange}
+                  disabled={loading || Boolean(createdInterviewId)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+                />
+
+              </div>
+
+              <JobDetailsFields
+                job={job}
+                inputCls={jobInputCls}
+                onFieldChange={handleJobFieldChange}
                 disabled={loading}
-                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
+                singleColumn
+                showSectionHeading={false}
               />
-
-            </div>
-
-            {/* -----------------------------------------
-                Description
-            ----------------------------------------- */}
-
-            <div>
-
-              <label
-                htmlFor="description"
-                className="mb-2 block text-sm font-medium text-slate-600"
-              >
-                Description
-              </label>
-
-              <textarea
-                id="description"
-                name="description"
-                value={form.description}
-                onChange={handleChange}
-                rows={5}
-                placeholder="Describe the purpose and expectations of this interview..."
-                disabled={loading}
-                className="w-full resize-none rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
-              />
-
-            </div>
-
-            {/* -----------------------------------------
-                Duration
-            ----------------------------------------- */}
-
-            <div>
-
-              <label
-                htmlFor="duration"
-                className="mb-2 block text-sm font-medium text-slate-600"
-              >
-                Duration (minutes)
-              </label>
-
-              <input
-                id="duration"
-                name="duration"
-                type="number"
-                min="1"
-                value={form.duration}
-                onChange={handleChange}
-                disabled={loading}
-                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition focus:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60"
-              />
-
-            </div>
 
             {/* -----------------------------------------
                 Error
@@ -269,8 +278,12 @@ function CreateInterview() {
               className="w-full rounded-xl bg-brand-600 hover:bg-brand-700 px-5 py-3 font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {loading
-                ? "Creating Interview..."
-                : "Create Interview"}
+                ? createdInterviewId
+                  ? "Saving Job Details..."
+                  : "Creating Interview..."
+                : createdInterviewId
+                  ? "Save Job Details & Continue"
+                  : "Create Interview"}
             </button>
 
           </form>

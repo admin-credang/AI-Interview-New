@@ -93,7 +93,7 @@ export default function Configuration() {
                 </button>
                 <Toggle label="UI sound effects" checked={prefs.uiSounds !== false} onChange={() => toggle("uiSounds")} />
               </div>
-            </Row>              </Row>
+            </Row>
             </div>
           </Card>
 

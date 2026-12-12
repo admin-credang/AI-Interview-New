@@ -15,6 +15,7 @@ document.addEventListener('click', (e) => {
     btn.setAttribute('data-clicked', '')
     setTimeout(() => btn.removeAttribute('data-clicked'), 600)
   }
+})
 
 
 // ------------------------------------------------------------

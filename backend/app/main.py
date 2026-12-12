@@ -1,7 +1,9 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from app.api.interview_speech import router as interview_speech_router
@@ -181,9 +183,29 @@ def initialize_database_compatibility():
 # APPLICATION LIFESPAN
 # =========================================================
 
+def wait_for_database(tries: int = 5, pause_s: float = 2.0) -> bool:
+    """v100: the first connection to a cloud database (Supabase pooler) can fail with
+    "SSL error: unexpected eof while reading"; try a few times before the table setup."""
+    import time as _time
+
+    for attempt in range(1, tries + 1):
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"Database not reachable yet (try {attempt}/{tries}): {str(exc).splitlines()[0]}")
+            engine.dispose()
+            if attempt < tries:
+                _time.sleep(pause_s)
+    print("Database still not reachable - the server starts anyway and reconnects on the first request.")
+    return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    initialize_database_compatibility()
+    if wait_for_database():
+        initialize_database_compatibility()
     yield
 
 
@@ -252,6 +274,31 @@ app.add_middleware(
 # API PREFIX MIDDLEWARE
 # Supports /api/health and /api/auth/login
 # =========================================================
+
+# =========================================================
+# v96: DATABASE CONNECTION DROPPED
+# "server closed the connection unexpectedly" -> the broken connection
+# is thrown away by the pool and the browser gets a clean 503 (with
+# CORS headers) that it retries once automatically, instead of a crash.
+# =========================================================
+
+@app.exception_handler(OperationalError)
+async def database_connection_lost(request: Request, exc: OperationalError):
+    from app.database import engine as _engine, is_db_disconnect
+
+    if not is_db_disconnect(exc):
+        raise exc
+    try:
+        _engine.dispose()  # drop every pooled connection; new ones are opened on demand
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"Database connection was reset ({request.method} {request.url.path}) - the request can be retried.")
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database connection was reset. Please try again.", "code": "db_reconnect"},
+        headers={"Retry-After": "1"},
+    )
+
 
 @app.middleware("http")
 async def strip_api_prefix(request, call_next):

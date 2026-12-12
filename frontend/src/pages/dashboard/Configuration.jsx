@@ -45,7 +45,8 @@ export default function Configuration() {
   const [tab, setTab] = useState("general");
 
   const toggle = (key) => {
-    const next = { ...prefs, [key]: !prefs[key] };
+    // uiSounds is ON unless it is exactly false
+    const next = { ...prefs, [key]: key === "uiSounds" ? prefs.uiSounds === false : !prefs[key] };
     setPrefs(next);
     try {
       localStorage.setItem(PREF_KEY, JSON.stringify(next));
@@ -79,9 +80,20 @@ export default function Configuration() {
               <Row title="Reduce card animations" desc="Turns off the 3D tilt and floating effects on cards.">
                 <Toggle label="Reduce card animations" checked={!!prefs.reduceMotion} onChange={() => toggle("reduceMotion")} />
               </Row>
-              <Row title="Interface sounds" desc="Plays subtle sounds for buttons, tabs, selections and toggles.">
-                <Toggle label="Interface sounds" checked={prefs.uiSounds !== false} onChange={() => toggle("uiSounds")} />
-              </Row>
+            <Row title="UI sound effects" desc="Soft clicks, tabs, selections and success sounds. Never during a candidate's interview.">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  data-plain
+                  data-no-ui-sound
+                  onClick={() => window.dispatchEvent(new CustomEvent("ui-sound", { detail: "success-tap" }))}
+                  className="ui-btn-ghost text-xs"
+                >
+                  Test sound
+                </button>
+                <Toggle label="UI sound effects" checked={prefs.uiSounds !== false} onChange={() => toggle("uiSounds")} />
+              </div>
+            </Row>              </Row>
             </div>
           </Card>
 

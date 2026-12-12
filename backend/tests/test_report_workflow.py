@@ -71,6 +71,11 @@ class Database:
     def flush(self):
         self.flush_count += 1
 
+    def begin_nested(self):  # SAVEPOINT (v94)
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     def commit(self):
         self.commit_count += 1
 
@@ -339,3 +344,44 @@ def test_admin_can_access_another_interviewers_report():
 
     assert result is report
     generate.assert_called_once_with(db=db, session_id=session_id)
+
+
+def test_report_created_by_another_request_at_the_same_time_is_updated():
+    """v94: background job + last answer both create the report -> no duplicate-key crash."""
+    from sqlalchemy.exc import IntegrityError
+
+    session_id = uuid4()
+    existing = SimpleNamespace(overall_score=None, summary=None, report_url=None)
+
+    class RacingDatabase(Database):
+        def __init__(self, records):
+            super().__init__(records)
+            self.report_queries = 0
+
+        def query(self, model):
+            if model is Report:
+                self.report_queries += 1
+                # 1st look: not there yet; after the failed INSERT: the other request's row
+                q = Query(None if self.report_queries == 1 else existing)
+                q.populate_existing = lambda: q
+                return q
+            return super().query(model)
+
+        def flush(self):
+            super().flush()
+            if self.added and self.flush_count == 1:
+                raise IntegrityError("INSERT INTO reports", {}, Exception("duplicate key reports_session_id_key"))
+
+    db = RacingDatabase(
+        {
+            Answer: [SimpleNamespace(id="a", question_id="q", answered_at=datetime(2026, 10, 21, tzinfo=timezone.utc))],
+            Question: [SimpleNamespace(id="q", parent_question_id=None)],
+            Score: [make_score("a", 64)],
+        }
+    )
+
+    result = report_service.generate_interview_report(db, session_id)
+
+    assert result is existing
+    assert result.overall_score == 64
+    assert "64.00/100" in result.summary

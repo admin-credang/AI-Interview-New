@@ -1042,7 +1042,7 @@ export async function transcribeAnswer(
   interviewId,
   blob,
   requestId,
-  { timeoutMs = TRANSCRIBE_TIMEOUT_MS } = {},
+  { timeoutMs = TRANSCRIBE_TIMEOUT_MS, question = "" } = {},
 ) {
   if (!blob || blob.size < 1200) {
     return "";
@@ -1093,6 +1093,8 @@ export async function transcribeAnswer(
 
   const form = new FormData();
   form.append("audio", uploadBlob, `answer.${extension}`);
+  // v99: the question as context -> technical words are spelled correctly
+  if (question) form.append("question", String(question).slice(0, 300));
 
   const startedAt = performance.now();
   let uploadBodySentAt = null;

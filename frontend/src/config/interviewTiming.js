@@ -8,7 +8,7 @@
  *   interview waits this long (thinking time). The answer is never
  *   submitted just because the candidate has not started yet.
  */
-export const SILENCE_SECONDS = 3;
+export const SILENCE_SECONDS = 2.5; // v99: was 3 - the next question comes 0.5 s sooner
 export const THINK_TIME_SECONDS = 20;
 
 /*

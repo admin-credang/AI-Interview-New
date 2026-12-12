@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -162,6 +163,23 @@ def _apply_guard_safety(decision, answer: str, request_id: str):
     return decision
 
 
+_NOT_ANSWER_HINT = re.compile(
+    r"\b(repeat|again|pardon|sorry|what do you mean|didn'?t (get|understand|hear)|"
+    r"can you (explain|tell|give|help)|could you (explain|tell|give|help)|"
+    r"what is the (answer|meaning)|meaning of|clarify|hint|next question|skip)\b",
+    re.I,
+)
+
+
+def obviously_an_answer(answer: str) -> bool:
+    """v99: a long statement with no request / question words is an answer -
+    the AI guard call (1-3 s) is skipped and the next question comes at once."""
+    text = " ".join(str(answer or "").split())
+    if len(text.split()) < 15 or "?" in text:
+        return False
+    return not _NOT_ANSWER_HINT.search(text[:160])
+
+
 def quick_guard(question: str, answer: str, request_id: str = "untracked"):
     """Classify the utterance only (no scoring).
 
@@ -169,6 +187,10 @@ def quick_guard(question: str, answer: str, request_id: str = "untracked"):
     utterance is an answer. Any error / timeout -> None, so a slow AI
     service can never block the interview.
     """
+    if obviously_an_answer(answer):
+        logger.info("Fast guard skipped (clear answer) request_id=%s", request_id)
+        return None
+
     from app.config import settings
     from app.services.evaluation_service import client
     from app.services.interruption_service import (

@@ -124,13 +124,14 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
   };
 
   // download the bullet-point PDF report (same file the interviewer is e-mailed)
-  const downloadPdf = async () => {
-    setBusy("pdf");
+  // v101: ONE report only (4 pages)
+  const downloadPdf = async (full = false) => {
+    setBusy(full ? "pdf-full" : "pdf");
 
     try {
       const res = await api.get(
-        `/hiring/candidates/${sessionId}/report.pdf`,
-        { responseType: "blob" }
+        `/hiring/candidates/${sessionId}/report.pdf${full ? "?full=1" : ""}`,
+        { responseType: "blob", timeout: 120000 }
       );
 
       const url = window.URL.createObjectURL(
@@ -139,7 +140,7 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
 
       const link = document.createElement("a");
       link.href = url;
-      link.download = `interview_report_${data?.candidate?.name || "candidate"}.pdf`;
+      link.download = `interview_report_${data?.candidate?.name || "candidate"}${full ? "_full" : ""}.pdf`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -197,8 +198,8 @@ export default function CandidateDetail({ sessionId: propId, onClose, onSwitch, 
 
         <div className="flex items-center gap-2">
           <button
-            onClick={downloadPdf}
-            disabled={busy === "pdf"}
+            onClick={() => downloadPdf(false)}
+            disabled={busy === "pdf" || busy === "pdf-full"}
             className="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 hover:bg-slate-700 disabled:opacity-60 text-white text-xs font-bold transition"
           >
             {busy === "pdf" ? "Preparing PDF..." : "Download PDF report"}

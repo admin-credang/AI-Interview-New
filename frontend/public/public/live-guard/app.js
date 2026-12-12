@@ -8,7 +8,7 @@ const $ = (id) => _c[id] || (_c[id] = document.getElementById(id));
 const LABEL = {
   face_not_found: "No face", multiple_faces: "Multiple faces", eyes_closed: "Eyes closed",
   looking_down: "Looking down", looking_away: "Looking away", phone_detected: "Phone", phone_use: "Using phone?",
-  voice_mismatch: "Voice but lips still", screen_change: "Shared-screen region changed", tracking_lost: "Video hidden by share", challenge_fail: "Number challenge FAILED", challenge_review: "Number challenge: review", second_voice: "Another voice heard", typing_sound: "Typing sounds",
+  voice_mismatch: "Voice but lips still", screen_change: "Candidate screen changed", screen_share_stopped: "Candidate stopped screen share", screen_share_missing: "Candidate screen NOT shared", screen_face_hidden: "Face hidden by screen share", reading_repeat: "Read the SAME spot again", tracking_lost: "Video hidden by share", challenge_fail: "Number challenge FAILED", challenge_review: "Number challenge: review", second_voice: "Another voice heard", typing_sound: "Typing sounds",
   phone_beside_laptop: "Phone / notes beside laptop?", second_monitor: "Second monitor?", reading_pattern: "Reading-like pattern", ai_answer_text: "ChatGPT / AI-style answer wording", ai_style_jump: "Sudden polished answer (style jump)", id_not_shown: "ID proof NOT shown", id_captured: "ID proof captured"
 };
 const WHOLE_CALL = 1000000;
@@ -50,6 +50,15 @@ let voiceTimer = null, lastMismatchAt = 0, lipChecked = 0, lipStill = 0;
 function noteCandChunk(rms, f0, t) {
   candChunks.push({ t: (t || Date.now()) - 128, rms, f0 }); if (candChunks.length > 8000) candChunks.shift(); /* v58: keep ~34 min (was 800 = 3.4 min: early answers lost their pitch data) */
 }
+// v71: moments when a voice was on the candidate audio but the candidate's lips were still = most likely the INTERVIEWER asking the next question
+// (their voice comes back on the candidate audio). When the microphone missed the question, these moments still start a new Q.
+const turnMarks = [];
+function noteTurn(from, to) {
+  const l = turnMarks[turnMarks.length - 1];
+  if (l && from <= l.to + 2500) { l.from = Math.min(l.from, from); l.to = Math.max(l.to, to); return; }
+  turnMarks.push({ from, to: Math.max(to, from + 256) });
+}
+const TURN_GAP_MS = 20000; // a silence this long after a full answer (20+ words), with no question captured, = the interviewer asked something
 function setPill(id, text, cls) { const el = $(id); if (el) { el.textContent = text; el.className = "pill " + (cls || ""); } }
 
 // ================= v31: second voice + typing sounds (voiceGuard.js) =================
@@ -78,17 +87,18 @@ function voiceTick() {
   try { fusionTick(Date.now()); } catch (e) { console.warn(e); }
   if (!hasTab || !window.CandidateSTT?.active) { setPill("voiceStatus", "Lip-sync needs candidate audio (button 1b)", ""); return; }
   const now = Date.now();
-  let known = 0, still = 0;
+  let known = 0, still = 0, stillFrom = 0, stillTo = 0;
   for (const c of candChunks.filter((x) => now - x.t < 6000)) {
     // v58: the interviewer's own voice can come back on the candidate's audio 1-3 s LATER (candidate's speakers -> their mic -> network), so skip up to 3.5 s after the interviewer spoke
     if (micLoudLog.some((t) => c.t - t > -800 && c.t - t < 3500) || (typeof interviewerUntil === "number" && c.t < interviewerUntil)) continue; // the interviewer was talking: could be an echo, do not judge
     const fr = mouthLog.filter((f) => Math.abs(f.t - c.t) <= 700), withFace = fr.filter((f) => f.v !== null);
     if (fr.length < 2 || withFace.length < fr.length * 0.8) continue; // no face / no data = unknown, never a flag
     known++; const vs = withFace.map((f) => f.v), mx = Math.max(...vs), mn = Math.min(...vs);
-    if (!(mx - mn >= 0.05 || mx >= 0.12)) still++;
+    if (!(mx - mn >= 0.05 || mx >= 0.12)) { still++; if (!stillFrom || c.t < stillFrom) stillFrom = c.t; if (c.t > stillTo) stillTo = c.t; }
   }
   if (known) { lipChecked += known; lipStill += still; }
-  if (known >= 8 && still / known >= 0.85 && now - lastMismatchAt > 20000) { lastMismatchAt = now; raiseEvent("voice_mismatch", `Sound on the candidate's audio for about ${(still * 0.256).toFixed(1)} s while the candidate's lips were not moving (another person speaking, or audio being played).`, work, 0, true); }
+  if (known >= 5 && still / known >= 0.75 && stillFrom) noteTurn(stillFrom, stillTo);
+  if (known >= 6 && still / known >= 0.75 && now - lastMismatchAt > 12000) { /* v78: more sensitive */ lastMismatchAt = now; raiseEvent("voice_mismatch", `Sound on the candidate's audio for about ${(still * 0.256).toFixed(1)} s while the candidate's lips were not moving (another person speaking, or audio being played).`, work, 0, true); }
   const nm = counts.voice_mismatch || 0;
   setPill("voiceStatus", nm ? `ALERT: ${nm} lip-mismatch` : `OK${known ? " · lip-sync checked" : " · listening"}`, nm ? "bad" : "good");
 }
@@ -111,7 +121,7 @@ function screenWatch() {
   let refDiff = 0; for (let i = 0; i < 2304; i++) refDiff += Math.abs(g[i] - scr.ref.g[i]); refDiff /= 2304;
   scr.prev = g;
   if (now - scr.refAt > 3000) { scr.ref = { g, hist }; scr.refAt = now; }
-  if (now - scr.armedAt > 3000 && (diff >= 20 || (hd >= 0.3 && refDiff >= 14))) {
+  if (now - scr.armedAt > 3000 && (diff >= 15 || (hd >= 0.25 && refDiff >= 11))) { /* v78: more sensitive */
     if (raiseEvent("screen_change", `Large visual change detected in the selected candidate-shared screen region (possible app/window switch or normal page update).`, shotRegion(src, r), 2000, true)) { scr.changes++; scr.ref = { g, hist }; scr.refAt = now; }
   }
   setPill("screenStatus", scr.changes ? `ALERT: ${scr.changes} change(s)` : "Watching (no change)", scr.changes ? "bad" : "good");
@@ -150,6 +160,174 @@ function layoutWatch(src, W, H) {
 }
 // true when the face is missing AND the shared picture changed (big layout change / black screen) after the face was last seen
 const layoutLost = () => lastFaces !== 1 && ((layoutShiftAt > 0 && layoutShiftAt >= lastFaceAt - 1500) || layoutDark);
+// ================= v85: ML EYE MOVEMENT - RANDOM FOREST (ML_Eye_Movement_RF) =================
+// The 9-number gaze calibration also trains the candidate's own Random Forest on the server (22 eye features per frame ->
+// 9 directions + X / Y cm). Then every frame's features go to the server once a second: direction, X / Y, and the project's
+// repeated reading tracker (CENTER -> ZONE -> CENTER, same spot again within 2 cm = MATCH = flag + photo).
+const EML = { w: 30, h: 19, run: "", trained: false, queue: [], timer: null, sending: false, calls: 0, summary: null, why: "" };
+const emlPost = (url, body, timeout) => (typeof window.__lgApiPost === "function" ? window.__lgApiPost(url, body, timeout) : Promise.reject(new Error("open the Live Guard from the AI Interview app (logged in) for the ML eye model")));
+async function emlTrain(samples) {
+  if (!running) return;
+  if (samples.length < 40) { EML.why = `only ${samples.length} usable eye frames during the 9 numbers`; return say("ML eye model: not enough clear eye frames during the 9 numbers - run calibration 3 again with the face well lit."); }
+  EML.run = EML.run || `r${t0}`;
+  say("ML eye model: training the candidate's Random Forest from the 9 numbers…");
+  try {
+    const r = await emlPost("/live-guard/eye-ml/train", { run: EML.run, samples, screen_w: EML.w, screen_h: EML.h }, 60000);
+    if (!r?.enabled) { EML.why = r?.reason || "not installed on the server"; return say("ML eye model: " + EML.why); }
+    if (!r.ok) { EML.why = r.reason || "training failed"; return say("ML eye model: " + EML.why); }
+    EML.trained = true; EML.queue = [];
+    say(`ML eye model ready (validation: direction accuracy ${r.metrics?.accuracy != null ? r.metrics.accuracy.toFixed(2) : "-"}, mean error ${r.metrics?.mean_distance_error_cm != null ? r.metrics.mean_distance_error_cm.toFixed(1) + " cm" : "-"}). Every frame is now placed on the candidate's screen.`);
+  } catch (e) { EML.why = e?.message || "server not reachable"; say("ML eye model: " + EML.why); }
+}
+function emlFeed(m, now) {
+  if (!EML.trained || !running || EML.queue.length > 900) return;
+  const ef = m.ef;
+  EML.queue.push({ t: now, status: ef ? (ef.ok ? "OK" : ef.status) : "NO_FACE", f: ef && ef.ok ? ef.f : null, tag: currentItem?.mainNo || null });
+}
+async function emlFlush(final) {
+  if (!EML.trained || EML.sending) return;
+  const frames = EML.queue.splice(0, EML.queue.length);
+  if (!frames.length && !final) return;
+  EML.sending = true; EML.calls++;
+  try {
+    const r = await emlPost("/live-guard/eye-ml/frames", { run: EML.run, frames, summary: !!final || EML.calls % 20 === 0 }, 20000);
+    for (const c of r?.matches || []) {
+      const b = c.second || {};
+      raiseEvent("reading_repeat", `ML (Random Forest): looked at the SAME spot again - ${c.zone} (${b.x_cm}, ${b.y_cm} cm), dX ${c.dx_cm}, dY ${c.dy_cm}, dDistance ${c.distance_difference_cm} cm, ${c.gap_s}s after the previous look`, work, 0, true);
+    }
+    if (r?.summary) EML.summary = r.summary;
+    if (r?.live) { SM.rfAt = Date.now(); smDraw({ x: r.live.x, y: r.live.y, rawX: r.live.raw_x, rawY: r.live.raw_y, direction: r.live.dir, label: `Random Forest ${Math.round((r.live.conf || 0) * 100)}%${r.live.held ? " (blink, held)" : ""}` }); }
+  } catch { /* next time */ } finally { EML.sending = false; }
+}
+function emlStart() { Object.assign(EML, { run: `r${t0}`, trained: false, queue: [], calls: 0, summary: null, why: "" }); clearInterval(EML.timer); EML.timer = setInterval(() => emlFlush(false), 1000); }
+
+// ================= v84: REPEATED READING PATTERN (readingPattern.js, from AI_CHEATING_DETECTION) =================
+// Gaze position on the candidate's screen (cm from the centre): with the 9-number gaze map the real screen position,
+// without it an estimate from the head / eye angles against the candidate's own first seconds. Every CENTER -> ZONE ->
+// CENTER look is compared with the first look in that zone; the same distance again (<= 2 cm) = MATCH = flag.
+const rpS = { rp: null, base: null, cal: [] };
+function rpStart() {
+  rpS.base = null; rpS.cal = [];
+  rpS.rp = window.ReadingPattern ? ReadingPattern.create({
+    screenW: EML.w, screenH: EML.h,
+    // with the Random Forest running, the server's tracker raises the flag (no double alert)
+    onMatch: (m) => { if (!EML.trained) raiseEvent("reading_repeat", `Looked at the SAME spot again: ${m.zone} (${m.second.x_cm}, ${m.second.y_cm} cm), dX ${m.dx_cm}, dY ${m.dy_cm}, dDistance ${m.distance_difference_cm} cm, ${m.gap_s}s after the previous look - reading something placed there?`, work, 0, true); },
+  }) : null;
+}
+function rpFeed(m, now) {
+  const rp = rpS.rp; if (!rp || !running) return;
+  const ok = m.faces === 1 && !m.fclosed;
+  const W2 = rp.config.screenW / 2, H2 = rp.config.screenH / 2;
+  if (ok && typeof m.gx === "number" && typeof m.gy === "number") rpS.mapped = true;
+  if (ok && typeof m.gx === "number" && typeof m.gy === "number") { smEstimate((m.gx - 0.5) * 2 * W2, (m.gy - 0.5) * 2 * H2, now, "9-number gaze map"); return rp.push(now, (m.gx - 0.5) * 2 * W2, (m.gy - 0.5) * 2 * H2, true, currentItem?.mainNo || null); }
+  const g = m.g;
+  if (!ok || !g || typeof g.yaw !== "number") return rp.push(now, NaN, NaN, false, currentItem?.mainNo || null, m.faces === 0 ? "NO_FACE" : m.faces > 1 ? "MULTI_FACE" : m.fclosed ? "BLINK" : "NO_GAZE");
+  if (!rpS.base) { // the candidate's own centre = the median of the first ~4 s of clear frames
+    if (!m.off && !m.downNow) rpS.cal.push(g);
+    if (rpS.cal.length < 40) return;
+    const med = (k) => { const a = rpS.cal.map((x) => x[k]).filter((v) => typeof v === "number").sort((p, q) => p - q); return a.length ? a[a.length >> 1] : null; };
+    rpS.base = { yaw: med("yaw"), pitch: med("pitch"), irisX: med("irisX"), eyeV: med("eyeV") };
+  }
+  const b = rpS.base, d = (k, lim) => (typeof g[k] === "number" && typeof b[k] === "number" ? (g[k] - b[k]) / lim : null);
+  const xs = [d("yaw", 0.09), d("irisX", 0.2)].filter((v) => v !== null), ys = [d("pitch", 0.06), d("eyeV", 0.2)].filter((v) => v !== null);
+  if (!xs.length || !ys.length) return rp.push(now, NaN, NaN, false, currentItem?.mainNo || null, "NO_GAZE");
+  const nx = xs.reduce((p, q) => p + q, 0) / xs.length, ny = ys.reduce((p, q) => p + q, 0) / ys.length;
+  smEstimate(nx * W2, ny * H2, now, "estimate");
+  rp.push(now, nx * W2, ny * H2, true, currentItem?.mainNo || null);
+}
+// v87 live screen map (draw_screen_map of the project): Random Forest prediction from the server, else the estimate
+const SM = { lastDraw: 0, rfAt: 0 };
+function smDraw(o) {
+  const cv = $("smCanvas"); if (!cv || !window.ReadingPattern?.drawScreenMap) return;
+  try { ReadingPattern.drawScreenMap(cv.getContext("2d"), { w: cv.width, h: cv.height - 18, screenW: EML.w, screenH: EML.h, ...o }); } catch { /* drawing only */ }
+}
+setTimeout(() => smDraw({ label: "waiting for Start" }), 0);
+function smEstimate(x, y, now, how) {
+  if (EML.trained && now - SM.rfAt < 3000) return; // the Random Forest is drawing
+  if (now - SM.lastDraw < 150) return; SM.lastDraw = now;
+  smDraw({ x, y, direction: ReadingPattern.directionOf(x, y, EML.w, EML.h), label: how });
+}
+
+// ================= v72: candidate screen share (screenShare.js) =================
+// The candidate shares the ENTIRE screen in the meeting; the meeting tab the interviewer shares then shows it next to the candidate's camera.
+// It is found automatically (no box drawing), followed (shared / stopped / big changes) and photographed for the report.
+const SS = window.ScreenShare ? ScreenShare.createTracker() : null;
+const ss = { hiddenMs: 0, hiddenTimes: 0, hidden: false, warnAt: 0, askedAt: 0, manual: false, shots: [], lastShot: 0, lastMissing: 0, timer: null, log: [], cv: document.createElement("canvas") };
+ss.cv.width = 192; ss.cv.height = 108;
+const ssMode = () => ($("ssMode")?.value || "off");
+const ssPlatform = () => ($("ssPlatform")?.value || "meet");
+function ssUi() {
+  const m = $("ssMsg"); if (m && window.ScreenShare) m.value = ScreenShare.message(ssPlatform());
+  const tip = $("ssTip"); if (tip && window.ScreenShare) tip.textContent = ScreenShare.VIEW_TIP[ssPlatform()] || "";
+  const su = $("ssSetup"); if (su && window.ScreenShare) { su.textContent = ScreenShare.SETUP[ssPlatform()] || ""; su.style.display = ssMode() === "off" ? "none" : ""; }
+  if (ssMode() === "off") setPill("ssStatus", "Off", "");
+  else if (!running) setPill("ssStatus", "Send the message, then Start", "");
+}
+function ssPixelBox(b) { const W = latestVF ? latestVF.displayWidth : video.videoWidth, H = latestVF ? latestVF.displayHeight : video.videoHeight; if (!W || !b) return null; const ix = b.w * 0.01, iy = b.h * 0.01; return { x: Math.round((b.x + ix) * W), y: Math.round((b.y + iy) * H), w: Math.round((b.w - 2 * ix) * W), h: Math.round((b.h - 2 * iy) * H) }; }
+function ssFaceInShare(nx, ny) { const st = SS && SS.state; if (!st || !st.on || !st.box) return false; const b = st.box; return nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h; }
+function ssShot(src, r) { const c = shotRegion(src, r); try { return { img: c.toDataURL("image/jpeg", 0.62), w: c.width, h: c.height }; } catch { return null; } }
+function ssTick() {
+  if (!SS || !running || ssMode() === "off" || !stream?.active) return;
+  const src = latestVF || video, W = latestVF ? latestVF.displayWidth : video.videoWidth, H = latestVF ? latestVF.displayHeight : video.videoHeight; if (!W || !H) return;
+  const now = Date.now(); if (!ss.askedAt) ss.askedAt = now;
+  let found = null;
+  try {
+    const g = ss.cv.getContext("2d", { willReadFrequently: true }); g.drawImage(src, 0, 0, W, H, 0, 0, 192, 108);
+    const fb = crop || (autoBox && !autoBox.whole ? autoBox : null), face = fb ? { x: fb.x / W, y: fb.y / H, w: fb.w / W, h: fb.h / H } : null;
+    found = ScreenShare.findShare(g.getImageData(0, 0, 192, 108).data, 192, 108, face);
+  } catch (e) { console.warn(e); }
+  const change = SS.update(found, now), st = SS.state, s = Math.round((now - t0) / 1000);
+  window.__lgShareBox = st.on && st.box ? { ...st.box } : null; // the hand monitor (parent page) skips people inside the shared screen
+  if (change === "started" || change === "moved") {
+    ss.log.push({ s, what: change });
+    if (!ss.manual) { screenBox = ssPixelBox(st.box); scr.prev = null; scr.ref = null; scr.refAt = 0; scr.armedAt = now; }
+    if (change === "started") { say("Candidate's screen share found - it is now followed automatically (orange box)."); if ($("shareKind") && $("shareKind").value === "unknown") $("shareKind").value = "monitor"; }
+  }
+  if (change === "stopped") {
+    ss.log.push({ s, what: "stopped" });
+    raiseEvent("screen_share_stopped", "The candidate's shared screen disappeared from the meeting (share stopped or the layout changed). Ask them to share the ENTIRE screen again.", fullShot(), 0, true);
+    if (!ss.manual) { screenBox = null; scr.prev = null; scr.ref = null; }
+  }
+  if (!st.on && ssMode() === "required" && now - ss.askedAt > 60000 && now - ss.lastMissing > 120000) {
+    ss.lastMissing = now;
+    raiseEvent("screen_share_missing", "Screen share was REQUIRED but the candidate's screen is not visible in the meeting picture (for 60 s or more).", fullShot(), 0, true);
+  }
+  if (st.on && st.box && now - ss.lastShot >= 30000) { // a photo of the candidate's screen every 30 s for the report
+    const r = ssPixelBox(st.box), sh = r && ssShot(src, r);
+    if (sh) { ss.lastShot = now; ss.shots.push({ s, clock: fmt(s), why: "every 30 s", ...sh }); if (ss.shots.length > 24) ss.shots.splice(1, 1); }
+  }
+  // v74: the screen is shared but the candidate's FACE is gone from the meeting picture (the meeting app shows only the screen)
+  const hidden = st.on && now - Math.max(lastFaceAt, st.firstOnAt || 0, t0) > 6000;
+  if (hidden) ss.hiddenMs += 2000;
+  if (hidden && !ss.hidden) {
+    ss.hiddenTimes++; ss.log.push({ s, what: "face hidden" });
+    raiseEvent("screen_face_hidden", "The candidate's camera is NOT visible while their screen is shared - the meeting shows only the screen. Change the meeting layout (side-by-side) so the face is watched too.", fullShot(), 0, true);
+  }
+  ss.hidden = hidden;
+  const fw = $("ssFaceWarn");
+  if (fw) { fw.style.display = hidden ? "" : "none"; if (hidden) fw.textContent = "⚠ Candidate's FACE is not visible while the screen is shared - face / eye / phone checks are paused. FIX: " + (ScreenShare.FACE_FIX[ssPlatform()] || ""); }
+  if (hidden && now - ss.warnAt > 15000) { ss.warnAt = now; say("Candidate's face is hidden by the screen share. " + (ScreenShare.FACE_FIX[ssPlatform()] || "")); }
+  const seen = st.seenMs + st.offMs ? Math.round((100 * st.seenMs) / (st.seenMs + st.offMs)) : 0;
+  if (hidden) setPill("ssStatus", "Screen SHARED, but candidate FACE NOT visible - change the meeting layout", "bad"); else
+  setPill("ssStatus", st.on ? `Candidate screen SHARED · seen ${seen}% · ${scr.changes} change(s)` : ssMode() === "required" ? `NOT shared yet${st.stops ? ` · stopped ${st.stops}×` : ""} - send the message` : `Waiting for the candidate's screen…${st.stops ? ` (stopped ${st.stops}×)` : ""}`, st.on ? "good" : ssMode() === "required" ? "bad" : "");
+  const th = $("ssThumb");
+  if (th) { const tg = th.getContext("2d"); tg.fillStyle = "#1f2430"; tg.fillRect(0, 0, th.width, th.height); const r = screenBox; if (r) { try { tg.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, th.width, th.height); } catch {} } else { tg.fillStyle = "#9aa3b2"; tg.font = "12px sans-serif"; tg.fillText(st.on ? "" : "Candidate screen not visible yet", 10, th.height / 2); } }
+}
+function ssStart() { if (!SS) return; SS.reset(); ss.hiddenMs = 0; ss.hiddenTimes = 0; ss.hidden = false; ss.warnAt = 0; ss.askedAt = 0; ss.shots = []; ss.lastShot = 0; ss.lastMissing = 0; ss.log = []; ss.manual = false; clearInterval(ss.timer); ss.timer = setInterval(() => { try { ssTick(); } catch (e) { console.warn(e); } }, 2000); ssUi(); }
+function ssStop() { clearInterval(ss.timer); ss.timer = null; window.__lgShareBox = null; }
+function ssReport(items) { // the numbers + photos for the report
+  if (!SS || ssMode() === "off") return { mode: "off" };
+  const st = SS.state, tot = st.seenMs + st.offMs, seenPct = tot ? Math.round((100 * st.seenMs) / tot) : 0;
+  const ch = timeline.filter((t) => t.type === "screen_change");
+  const perQ = items.filter((it) => !it.follow).map((it, k, arr) => {
+    const a = Math.round(((it.startedAt || 0) - t0) / 1000), b = arr[k + 1] ? Math.round(((arr[k + 1].startedAt || 0) - t0) / 1000) : Infinity;
+    return { label: it.label, n: ch.filter((t) => t.s >= a && t.s < b).length };
+  }).filter((x) => x.n);
+  const shots = ss.shots.slice();
+  evidence.filter((e) => e.type === "screen_change" || e.type === "screen_share_stopped").forEach((e) => shots.push({ s: e.s, clock: e.clock, why: e.label, img: e.img, w: e.w, h: e.h }));
+  shots.sort((x, y) => x.s - y.s);
+  return { faceHiddenSec: Math.round(ss.hiddenMs / 1000), faceHiddenTimes: ss.hiddenTimes, mode: ssMode(), platform: ssPlatform(), seenPct, starts: st.starts, stops: st.stops, firstOn: st.firstOnAt ? fmt(Math.round((st.firstOnAt - t0) / 1000)) : "", changes: ch.length, perQ, missing: counts.screen_share_missing || 0, manual: ss.manual, shots: shots.slice(0, 30) };
+}
 function fullShot() { const v = latestVF || video, W = latestVF ? latestVF.displayWidth : video.videoWidth, H = latestVF ? latestVF.displayHeight : video.videoHeight; if (!W) return work; const c = document.createElement("canvas"), sc = Math.min(1, 640 / W); c.width = Math.round(W * sc); c.height = Math.round(H * sc); try { c.getContext("2d").drawImage(v, 0, 0, W, H, 0, 0, c.width, c.height); } catch {} return c; }
 const tileCv = document.createElement("canvas");
 async function locateTiles(src, W, H) { // whole picture + 5 zoomed parts (a thumbnail face is only visible when zoomed in)
@@ -271,7 +449,7 @@ function calBegin() {
   if (!running) return say("Press Start first, then run the gaze calibration.");
   if (!cal.win || cal.win.closed) cal.win = window.open("calibration.html", "proctorCal", "width=900,height=620");
   det.contentWindow.postMessage({ __aiProctor: true, type: "clearGazeMap" }, "*");
-  Object.assign(cal, { active: true, step: 0, samples: [], retried: false, fit: null });
+  Object.assign(cal, { active: true, step: 0, samples: [], retried: false, fit: null, ml: [] });
   say("GAZE CALIBRATION: share the window \"Look at the number\" in the meeting (candidate views it FULL SCREEN). Then it runs by itself: the candidate looks at each glowing number and says it (about 3 s each, 9 numbers).");
   setPill("gazeStatus", "Running 1/9", "");
   setTimeout(() => calNext(), 2500);
@@ -289,6 +467,10 @@ function calFeed(m) {
   const now = Date.now();
   if (cal.phase === "settle") { if (now >= cal.until) { cal.phase = "measure"; cal.until = now + 1800; cal.buf = []; } return; }
   if (m.g) cal.buf.push(m.g);
+  if (m.ef && m.ef.ok && m.ef.f) { // v85: 22 eye features for the candidate's own Random Forest (number position in cm on a 30 x 19 cm screen)
+    const [tx, ty] = CAL_POS[cal.step - 1];
+    cal.ml.push({ f: m.ef.f, x: (tx - 0.5) * 0.9 * EML.w, y: (ty - 0.5) * 0.9 * EML.h, target: cal.step - 1 });
+  }
   if (now < cal.until) return;
   cal.phase = "";
   if (cal.buf.length < 5) { // face not seen: try this number once more, then give up
@@ -303,6 +485,7 @@ function calFeed(m) {
 }
 function calFinish() {
   cal.active = false; calSend({ type: "done" });
+  emlTrain(cal.ml || []);
   det.contentWindow.postMessage({ __aiProctor: true, type: "fitGazeMap", samples: cal.samples }, "*");
   say("Calculating the candidate's screen from the 9 numbers…");
 }
@@ -484,6 +667,7 @@ window.addEventListener("message", (e) => {
     const W = latestVF ? latestVF.displayWidth : video.videoWidth, H = latestVF ? latestVF.displayHeight : video.videoHeight;
     if (m.box && W) {
       const fw = m.box.w * W, fh = m.box.h * H, cx = (m.box.x + m.box.w / 2) * W, cy = (m.box.y + m.box.h / 2) * H;
+      if (ssFaceInShare(cx / W, cy / H)) return; // v72: a face INSIDE the candidate's shared screen (e.g. their own meeting window) is not the candidate's camera
       let w = Math.max(fw * 3.0, fh * 3.0 * 4 / 3), h = w * 0.75; w = Math.min(w, W); h = Math.min(h, H);
       const nb = { x: Math.max(0, Math.min(W - w, cx - w / 2)), y: Math.max(0, Math.min(H - h, cy - h * 0.5)), w, h };
       const first = !autoBox || autoBox.whole;
@@ -516,6 +700,7 @@ window.addEventListener("message", (e) => {
     // v66: with the head / eyes DOWN or AWAY the mouth landmarks are unreliable (lips look still while talking): unknown, never "lips still"
     mouthLog.push({ t: now, v: m.faces === 1 && typeof m.mouth === "number" && !m.downNow && !m.off ? m.mouth : null }); while (mouthLog.length > 160) mouthLog.shift();
     calFeed(m); selfCalFeed(m); chalFeed(m, now);
+    if (!(chal.on && now >= chal.T0 - 1500 && now <= chalEnd() + 1500)) { try { rpFeed(m, now); emlFeed(m, now); } catch (e) { console.warn(e); } }
     const inCh = chal.on && now >= chal.T0 - 1500 && now <= chalEnd() + 1500;
     lastFaces = m.faces; if (m.faces === 1) lastFaceAt = now;
     qualityN++; if (m.faces !== 1) qualityBad++;
@@ -691,7 +876,7 @@ window.onmouseup = () => {
   if (drag && Math.abs(drag.w) > 40 && Math.abs(drag.h) > 40)
   {
     const b = { x: Math.min(drag.x, drag.x + drag.w), y: Math.min(drag.y, drag.y + drag.h), w: Math.abs(drag.w), h: Math.abs(drag.h) };
-    if (pickMode === "screen") { screenBox = b; pickMode = "face"; scr.prev = null; scr.ref = null; scr.refAt = 0; scr.changes = 0; scr.armedAt = 0; $("clearScreen").style.display = ""; setPill("screenStatus", "Watching selected region", "good"); say("Screen-region monitoring ON. Large changes in the selected region will be flagged; this may also include normal content changes, so check the snapshot."); }
+    if (pickMode === "screen") { ss.manual = true; screenBox = b; pickMode = "face"; scr.prev = null; scr.ref = null; scr.refAt = 0; scr.changes = 0; scr.armedAt = 0; $("clearScreen").style.display = ""; setPill("screenStatus", "Watching selected region", "good"); say("Screen-region monitoring ON. Large changes in the selected region will be flagged; this may also include normal content changes, so check the snapshot."); }
     else crop = b;
   }
   drag = null;
@@ -756,7 +941,9 @@ function applyUtt(u) {
   if (mr === "Echo") { u.role = "Candidate"; u.echo = true; u.q = parser.current ? (parser.current.groupSeq || parser.current.seq) : 0; return; }
   u.echo = false;
   u.role = mr || roleOfUtt(u);
-  parser.feed(u.role, u.text, u.at, !singleStream || !!u.forced, u.forced === "Interviewer");
+  const turnQ = u.role === "Candidate" && !u.forced && splitAtTurn(u) === "question";
+  if (turnQ) u.role = "Interviewer";
+  parser.feed(u.role, u.text, u.at, !singleStream || !!u.forced || turnQ, u.forced === "Interviewer" || turnQ);
   currentItem = parser.current;
   u.q = currentItem ? (currentItem.groupSeq || currentItem.seq) : 0; // v35: pieces cut from one "question not captured" answer share the webcam window of the first piece // which question this line belongs to (used by the full-conversation part of the report)
   // v45: the parser may have taken an "interviewer" line for the candidate's answer (heard on the interviewer microphone): then it counts as ANSWER TIME for the
@@ -764,6 +951,26 @@ function applyUtt(u) {
   const parsedAsAnswer = !!currentItem && currentItem.lastAnswerAt === u.at && u.forced !== "Interviewer";
   if (u.role === "Candidate" || parsedAsAnswer) { candidateSpeakingUntil = Math.max(candidateSpeakingUntil, u.at + 1600); lastCandActivity = u.at; }
   else if (u.forced === "Interviewer" || Analysis.isQuestion(u.text)) interviewerUntil = Math.max(interviewerUntil, Math.max(u.at, u.seenAt || 0) + 2500);
+}
+// v71: the microphone missed the interviewer's question. Start a new Q when the interviewer was heard on the candidate audio (lips still) since the
+// last answer line, or after a long silence. A short line spoken INSIDE that moment is the question itself.
+function splitAtTurn(u) {
+  const cur = parser.current; if (!cur || cur.follow) return;
+  const i = utts.indexOf(u); let prev = null;
+  for (let k = i - 1; k >= 0; k--) if (utts[k].role === "Candidate" && !utts[k].echo) { prev = utts[k]; break; }
+  // v82: a short interviewer remark ("okay", "hmm", "good") heard by the mic does NOT mean the next question was captured: only a
+  // longer interviewer line inside the turn means the mic got the question (the normal question logic then starts the new Q itself)
+  const ivLong = (p) => p.role === "Interviewer" && String(p.text || "").split(/\s+/).filter(Boolean).length >= 4;
+  const ivSince = utts.some((p, k) => k < i && ivLong(p) && p.at >= (cur.qAt || cur.startedAt));
+  const lastEnd = prev ? Math.max(prev.endAt || 0, prev.at) : (cur.startedAt || 0);
+  const words = String(cur.answer || "").split(/\s+/).filter(Boolean).length;
+  const inTurn = turnMarks.find((m) => u.at >= m.from - 1500 && u.at <= m.to + 500);
+  const turn = inTurn || turnMarks.find((m) => m.from >= lastEnd - 1000 && m.to <= u.at + 500);
+  if (turn && words >= 8 && !(ivSince && utts.some((p) => ivLong(p) && p.at >= turn.from - 2000 && p.at <= turn.to + 2000))) {
+    if (inTurn && u.text.split(/\s+/).length <= 25) { u.turnQ = true; return "question"; } // the interviewer's own words, heard on the candidate audio
+    parser.newUnasked(turn.from, "voice"); return;
+  }
+  if (!ivSince && words >= 20 && prev && u.at - lastEnd >= TURN_GAP_MS) parser.newUnasked(u.at - 1, "pause"); // v82: also after a captured question
 }
 function renderRoles() {
   const el = $("roleInfo"); if (!el) return;
@@ -1114,6 +1321,7 @@ $("start").onclick = async () => {
   try { idBegin(); } catch (e) { console.warn("idBegin", e); } // v47: snapshot now + automatic ID check
   clearInterval(voiceTimer); voiceTimer = setInterval(voiceTick, 1000);
   if ($("pickScreen")) $("pickScreen").disabled = false;
+  ssStart(); rpStart(); emlStart();
   if ($("clearScreen")) $("clearScreen").disabled = false;
   if ($("gazecal")) $("gazecal").disabled = false;
   if ($("gazecal2")) $("gazecal2").disabled = false;
@@ -1158,7 +1366,13 @@ function speechFlow(seq) { // v51: seq can also be an ARRAY (a question that was
     // hesitations: fillers + immediate word repeats ("I said, I said")
     let hes = (text.match(HESITATE) || []).length;
     const toks = text.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
-    for (let i = 1; i < toks.length; i++) if (toks[i].length > 1 && toks[i] === toks[i - 1]) hes++;
+    let reps = 0;
+    for (let i = 1; i < toks.length; i++) if (toks[i].length > 1 && toks[i] === toks[i - 1]) reps++;
+    for (let i = 3; i < toks.length; i++) if (toks[i] === toks[i - 2] && toks[i - 1] === toks[i - 3] && toks[i] !== toks[i - 1]) reps++; // "we can we can"
+    // v82: when 1 word in 8+ is a straight repeat ("bolian bolian", "tuple tuple tuple") the speech-to-text stuttered on unclear audio:
+    // those repeats are NOT the candidate hesitating, so they must not make a read answer look like "thinking"
+    const garbled = toks.length >= 20 && reps / toks.length >= 0.07; // v83: was 12%
+    hes += garbled ? Math.min(reps, 2) : reps;
     // pauses between the pieces of the answer
     let pauseMs = 0, maxPauseMs = 0;
     for (let i = 1; i < cand.length; i++) { const gap = cand[i].at - endOf(cand[i - 1]); if (gap > 1200) { pauseMs += gap; maxPauseMs = Math.max(maxPauseMs, gap); } }
@@ -1198,17 +1412,69 @@ function speechFlow(seq) { // v51: seq can also be an ARRAY (a question that was
       if (runs.length >= 6) { const m = runs.reduce((a, b) => a + b, 0) / runs.length, sd = Math.sqrt(runs.reduce((a, b) => a + (b - m) * (b - m), 0) / runs.length); rhythm = { runs: runs.length, cv: Math.round(sd / m * 100) / 100, avgS: Math.round(m * 0.256 * 10) / 10 }; }
     }
     const aiText = window.AiAnswer ? AiAnswer.analyse(text, { words, hes, fluent, thinkMs, f0sd }) : null; // v50: ChatGPT-style wording
-    return { ansStartAt: ansStart, ansEndAt: ansEnd, words, hes, fluent, pauseRatio, maxPauseMs, thinkMs, typing, voice2, bookish, f0sd, rhythm, aiText, phoneEv, phoneEvAt, ansStartS: Math.round((ansStart - t0) / 1000) };
+    // v82: more clues while THIS answer ran: the candidate's shared screen changed (window / tab switch), sound while the lips were still,
+    // and the hand monitor's arm / hand / YOLO alerts (sent in by the parent page with their wall-clock time)
+    const inAns = (e) => t0 + e.s * 1000 >= ansStart - 1500 && t0 + e.s * 1000 <= ansEnd + 1500;
+    const screenCh = timeline.filter((e) => e.type === "screen_change" && inAns(e)).length;
+    const lipsStill = timeline.filter((e) => e.type === "voice_mismatch" && inAns(e)).length;
+    const hev = (Array.isArray(window.__lgHandEvents) ? window.__lgHandEvents : []).filter((e) => e.at >= ansStart - 1500 && e.at <= ansEnd + 1500);
+    const isArm = (e) => /arm|reaching|hand_near|repeated_hand|hands_below|finger/.test(e.type);
+    const armRaw = hev.filter(isArm).length;
+    // v83: 77 arm alerts in 7 min = about one every 6 s on every answer -> that is the candidate's (or the camera's) normal level,
+    // not cheating. Count only what is ABOVE 1.5x the whole-interview rate, and a reaching-down / hand-at-face always.
+    const allArm = (Array.isArray(window.__lgHandEvents) ? window.__lgHandEvents : []).filter(isArm);
+    const spanAll = allArm.length > 1 ? Math.max(60000, allArm[allArm.length - 1].at - allArm[0].at) : 0;
+    const expected = spanAll ? (allArm.length / spanAll) * Math.max(1000, ansEnd - ansStart + 3000) : 0;
+    const special = hev.filter((e) => /reaching|hand_near/.test(e.type)).length;
+    const armEv = Math.max(special, Math.round(Math.max(0, armRaw - 1.5 * expected))), armBase = Math.round(expected * 10) / 10;
+    const yoloPhone = hev.filter((e) => e.type === "yolo_phone" || e.type === "phone_use_suspected").length;
+    const yoloObj = hev.filter((e) => e.type === "yolo_object" || e.type === "yolo_extra_person").length;
+    const readRepeat = timeline.filter((e) => e.type === "reading_repeat" && inAns(e)).length;
+    return { ansStartAt: ansStart, ansEndAt: ansEnd, words, hes, fluent, pauseRatio, maxPauseMs, thinkMs, typing, voice2, bookish, f0sd, rhythm, aiText, phoneEv, phoneEvAt, garbled, screenCh, lipsStill, armEv, armRaw, armBase, yoloPhone, yoloObj, readRepeat, ansStartS: Math.round((ansStart - t0) / 1000) };
   } catch (e) { console.warn("speechFlow", e); return FLOW_DEFAULT(); }
 }
 const fmtDT = (d) => { const p = (n) => String(n).padStart(2, "0"); const M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; return `${p(d.getDate())} ${M[d.getMonth()]} ${d.getFullYear()}, ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const MON_LABEL = { looking_away: "Looking away from the screen", face_not_found: "Face not visible", looking_down: "Looking down (eyes or head, phone / notes?)", eyes_closed: "Eyes closed for a long time", multiple_faces: "More than one face in the frame", phone_detected: "Phone-like object seen", phone_use: "Looked at a phone-like object (phone seen, then looked down / away)", voice_mismatch: "Sound on the candidate's audio while the lips were not moving", screen_change: "Selected shared-screen region changed (review snapshot; may be normal content)", tracking_lost: "Candidate video hidden by the screen-share layout (tracking unavailable, NOT counted against the candidate)", challenge_fail: "Random-number challenge failed (not looking at / not saying the numbers)", challenge_review: "Random-number challenge: partly failed, review", second_voice: "A different voice was heard on the candidate audio (someone prompting / a recording?)", typing_sound: "Keyboard-like clicks heard on the candidate audio while a question / answer was running (searching / chatting?)", phone_beside_laptop: "Repeated looks to the SAME side while answering (phone / notes beside the laptop?), stronger when a phone was also seen", second_monitor: "Repeated looks in the same direction outside the screen across several answers (second monitor?)", reading_pattern: "Eye movement + speech together look like reading rather than thinking (needs 2+ independent clues)" };
+const MON_LABEL = { looking_away: "Looking away from the screen", face_not_found: "Face not visible", looking_down: "Looking down (eyes or head, phone / notes?)", eyes_closed: "Eyes closed for a long time", multiple_faces: "More than one face in the frame", phone_detected: "Phone-like object seen", phone_use: "Looked at a phone-like object (phone seen, then looked down / away)", voice_mismatch: "Sound on the candidate's audio while the lips were not moving", screen_change: "Selected shared-screen region changed (review snapshot; may be normal content)", tracking_lost: "Candidate video hidden by the screen-share layout (tracking unavailable, NOT counted against the candidate)", challenge_fail: "Random-number challenge failed (not looking at / not saying the numbers)", challenge_review: "Random-number challenge: partly failed, review", second_voice: "A different voice was heard on the candidate audio (someone prompting / a recording?)", typing_sound: "Keyboard-like clicks heard on the candidate audio while a question / answer was running (searching / chatting?)", phone_beside_laptop: "Repeated looks to the SAME side while answering (phone / notes beside the laptop?), stronger when a phone was also seen", second_monitor: "Repeated looks in the same direction outside the screen across several answers (second monitor?)", reading_pattern: "Eye movement + speech together look like reading rather than thinking (needs 2+ independent clues)", screen_share_stopped: "Candidate stopped the screen share (or the meeting layout hid it)", screen_share_missing: "Screen share was required but the candidate's screen was not visible", screen_face_hidden: "Candidate's face hidden by the screen-share layout (NOT counted against the candidate)", reading_repeat: "Repeated reading pattern MATCH: looked at the SAME spot of the screen again (centre -> zone -> centre, distance within 2 cm)" };
 const shortLabel = (l) => l.replace(" follow-up", "+");
 function download(blob, name) { const url = URL.createObjectURL(blob), a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }
 
 // v38: the report must ALWAYS reach the interviewer. (1) a failed attempt can be repeated (End used to do nothing the 2nd time because running was already false),
 // (2) if the PDF cannot be built, the complete Q&A + conversation is saved as an .html file instead, (3) download buttons stay on the page after the report.
 let reportFailed = false;
+function showReportViewer(url, name, opened, makeFull) { // v76: see / open / save the PDF (the URL is kept until this page is closed)
+  let box = document.getElementById("reportView");
+  if (!box) { box = document.createElement("div"); box.id = "reportView"; box.style.cssText = "margin:10px 0;padding:10px;border:2px solid #6d3fe0;border-radius:10px;background:#fff"; $("status").insertAdjacentElement("afterend", box); }
+  box.innerHTML = "";
+  const btn = (text, css) => { const a = document.createElement("a"); a.textContent = text; a.style.cssText = "padding:8px 14px;border-radius:8px;font-weight:600;text-decoration:none;cursor:pointer;" + css; return a; };
+  const bar = document.createElement("div"); bar.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px";
+  const title = document.createElement("b"); title.textContent = "Interview report: " + name; title.style.marginRight = "6px";
+  const open = btn("Open report in a new tab", "background:#15965b;color:#fff"); open.href = url; open.target = "_blank"; open.rel = "noopener";
+  const save = btn("Save PDF", "background:#6d3fe0;color:#fff"); save.href = url; save.download = name;
+  const fr = document.createElement("iframe"); fr.src = url; fr.title = "Interview report"; fr.style.cssText = "width:100%;height:85vh;border:1px solid #e2e4ee;border-radius:8px";
+  const print = btn("Print / Save as PDF", "border:1px solid #6d3fe0;color:#6d3fe0");
+  print.onclick = (e) => { e.preventDefault(); try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch { window.open(url, "_blank"); } };
+  const tip = document.createElement("div"); tip.className = "muted"; tip.style.cssText = "font-size:12px;margin-top:4px;width:100%";
+  tip.textContent = (opened ? "The report also opened in a new tab. " : "Pop-ups are blocked: use 'Open report in a new tab'. ") +
+    "Nothing is downloaded automatically. If your antivirus (e.g. Avast) removes a saved PDF, use 'Print / Save as PDF', or add the Downloads folder as an exception in the antivirus.";
+  const parts = [title, open, save, print];
+  if (makeFull) { // v90: the report is SHORT by default; this builds the long one (every table, photo and answer)
+    const full = btn("Full report", "border:1px solid #1c1b3a;color:#1c1b3a");
+    full.onclick = (e) => {
+      e.preventDefault(); full.textContent = "Building full report…";
+      setTimeout(() => {
+        try {
+          const fu = URL.createObjectURL(makeFull().output("blob"));
+          full.textContent = "Full report"; full.href = fu; full.target = "_blank"; full.download = name.replace(/\.pdf$/i, "") + "_full.pdf"; full.onclick = null;
+          if (!window.open(fu, "_blank")) full.click();
+        } catch (err) { full.textContent = "Full report failed - retry"; console.error(err); }
+      }, 30);
+    };
+    parts.push(full);
+  }
+  bar.append(...parts, tip);
+  box.append(bar, fr);
+  try { box.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
+}
 function showDownloadButtons(files) { // files: [{ label, blob|doc, name }]  - a click is a user gesture, so the browser can never block it
   let box = document.getElementById("dlBox");
   if (!box) { box = document.createElement("div"); box.id = "dlBox"; box.style.cssText = "margin:10px 0;display:flex;gap:8px;flex-wrap:wrap"; $("status").insertAdjacentElement("afterend", box); }
@@ -1226,9 +1492,21 @@ function emergencyTextReport(why) { // no scoring, no PDF: just everything that 
   const html = `<!doctype html><meta charset="utf-8"><title>Interview text report</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 16px}h2{border-bottom:1px solid #ddd;margin-top:24px}</style><h1>Interview text report</h1><p>The full PDF could not be built (${E(why)}). Everything that was captured is below.</p>${qa}<h2>Full conversation</h2>${tr}`;
   return new Blob([html], { type: "text/html;charset=utf-8" });
 }
+// v76: the report OPENS in a new tab (no automatic download: an antivirus such as Avast can quarantine a downloaded PDF).
+// The tab is opened right at the click on End (a click may open a tab; later the browser would block it) and shows the report when it is ready.
+let reportTab = null;
+function openReportTab() {
+  try {
+    reportTab = window.open("", "_blank");
+    if (reportTab) reportTab.document.write('<!doctype html><title>Interview report</title><body style="font:16px system-ui,sans-serif;margin:48px;color:#1c1b3a"><h2>Preparing the interview report…</h2><p>Please wait a few seconds. The report will open here automatically.</p></body>');
+  } catch { reportTab = null; }
+}
+function reportTabMessage(html) { try { if (reportTab && !reportTab.closed) { reportTab.document.body.innerHTML = html; } } catch {} }
 async function finish() {
+  if (running || reportFailed) openReportTab();
   try { await finishInner(); }
   catch (e) {
+    reportTabMessage("<h2>The report could not be built</h2><p>Go back to the Live Interview Guard tab and click <b>End &amp; generate report</b> again.</p>");
     console.error(e); reportFailed = true; $("end").disabled = false;
     say("The PDF report could not be finished (" + (e.message || e) + "). Click 'End & generate report' again to retry.");
   }
@@ -1239,6 +1517,7 @@ async function finishInner() {
   running = false; window.__lgRunning = false; clearInterval(voiceTimer); voiceTimer = null;
   screenBox = null; pickMode = "face"; scr.prev = null; scr.ref = null; scr.changes = 0; setPill("screenStatus", "Off", "");
   if ($("pickScreen")) $("pickScreen").disabled = true;
+  ssStop();
   if ($("clearScreen")) { $("clearScreen").disabled = true; $("clearScreen").style.display = "none"; }
   if ($("gazecal")) $("gazecal").disabled = true; if ($("gazecal2")) $("gazecal2").disabled = true; if ($("chalbtn")) $("chalbtn").disabled = true; if (chal.on && !chal.evalSent) chalCancel(); clearInterval(selfCal.timer); selfCal.on = false; try { calAbort("Interview ended."); } catch {}
   worker?.terminate(); worker = null;
@@ -1271,9 +1550,9 @@ async function finishInner() {
   const lvKey = window.CandidateLevel ? CandidateLevel.norm($("clevel")?.value) : "intermediate"; // v47: Junior / Intermediate / Senior
   const identity = idFinalize(); // v47: candidate snapshot + ID snapshot + status
   let rows = items.map((item) => ({ item, score: Analysis.scoreAnswer(item) }));
-  let scoringNote = "Scores are an offline estimate (keyword relevance, structure, technical vocabulary, fluency). Accuracy and Technical knowledge are approximations; add an AI key on the start page for semantic scoring. Webcam indicators are not proof of misconduct.";
+  let scoringNote = "Scores are a free offline estimate (topic answer bank, keyword relevance, structure, technical vocabulary, fluency). Accuracy and Technical knowledge are approximations. Webcam indicators are not proof of misconduct.";
   const key = ($("apiKey")?.value || "").trim();
-  if (items.some((i) => i.answer.trim())) {
+  if (key && items.some((i) => i.answer.trim())) { // v73: free mode - the paid AI scoring runs ONLY when a key is typed (no server call otherwise)
     try {
       say("Scoring answers with the AI model…");
       const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 25000);
@@ -1389,15 +1668,25 @@ async function finishInner() {
   };
   const eyeRows = gazeRows.map((r) => [labelOf(r.question), r.a.assessed ? r.a.gaze + "%" : "-", String(r.glances || 0), r.a.assessed ? (r.a.reading ? "Yes" : "No") : "-", r.a.line || r.a.obs, r.a.assessed ? r.a.risk + " " + r.a.points + "/100" : "-"]);
   MON_LABEL.id_not_shown = "No ID proof was shown to the camera at the start"; MON_LABEL.ai_answer_text = "Answer worded like ChatGPT / an AI (answers)"; MON_LABEL.ai_style_jump = "Answer much more polished than the candidate's other answers";
-  const order = ["ai_answer_text", "ai_style_jump", "id_not_shown", "face_not_found", "eyes_closed", "multiple_faces", "phone_detected", "phone_use", "voice_mismatch", "screen_change", "tracking_lost", "challenge_fail", "challenge_review", "second_voice", "typing_sound", "phone_beside_laptop", "second_monitor", "reading_pattern"];
+  const order = ["ai_answer_text", "ai_style_jump", "id_not_shown", "face_not_found", "eyes_closed", "multiple_faces", "phone_detected", "phone_use", "voice_mismatch", "reading_repeat", "screen_change", "screen_share_stopped", "screen_share_missing", "tracking_lost", "challenge_fail", "challenge_review", "second_voice", "typing_sound", "phone_beside_laptop", "second_monitor", "reading_pattern"];
   const monitoring = order.filter((k) => counts[k]).map((k) => `${MON_LABEL[k]}: ${counts[k]} time(s)`);
+  clearInterval(EML.timer);
+  if (EML.trained) { try { await Promise.race([emlFlush(true), new Promise((r) => setTimeout(r, 12000))]); } catch {} }
+  const screenShare = ssReport(items);
+  if (EML.summary && EML.summary.trained) { const s = EML.summary, tr = s.tracker || {}; monitoring.push(`ML eye movement (Random Forest, the candidate's own 9-number calibration): ${s.valid} of ${s.frames} frames predicted, ${s.detected} / 9 directions; repeated reading tracker ${tr.match || 0} MATCH (flag raised) of ${tr.total_comparisons || 0} comparison(s). Details in the "ML Eye Movement Detection" section.`); }
+  else if (EML.why) monitoring.push(`ML eye movement (Random Forest) did not run: ${EML.why}. Run calibration 3 (9 numbers) to use it.`);
+  if (rpS.rp && !(EML.summary && EML.summary.trained)) { const rs = rpS.rp.summary(); monitoring.push(`Eye movement (estimated gaze, no Random Forest): ${rs.valid} of ${rs.frames} frames placed on the screen, ${rs.detected} / 9 directions; repeated reading tracker ${rs.tracker.match} MATCH (flag raised) of ${rs.tracker.total_comparisons} comparison(s). Details in the "Eye Movement Detection" section.`); }
+  if (screenShare.mode !== "off") monitoring.push(`Candidate screen share (${screenShare.mode === "required" ? "required" : "asked"}): ${screenShare.starts ? `seen in the meeting for ${screenShare.seenPct}% of the interview (first at ${screenShare.firstOn}), stopped ${screenShare.stops} time(s), large screen changes ${screenShare.changes} time(s)${screenShare.perQ.length ? " (" + screenShare.perQ.map((x) => `${x.label} ${x.n}x`).join(", ") + ")" : ""}` : "the candidate's screen was NEVER seen in the meeting picture"}${screenShare.missing ? `; reported as not shared ${screenShare.missing} time(s)` : ""}. ${screenShare.faceHiddenSec ? ` The candidate's FACE was not visible while sharing for about ${screenShare.faceHiddenSec} s (${screenShare.faceHiddenTimes} time(s)) because the meeting layout showed only the screen: that time was NOT watched by the camera checks and is NOT counted against the candidate.` : ""} Photos are in the "Candidate screen" section.`);
   if (counts.tracking_lost) monitoring.push(`NOTE: the candidate's video was hidden by the screen-share layout ${counts.tracking_lost} time(s). That time was NOT scored as looking away or reading. Tip: in Zoom use View > Side-by-side mode (or Gallery view) while a screen is shared, so the face stays big.`);
   monitoring.push(`Pattern analysis: phone / notes beside the laptop - ${ins.phoneBeside.answers ? `same-side looks (${ins.phoneBeside.side}) in ${ins.phoneBeside.answers} of ${ins.phoneBeside.ofAnswers} answers` : "no repeated same-side pattern"}; second monitor - ${ins.secondMonitor.insufficient ? "not enough tracked answers to judge" : ins.secondMonitor.level + (ins.secondMonitor.direction ? " (" + ins.secondMonitor.direction + ")" : "")}; thinking vs reading - ${ins.thinkingReading.THINKING} thinking, ${ins.thinkingReading.MIXED} mixed, ${ins.thinkingReading.READING} reading-like, ${ins.thinkingReading.INSUFFICIENT} not assessable. Screen share: ${ins.shareText}.`);
   chalRuns.forEach((c, i) => monitoring.push(`Random-number challenge ${i + 1} (${c.clock}): ${c.level}. ${c.text} (${c.why.join('; ')}).`));
   monitoring.push(vg ? `Voice check: ${vg.log.length} voice window(s) of about 1.5 s analysed; ${vg.clusters} distinct voice(s) heard (${hasTab ? "1 expected on the candidate audio" : "2 expected in microphone-only mode: interviewer + candidate"}); another voice reported ${counts.second_voice || 0} time(s). A different voice is reported when it is heard on its own; two people talking at exactly the same moment cannot be separated reliably.` : "Voice check did not run.");
   monitoring.push(hasTab ? `Typing sounds: keyboard-like clicks on the candidate's audio during a question / answer ${counts.typing_sound || 0} time(s) (${typingBursts.length} burst(s) in total). Zoom / Meet noise suppression can hide typing, so no clicks does not prove no typing.` : "Typing-sound check did NOT run (needs the candidate's own audio, button 1b).");
   { // v50: the interviewer's question was not heard clearly: an audio / network / microphone problem on the interviewer's side, never counted against the candidate
-    const nQInf = items.filter((i) => /inferred|corrected/i.test(i.qNote || "")).length, nQBad = items.filter((i) => i.uncaptured || /^\(Question (not captured|heard unclearly)/.test(i.question || "")).length;
+    // v71: one question is counted once (an "inferred" question is also "uncaptured": it was counted twice -> "2 question(s)" for 1 question)
+    const isInf = (i) => /inferred|corrected/i.test(i.qNote || ""), nQInf = items.filter(isInf).length, nQBad = items.filter((i) => !isInf(i) && (i.uncaptured || /^\(Question (not captured|heard unclearly)/.test(i.question || ""))).length;
+    const nTurn = items.filter((i) => i.splitBy === "voice").length + utts.filter((u) => u.turnQ).length, nPause = items.filter((i) => i.splitBy === "pause").length;
+    if (nTurn + nPause) monitoring.push(`Question split without the interviewer microphone: ${nTurn} new question(s) started where the interviewer's voice was heard on the candidate audio (candidate's lips still)${nPause ? `, ${nPause} after a silence of ${TURN_GAP_MS / 1000} s+ following a full answer` : ""}. Check these questions with the recording.`);
     if (nQInf + nQBad) monitoring.push(`Interviewer's question not captured clearly in ${nQInf + nQBad} question(s): probably an audio / network / microphone problem on the interviewer's side (NOT the candidate). ${nQInf} question(s) were worked out from the candidate's answer and are marked "inferred"; ${nQBad} could not be recovered.`);
   }
   monitoring.push(identity.enabled ? `Identity check (automatic): ${identity.status === "captured" ? "candidate snapshot and ID snapshot captured (see the Identity verification section)" : identity.status === "not_shown" ? "NO ID was shown: " + identity.reason : "ID not captured: " + identity.reason}${identity.idType ? " Candidate said the ID is: " + identity.idType + "." : ""}` : "Identity check: switched off.");
@@ -1457,14 +1746,22 @@ async function finishInner() {
     timeline: timeline.map((t) => ({ clock: fmt(t.s), s: t.s, label: LABEL[t.type] || t.type, type: t.type, detail: t.detail })),
     level: lvKey, levelEval, identity,
     candidate: $("cname").value, email: $("cmail").value, role: $("crole").value, started: fmtDT(new Date(t0)), generated: fmtDT(new Date()),
+    screenShare,
+    readingPattern: rpS.rp ? { ...rpS.rp.summary(), t0, mapped: !!rpS.mapped } : null,
+    // v86: ONE eye movement section: the Random Forest when it ran, else the same report from the estimated gaze
+    eyeML: EML.summary && EML.summary.trained ? EML.summary : rpS.rp ? { ...rpS.rp.summary(), why: EML.why || "calibration 3 (9 numbers) was not run, so no Random Forest was trained", mapped: !!rpS.mapped } : null,
     duration: `${Math.floor(dur / 60)} min ${dur % 60} sec`, summary, rows, eye, eyeRows, aiRows, aiFlagLines, structureSummary, aiJumps: styleJumps.map((j) => j.why), monitoring, speakerNotes, scoringNote
   };
   const base = `Interview_Report_${($("cname").value || "Candidate").replace(/[^a-z0-9_-]+/gi, "_")}`;
   const audioBlob = await Promise.race([stopRecording(), new Promise((r) => setTimeout(() => r(null), 6000))]); // v38: a stuck recorder must never block the PDF
   try {
     const { doc, nonLatin } = ReportPDF.generate(data);
-    doc.save(base + ".pdf");
-    showDownloadButtons([{ label: "PDF report again", doc, name: base + ".pdf" }]);
+    // v76: Generate -> OPEN (new tab + viewer on this page) -> Save only when the interviewer clicks it. Nothing is downloaded automatically.
+    const pdfUrl = URL.createObjectURL(doc.output("blob"));
+    let opened = false;
+    try { if (reportTab && !reportTab.closed) { reportTab.location.href = pdfUrl; opened = true; } } catch {}
+    if (!opened) { try { opened = !!window.open(pdfUrl, "_blank"); } catch {} }
+    showReportViewer(pdfUrl, base + ".pdf", opened, () => ReportPDF.generate({ ...data, full: true }).doc);
     try {
       const json = { candidate: data.candidate, email: data.email, role: data.role, level: lvKey, levelEval, identity: { enabled: identity.enabled, status: identity.status, reason: identity.reason, idType: identity.idType, said: identity.said, startClock: identity.startClock, idClock: identity.idClock, idCardShaped: !!identity.idSnap?.cardLike }, started: data.started, generated: data.generated, duration: data.duration,
         finalStatus: data.finalStatus, reasons: data.finalReasons, monitoringQuality: data.monitoringQuality, challenge: chalRuns, voice: vg ? { clusters: vg.clusters, windows: vg.log.slice(-300), secondVoiceAlerts: counts.second_voice || 0, typingBursts: typingBursts.length } : null, trackingQuality: data.trackQ, flagCounts: counts, timeline: data.timeline, fusion: fusionSegs, insights: ins, screenChanges: scr.changes, durationSec: dur, evidence: evidence.map(({ img, w, h, ...e }) => e),
@@ -1478,9 +1775,10 @@ async function finishInner() {
         + items.map((i) => `<h2>${E(i.label)}</h2><div class="q">${E(i.question)}${i.qNote ? ` <i>[${E(i.qNote)}]</i>` : ""}</div><div class="a">${E(i.answer || "(no answer captured)")}</div>`).join("");
       download(new Blob([html], { type: "text/html;charset=utf-8" }), base + "_full_text.html");
     }
-    say(`PDF report downloaded (${base}.pdf). ${items.length} question(s) analysed${nonLatin ? "; non-English text can't be drawn in the PDF, so the full text was saved as an .html file as well" : ""}.`);
+    say(`PDF report ready and opened${opened ? " in a new tab" : " below (allow pop-ups to open it in a new tab)"} (${base}.pdf). ${items.length} question(s) analysed${nonLatin ? "; non-English text can't be drawn in the PDF, so the full text was saved as an .html file as well" : ""}.`);
   } catch (e) { // v38.1: no text report any more; the End button stays clickable so the PDF can be retried
     console.error(e); reportFailed = true;
+    reportTabMessage("<h2>The report could not be built</h2><p>Go back to the Live Interview Guard tab and click <b>End &amp; generate report</b> again.</p>");
     say("Could not build the PDF (" + (e.message || e) + "). Click 'End & generate report' again to retry.");
   }
   stopAudioCapture(); stopFrameReader();
@@ -1512,3 +1810,13 @@ function updateQWarn() {
       : `${unc} answer(s) have no captured question. Type the missing question in the box above ("Add line", role Interviewer), or use the ✎ fix question button.`;
   } else el.style.display = "none";
 }
+// v72: candidate screen share card
+(function ssWire() {
+  const keep = (id, k) => { const el = $(id); if (!el) return; try { const v = localStorage.getItem(k); if (v) el.value = v; } catch {} el.addEventListener("change", () => { try { localStorage.setItem(k, el.value); } catch {} ssUi(); }); };
+  try { const p = new URLSearchParams(location.search).get("platform"); if (p && $("ssPlatform") && !localStorage.getItem("lg_ss_platform")) $("ssPlatform").value = p.toLowerCase(); } catch {}
+  keep("ssMode", "lg_ss_mode"); keep("ssPlatform", "lg_ss_platform");
+  $("ssCopy")?.addEventListener("click", async () => { const t = $("ssMsg")?.value || ""; try { await navigator.clipboard.writeText(t); say("Message copied - paste it in the meeting chat for the candidate."); } catch { $("ssMsg")?.select(); say("Press Ctrl+C to copy the message, then paste it in the meeting chat."); } });
+  $("ssDraw")?.addEventListener("click", () => { if (!stream?.active) return say("First click '1. Share meeting WINDOW / TAB'."); if (!running) return say("Start the interview first, then draw the box."); pickMode = "screen"; say("Drag a box around the candidate's shared screen in the preview."); });
+  $("ssAuto")?.addEventListener("click", () => { ss.manual = false; screenBox = SS && SS.state.on ? ssPixelBox(SS.state.box) : null; scr.prev = null; scr.ref = null; say("Candidate screen: automatic finding is ON again."); });
+  ssUi();
+})();

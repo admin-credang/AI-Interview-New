@@ -165,6 +165,7 @@ def _transcribe_with(
     temperature: float = 0.0,
     use_prompt: bool = True,
     timeout: float | None = None,
+    context: str = "",
 ) -> str:
     kwargs = {
         "model": model,
@@ -173,7 +174,11 @@ def _transcribe_with(
     }
 
     if use_prompt:
-        kwargs["prompt"] = TRANSCRIBE_PROMPT
+        kwargs["prompt"] = TRANSCRIBE_PROMPT + context
+    elif context:
+        # v99: even without the long prompt, the question helps the model
+        # spell the technical words of the answer correctly
+        kwargs["prompt"] = context.strip()
 
     audio_file = (
         (filename, audio_bytes, content_type)
@@ -228,11 +233,18 @@ def is_degenerate_transcript(text: str) -> bool:
     return False
 
 
+def _question_context(question: str | None) -> str:
+    """v99: the interview question, as context for the speech-to-text model."""
+    q = " ".join(str(question or "").split())[:300]
+    return f" The interviewer asked: {q}" if q else ""
+
+
 def _best_transcript(
     audio_bytes: bytes | str,
     filename: str | None = None,
     content_type: str | None = None,
     request_id: str = "untracked",
+    question: str | None = None,
 ) -> str:
     global _ACCOUNT_DOWN_UNTIL
 
@@ -295,6 +307,7 @@ def _best_transcript(
                 filename,
                 content_type,
                 timeout=max(remaining, STT_MIN_ATTEMPT_S),
+                context=_question_context(question),
                 **opts,
             )
 
@@ -388,6 +401,7 @@ def transcribe_answer_audio(
     content_type: str | None,
     filename: str | None,
     request_id: str | None = None,
+    question: str | None = None,
 ) -> str:
     """Return the full, cleaned transcript of one recorded answer."""
     if len(audio_bytes) < MIN_AUDIO_BYTES:
@@ -415,6 +429,7 @@ def transcribe_answer_audio(
             audio_filename,
             content_type,
             request_id=request_id,
+            question=question,
         )
 
     except Exception as error:

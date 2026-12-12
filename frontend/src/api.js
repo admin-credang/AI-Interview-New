@@ -46,9 +46,20 @@ api.interceptors.request.use(
   (error) => Promise.reject(error),
 );
 
+// v96: the backend answers 503 "db_reconnect" when the database dropped its connection;
+// the request never ran, so it is sent once more after a short pause.
+function retryAfterDbReconnect(client, error) {
+  const cfg = error?.config;
+  if (!cfg || cfg.__dbRetried || error?.response?.status !== 503 || error?.response?.data?.code !== "db_reconnect") return null;
+  cfg.__dbRetried = true;
+  return new Promise((resolve) => setTimeout(resolve, 800)).then(() => client(cfg));
+}
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
+    const again = retryAfterDbReconnect(api, error);
+    if (again) return again;
     if (error.response) {
       console.error("API Error:", error.response.status, error.response.data);
 

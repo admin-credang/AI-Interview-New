@@ -89,8 +89,10 @@
 
   // Whisper invents text for silence / music / noise ("[MUSIC]", "Thank you.", "Blunt, Blunt, ..."). Clean or drop it.
   const JUNK = /^(thank you\.?|thanks\.?|thanks for watching[.!]?|thank you for watching[.!]?|you|bye\.?|i'?ll be back\.?|okay\.?|so\.?|uh|um|hmm+\.?|oh\.?|subtitles by.*|please subscribe.*|see you (next time|in the next video)\.?)$/i;
+  // v83: YouTube-style sentences Whisper invents INSIDE a longer line ("I hope you have a great time and I will see you in the next video")
+  const JUNK_SENT = /[^.!?]*\b(see you (in the )?next (video|time)|thanks? (you )?for watching|(like and |please )subscribe|hope you have a (great|good|nice) (time|day)|don'?t forget to subscribe|subtitles by)\b[^.!?]*[.!?]?/gi;
   function cleanText(raw) {
-    let t = String(raw || "").replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪[^♪]*♪?/g, " ").replace(/\s+/g, " ").trim(); // [MUSIC] [INAUDIBLE] (applause)
+    let t = String(raw || "").replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪[^♪]*♪?/g, " ").replace(JUNK_SENT, " ").replace(/\s+/g, " ").trim(); // [MUSIC] [INAUDIBLE] (applause)
     if (!t || !/[\p{L}\p{N}]/u.test(t)) return "";
     const w = t.split(" "), out = []; let run = 1, dropped = 0;
     for (let i = 0; i < w.length; i++) { // "Blunt, Blunt, Blunt ..." loops

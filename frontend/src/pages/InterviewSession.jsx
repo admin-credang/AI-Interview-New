@@ -4095,6 +4095,7 @@ export default function InterviewSession() {
               interviewId,
               blob,
               requestId,
+              { question: currentQuestionRef.current?.question || currentQuestionRef.current?.text || "" },
             );
             if (!isCurrentAttempt()) {
               return;
@@ -6053,6 +6054,30 @@ export default function InterviewSession() {
 
         livenessRef.current?.sample(now, faces);
 
+        // v100 (restored, was lost in a merge): ML EYE MOVEMENT - the 22 eye features of every
+        // frame for the 25-dot calibration and the live Random Forest prediction
+        try {
+          const em = eyeMLRef.current;
+          if (em.phase !== "off" && em.phase !== "failed") {
+            if (!em.extractor) em.extractor = EyeFeatures.createExtractor();
+            const ef =
+              faces.length === 1
+                ? em.extractor.extract(faces[0], video.videoWidth, video.videoHeight)
+                : { ok: false, status: faces.length ? "MULTI_FACE" : "NO_FACE", f: null };
+            if (em.phase === "calibrating" && em.collect && ef.ok) em.collect(ef.f);
+            if (em.phase === "live" && em.queue.length < 600) {
+              em.queue.push({
+                t: Date.now(),
+                status: ef.ok ? "OK" : ef.status,
+                f: ef.ok ? ef.f.map((x) => Math.round(x * 1e5) / 1e5) : null,
+                tag: gazeTrackerRef.current?.currentQuestion || null,
+              });
+            }
+          }
+        } catch {
+          /* never break the interview */
+        }
+
         // filled below, then handed to the gaze report
         const pose = faces.length === 1 ? computeHeadPose(faces[0]) : null;
 
@@ -6367,6 +6392,54 @@ export default function InterviewSession() {
             gazeAnsweringRef.current,
             gazeFrame,
           );
+
+          // v100 (restored, was lost in a merge): REPEATED READING PATTERN - where on the screen
+          // the eyes rest (cm from the centre), compared look by look -> report screen map + MATCHes
+          try {
+            const dbg = gazeTrackerRef.current?.debug;
+            if (!readingPatternRef.current) {
+              readingPatternRef.current = ReadingPattern.create({
+                screenW: EYE_ML_SCREEN.w,
+                screenH: EYE_ML_SCREEN.h,
+                onMatch: (m) => {
+                  // with the Random Forest running, the server raises the flag (no double alert)
+                  if (eyeMLRef.current.phase === "live" || eyeMLRef.current.phase === "done") return;
+                  logMonitoringEventRef.current?.(
+                    "reading_repeat",
+                    `${m.zone} again at ${m.second.x_cm}, ${m.second.y_cm} cm (dX ${m.dx_cm}, dY ${m.dy_cm}, dDist ${m.distance_difference_cm} cm, ${m.gap_s}s later)`,
+                  );
+                },
+              });
+            }
+            const rp = readingPatternRef.current;
+            const ok = !!dbg?.calibrated && gazeFrame.faces === 1 && !gazeFrame.closed;
+            const nx =
+              0.5 * ((dbg?.yawDev || 0) / GAZE_CONFIG.yawDev) +
+              0.5 * ((dbg?.irisDev || 0) / GAZE_CONFIG.irisDev);
+            const ny =
+              0.5 * ((dbg?.pitchDev || 0) / GAZE_CONFIG.pitchDownDev) +
+              0.5 * ((dbg?.eyeDownDev || 0) / GAZE_CONFIG.eyeDownDev);
+            rp.push(
+              Date.now(),
+              nx * (rp.config.screenW / 2),
+              ny * (rp.config.screenH / 2),
+              ok,
+              gazeTrackerRef.current?.currentQuestion || null,
+              ok
+                ? ""
+                : gazeFrame.faces === 0
+                ? "NO_FACE"
+                : gazeFrame.faces > 1
+                ? "MULTI_FACE"
+                : gazeFrame.closed
+                ? "BLINK"
+                : !dbg?.calibrated
+                ? "NOT_CALIBRATED"
+                : "NO_GAZE",
+            );
+          } catch {
+            /* never break the interview */
+          }
 
           if (!gazeTrackerRef.current.debug.calibrated) {
             setEyeStatus(

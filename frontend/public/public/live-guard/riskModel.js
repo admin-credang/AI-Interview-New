@@ -3,7 +3,7 @@
 (function (root) {
   "use strict";
   const cl = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const RISK = { medium: 30, high: 55 }; // v38: was 35 / 60 (a phone held below the camera was never reaching MEDIUM)
+  const RISK = { medium: 25, high: 50 }; // v78: more sensitive (was 30 / 55) // v38: was 35 / 60 (a phone held below the camera was never reaching MEDIUM)
   const riskOf = (p) => (p >= RISK.high ? "HIGH" : p >= RISK.medium ? "MEDIUM" : "LOW");
 
   function analyseQ(r, flow) {
@@ -64,12 +64,20 @@
     // The per-answer phone_ms above only counts a phone that was seen steadily; these events also catch a phone seen briefly before each look down.
     const phEv = phoneIgnored ? 0 : fl.phoneEv || 0, phonePts = phEv >= 3 ? Math.min(45, 30 + 5 * (phEv - 3)) : phEv ? 12 * phEv : 0;
     const phoneEvHard = phEv >= 2 || (phEv >= 1 && (r.phone_ms || 0) >= 800);
-    const strongOther = gazePart + typingPts + voicePts + phonePts;
+    // v82: candidate's screen changed (window / tab switch) during the answer, sound while the lips were still, the hand monitor's
+    // arm / hand movement, the YOLO object check (phone / book / extra person) - all specific to cheating, so they lift the "thinking" cap
+    const screenPts = fl.screenCh ? Math.min(45, 25 * fl.screenCh) : 0;
+    const lipsPts = fl.lipsStill ? Math.min(30, 15 * fl.lipsStill) : 0;
+    const armPts = fl.armEv ? Math.min(35, 8 + 4 * fl.armEv) : 0;
+    const yoloPts = (fl.yoloPhone ? 45 : 0) + (fl.yoloObj ? Math.min(30, 20 * fl.yoloObj) : 0);
+    const repeatPts = fl.readRepeat ? Math.min(50, 30 * fl.readRepeat) : 0; // v84: repeated reading pattern MATCH in this answer
+    const extraPts = screenPts + lipsPts + armPts + yoloPts + repeatPts;
+    const strongOther = gazePart + typingPts + voicePts + phonePts + extraPts;
     const weakAdd = strongOther >= 10 ? Math.min(20, latePts + bookPts + flatPts + rhythmPts) : Math.min(30, latePts + bookPts + flatPts + rhythmPts); // weak clues alone never reach MEDIUM
-    let p = Math.min(100, Math.round(gazePart + typingPts + voicePts + phonePts + weakAdd));
+    let p = Math.min(100, Math.round(gazePart + typingPts + voicePts + phonePts + extraPts + weakAdd));
     // v32: looking down / aside / away is how people THINK. Without a clue that is specific to cheating (phone seen, reading sweeps, keyboard sounds,
     // another voice, or the same side + head lowered many times in a row) it cannot reach MEDIUM; only a long, fluent, repeated look-down can (never HIGH).
-    const hardClue = phoneSeen || phoneEvHard || sweepReading || typingPts > 0 || voicePts > 0 || mobileClue;                       // specific to cheating
+    const hardClue = phoneSeen || phoneEvHard || sweepReading || typingPts > 0 || voicePts > 0 || mobileClue || extraPts > 0;                       // specific to cheating
     const sustainedDown = down >= 0.5 && fluent >= 0.7 && fl.words >= 25 && r.glances >= 2;            // long, fluent, repeated look-down
     const heavySide = sameSide >= 5 && (r.sideDown || 0) >= 2 && fluent >= 0.7;                       // same side, head lowered, 5+ times
     let thinkingCap = false;
@@ -77,7 +85,7 @@
     // v38: mobile-reading clues WITHOUT a phone seen / reading sweeps / typing / another voice are circumstantial: they can reach MEDIUM (review),
   // and only reach HIGH when all three kinds agree (repeated look-downs + long fluent stare + small reading sweeps).
   const mobileKinds = (downRepeat >= 36 ? 1 : 0) + (longStare >= 24 ? 1 : 0) + (miniRead >= 28 ? 1 : 0);
-  const external = phoneSeen || phoneEvHard || sweepReading || typingPts > 0 || voicePts > 0;
+  const external = phoneSeen || phoneEvHard || sweepReading || typingPts > 0 || voicePts > 0 || extraPts > 0;
   let mobileCap = false;
   if (!external && mobileClue && mobileKinds < 3 && p > RISK.high - 1) { p = RISK.high - 1; mobileCap = true; }
   if (!external && mobileClue && p < RISK.medium) p = RISK.medium; // a speech-gated mobile clue is always worth a review
@@ -105,7 +113,7 @@
   if (screenRead && p < RISK.medium) p = RISK.medium;
   // v55 (Janani 30 Q3): looked DOWN for a large part of a LONG answer, again and again, while still talking (a little hesitant) = review.
   // Thinking also looks down, so this only reaches MEDIUM, never HIGH.
-  const longDownRead = down >= 0.35 && r.glances >= 3 && fl.words >= 50 && fluent >= 0.5;
+  const longDownRead = down >= 0.3 && r.glances >= 2 && fl.words >= 40 && fluent >= 0.45; // v78: was 35% / 3 looks / 50 words
   if (longDownRead && p < RISK.medium) p = RISK.medium;
   // v55 (Janani 30 Q6): ONE short phone detection (one event, under 5 s, eyes down < 45%) is too weak for HIGH on its own - keep it at review.
   const weakPhone = !fl.phoneConstant && phEv <= 1 && (r.phone_ms || 0) < 5000 && down < 0.45 && !sweepReading && !typingPts && !voicePts && !(textPts && agree);
@@ -115,10 +123,16 @@
   if (written && p < RISK.medium) p = RISK.medium;
   // v58 (Janaji Q1): eyes DOWN for most of the answer (50%+), again and again, is reading even when the speech is slow / hesitant
   // (a candidate reading notes in a second language also hesitates). With textbook / structured wording it is HIGH (kept below 80: no phone seen).
-  const heavyDown = down >= 0.5 && r.glances >= 3 && fl.words >= 25;
+  const heavyDown = down >= 0.4 && r.glances >= 2 && fl.words >= 20; // v78: 40% (was 50%) // v70: 2+ looks (was 3)
   const bookish = !!(aiT && (aiT.raw >= 20 || aiT.textbook.length >= 2));
   if (heavyDown && p < RISK.medium) p = RISK.medium;
   if (heavyDown && bookish && p < RISK.high) p = Math.min(79, RISK.high + 5);
+  // v70 (Janani 43 Q1): ONE long look DOWN for most of the answer (85% of a 72-word answer, hesitant speech) was read from a phone in the
+  // lap. Thinking glances down and comes back; it does not stay down for a whole answer. 70%+ down = review, 80%+ (or bookish / listed) = HIGH.
+  const stayDown = down >= 0.6 && fl.words >= 25 && ms >= 12000 && !weakTrack; // v78: 60% (was 70%)
+  const listed = !!(aiT && aiT.structure && (aiT.structure.lists || 0) >= 1);
+  if (stayDown && p < RISK.medium) p = RISK.medium;
+  if (stayDown && (down >= 0.7 || bookish || listed)) p = Math.max(p, Math.min(79, RISK.high + 5));
   // v62: MediaPipe signals for a phone that the gaze alone misses
   // (a) small reading sweeps while the eyes are ON the screen = text read from a phone held in front of the screen / a window on the screen
   const ssw = r.ssweeps || 0, screenSweeps = ssw >= 3 && fluent >= 0.4 && fl.words >= 15;
@@ -149,6 +163,14 @@
   if (miniRead >= 14) notes.push(`Small left-to-right eye movements with a quick return were seen while the eyes were off the screen (${msw}x): a reading pattern, such as a phone`);
   if (sidePhone >= 25) notes.push(`Looked to the SAME side ${sameSide} time(s) while answering${(r.sideDown || 0) >= 2 ? ", with the head / eyes lowered" : ""} (a phone or notes lying beside the screen?)`);
     if (fl.typing) notes.push(`Keyboard-like clicks were heard ${fl.typing} time(s) on the candidate's audio while the question / answer ran (searching or chatting?)`);
+    if (fl.readRepeat) notes.push(`Repeated reading pattern: looked at the SAME spot of the screen again ${fl.readRepeat} time(s) during this answer (centre -> zone -> centre, within 2 cm)`);
+    if (fl.screenCh) notes.push(`The candidate's shared screen changed ${fl.screenCh} time(s) during this answer (window / tab switch - ChatGPT / notes?)`);
+    if (fl.lipsStill) notes.push(`Sound on the candidate's audio while the lips were still ${fl.lipsStill} time(s) during this answer (another voice / played audio?)`);
+    if (fl.armEv) notes.push(`Hand monitor: arm / hand moved ${fl.armEv} time(s) MORE than the candidate's normal level during this answer (${fl.armRaw || fl.armEv} alerts, about ${fl.armBase || 0} expected) - phone / typing?`);
+    else if (fl.armRaw) notes.push(`Hand monitor: ${fl.armRaw} arm alert(s) in this answer = the candidate's normal level for this interview (about ${fl.armBase || 0} expected), not counted`);
+    if (fl.yoloPhone) notes.push(`A mobile phone was seen at the candidate during this answer (YOLO / hand monitor)`);
+    if (fl.yoloObj) notes.push(`YOLO object check: book / second screen / extra person seen ${fl.yoloObj} time(s) during this answer`);
+    if (fl.garbled) notes.push("The speech-to-text repeated words on unclear audio: those repeats were NOT counted as hesitation");
     if (fl.voice2) notes.push("A different voice was heard during this answer (someone prompting / a recording?)");
     if (latePts) notes.push(`Silent for ${Math.round(fl.thinkMs / 1000)}s after the question, then a long fluent answer`);
     if (bookPts) notes.push("Wording is formal / textbook-like (" + fl.bookish + " bookish words) without any hesitation");
@@ -159,7 +181,8 @@
     else if (aiT && aiT.recalled && !heavyDown) notes.push("Textbook wording, but spoken hesitantly: looks recalled from memory, not read (not counted)");
     if (agree) notes.push("The eyes (reading-like looks while speaking fluently) AND the textbook / AI wording point the same way, so this answer is rated HIGH even though no phone was seen");
     if (phEv) notes.push(`The camera logged "looking at a phone-like object" ${phEv} time(s) during this answer${fl.phoneEvAt && fl.phoneEvAt.length ? " (at " + fl.phoneEvAt.slice(0, 6).join(", ") + ")" : ""}; check the snapshots`);
-    if (down >= 0.3 && fluent < 0.5 && phEv < 2 && !heavyDown) notes.push("Looked down while hesitating: normal thinking, not counted");
+    if (stayDown && !heavyDown) notes.push(`Eyes stayed DOWN for ${Math.round(down * 100)}% of the answer in one long look: reading a phone / notes below the camera is likely even though the speech was slow`);
+    if (down >= 0.3 && fluent < 0.5 && phEv < 2 && !heavyDown && !stayDown) notes.push("Looked down while hesitating: normal thinking, not counted");
     if (phoneSeen) notes.push("A phone-like object was detected for " + Math.round(r.phone_ms / 1000) + "s (can be a false detection, check the photo evidence)");
     if (sweepReading) notes.push("Repeated slow side-to-side eye sweeps with a quick snap back (" + r.sweeps + "x in a row), a reading-line pattern");
     if (down >= 0.3 && fluent >= 0.5) notes.push("Eyes / head pointed down for " + Math.round(down * 100) + "% of the answer" + (phEv || phoneSeen ? " (phone or notes?)" : " (no phone seen)")); // v53: no contradiction with 'normal thinking'
@@ -183,7 +206,8 @@
     } else {
       const why = [];
       if (phoneSeen || phEv) why.push(`phone seen${phEv ? " " + phEv + "x" : ""}`);
-      if (heavyDown && !(readingDown || downRepeat >= 36)) why.push(`eyes down ${pc(down)} of the answer (${r.glances} times)`);
+      if (stayDown && !heavyDown && !(readingDown || downRepeat >= 36)) why.push(`eyes stayed down ${pc(down)} of the answer (one long look)`);
+      else if (heavyDown && !(readingDown || downRepeat >= 36)) why.push(`eyes down ${pc(down)} of the answer (${r.glances} times)`);
       else if (readingDown || downRepeat >= 36) why.push(`looked down ${pc(down)} while speaking fluently`);
       else if (down >= 0.3) why.push(longDownRead ? `looked down ${pc(down)} again and again in a long answer` : `looked down ${pc(down)}`);
       if (sweepReading || miniRead >= 28) why.push("reading-line eye movement");

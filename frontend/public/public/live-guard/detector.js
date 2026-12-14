@@ -10,18 +10,20 @@
 //   - GAZE is now kept PER QUESTION: the page tells us which question the candidate is
 //     answering ("q") and whether they are speaking ("answering") with every frame.
 import { FilesetResolver, FaceLandmarker, ObjectDetector, HandLandmarker } from "./vendor/vision_bundle.mjs";
+import "./eyeFeatures.js?v=85"; // v85: the 22 eye features of ML_Eye_Movement_RF (window.EyeFeatures)
+const eyeX = self.EyeFeatures ? self.EyeFeatures.createExtractor() : null;
 import { createGazeTracker, computeHeadPose, GAZE_CONFIG, fitGazeMap, fitGazeSeries, evalChallenge } from "./gazeTracker.js?v=63";
-import { createPhoneVoter, createEpisodeTimer, PHONE_CONFIG } from "./phoneLogic.js?v=63";
+import { createPhoneVoter, createEpisodeTimer, PHONE_CONFIG } from "./phoneLogic.js?v=78";
 
 const PARENT_ORIGIN = "*"; // Use source-window checks so local file:// pages also work.
 
-const NO_FACE_MS = 3000;
-const MULTI_FACE_MS = 2000;
+const NO_FACE_MS = 2000; // v78: was 3000
+const MULTI_FACE_MS = 1200; // v78: was 2000
 const EYES_CLOSED_MS = 1800;
-const LOOK_DOWN_EPISODE_MS = 1000;
+const LOOK_DOWN_EPISODE_MS = 700; // v78: was 1000
 const CALIBRATION_MS = 3000;
 const LOOK_DOWN_SCORE = 0.5;
-const LOOK_DOWN_MARGIN = 0.2;
+const LOOK_DOWN_MARGIN = 0.15; // v78: was 0.2
 
 // ---- PHONE DETECTION ------------------------------------------------------------------
 // All decision numbers are in phoneLogic.js (PHONE_CONFIG). Here: WHERE the model looks.
@@ -371,7 +373,13 @@ window.addEventListener("message", async (event) => {
           }
         } catch { /* hands are optional */ }
       }
-      reply({ type: "result", ...analyse(f, p, answering, event.data.listening === true, event.data.unavail === true) });
+      // v85: 22 eye features for the Random Forest eye-movement model (blink / head-turn checks included)
+      let ef = null;
+      try {
+        const lms = f?.faceLandmarks || [];
+        if (eyeX) ef = lms.length === 1 ? eyeX.extract(lms[0], bitmap.width, bitmap.height) : { ok: false, status: lms.length ? "MULTI_FACE" : "NO_FACE", f: null };
+      } catch { ef = null; }
+      reply({ type: "result", ...analyse(f, p, answering, event.data.listening === true, event.data.unavail === true), ef: ef ? { ok: ef.ok, status: ef.status, f: ef.ok ? ef.f.map((v) => Math.round(v * 1e5) / 1e5) : null } : null });
     } catch (e) {
       reply({ type: "error", message: String(e?.message || e) });
     } finally {

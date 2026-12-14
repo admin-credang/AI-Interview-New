@@ -6,6 +6,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     Header,
     HTTPException,
     UploadFile,
@@ -51,6 +52,7 @@ def transcribe_interview_answer(
         default=None,
         alias="X-Answer-Request-ID",
     ),
+    question: str | None = Form(None),  # v99: the question asked, as context for speech-to-text
 ):
     request_id = answer_request_id(request_id_header)
     endpoint_started = time.perf_counter()
@@ -142,6 +144,7 @@ def transcribe_interview_answer(
             audio.content_type,
             audio.filename,
             request_id=request_id,
+            question=question if isinstance(question, str) else None,
         )
     except Exception as exc:
         # OpenAI not available: answer 200 with empty text - the browser

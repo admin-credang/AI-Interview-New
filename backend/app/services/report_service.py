@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.answer import Answer
@@ -294,14 +295,33 @@ def generate_interview_report(
 
     else:
 
-        report = Report(
+        # v94: the background job and the last answer / dashboard can
+        # create the report at the same moment -> the second INSERT hit
+        # "duplicate key ... reports_session_id_key". Insert inside a
+        # SAVEPOINT; if another request created it first, update that one.
+        new_report = Report(
             session_id=session_id,
             overall_score=overall_score,
             summary=summary,
             report_url=None,
         )
 
-        db.add(report)
+        try:
+            with db.begin_nested():
+                db.add(new_report)
+                db.flush()
+            return new_report  # already flushed
+        except IntegrityError:
+            report = (
+                db.query(Report)
+                .filter(Report.session_id == session_id)
+                .populate_existing()
+                .first()
+            )
+            if report is None:
+                raise
+            report.overall_score = overall_score
+            report.summary = summary
 
     # =========================================================
     # FLUSH ONLY

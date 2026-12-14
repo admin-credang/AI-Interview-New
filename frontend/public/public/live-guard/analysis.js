@@ -62,7 +62,7 @@
     if (STARTCUE.test(t)) return wc(t) <= 40 ? "question" : "answer";
     if (/\?\s*$/.test(t) && wc(t) <= 30 && !looksDeclarative(t)) return "question";
     if (TA_Q.test(t) && wc(t) <= 10) return "question"; // Tamil question words
-    if (TANGLISH_Q.test(t) && wc(t) <= 12) return "question"; // v35: "list na enna", "decorator epdi work aagum"
+    if (TANGLISH_Q.test(t) && wc(t) <= 12) return "question"; // v35: "list na enna", "decorator epdi work aagum" 
     if (t !== raw && CUE.test(t) && wc(t) <= 12) return "question"; // "okay so ... how does X work"
     return "answer";
   }
@@ -475,6 +475,7 @@
     for (let i = 0; i < list.length - 1; i++) {
       const a = list[i], b = list[i + 1];
       if (a.answer.trim() && !(isNonAnswer(a.answer) || isEchoAnswer(a.answer, a.question))) continue;
+      if (b.splitBy && a.answer.trim()) continue; // v71: a new question was seen starting there (interviewer's voice / long pause)
       const at = b.answer.trim() ? bestTopic(b.answer, 2) : null, aIds = qTopicIds(a.question), bIds = qTopicIds(b.question);
       const same = sameQ(b.question, a.question) || sameQ(a.question, b.question);
       const belongs = !!at && aIds.includes(at.id) && !bIds.includes(at.id);
@@ -551,6 +552,14 @@
       get current() { return current; },
       get mainCount() { return main; },
       reset() { qa = []; current = null; seq = 0; main = 0; raw = []; },
+      // v71: the interviewer's voice was NOT captured by the microphone, but a new question clearly started (the interviewer's voice was heard on the
+      // candidate audio while the candidate's lips were still, or a long silence after a full answer). The next answer gets its own Q number.
+      newUnasked(at, why) {
+        if (!current || current.follow || wc(current.answer) < 8) return false;
+        main += 1; seq += 1;
+        current = { seq, mainNo: main, follow: false, label: `Q${main}`, question: UNCAPTURED, answer: "", startedAt: at, qAt: at, lastAnswerAt: at, uncaptured: true, splitBy: why || "turn" };
+        qa.push(current); hooks?.onNew?.(current); hooks?.onChange?.(); return true;
+      },
       // v44: safety net, run before the report (nothing the candidate said may be lost, no candidate words inside a question).
       //  1. a line heard on the INTERVIEWER side that is a statement (not question-shaped) was the candidate talking (echo on the microphone / stray "?"):
       //     if the question has no answer - or only a 1-2 word echo - that line IS the answer, and it is taken out of the question text

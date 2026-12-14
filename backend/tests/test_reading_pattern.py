@@ -46,5 +46,37 @@ class ReadingPatternReport(unittest.TestCase):
         self.assertEqual(body.model_dump()["reading_pattern"]["matches"], 1)
 
 
+class LivenessKeepsEyeData(unittest.TestCase):
+    """v95: a liveness flush without reading_pattern must not delete the saved one."""
+
+    def _post(self, old, body):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        from app.api import hiring
+        from app.api.hiring import LivenessRequest
+
+        review = SimpleNamespace(liveness=old)
+        db = SimpleNamespace(commit=lambda: None)
+        with patch.object(hiring, "_own_session", return_value=SimpleNamespace(id=uuid4())), \
+                patch.object(hiring, "_get_or_create_review", return_value=review):
+            hiring.liveness_summary(uuid4(), LivenessRequest(**body), db=db, current_user=None)
+        return review.liveness
+
+    def test_flush_without_reading_pattern_keeps_it(self):
+        saved = {"frames": 900, "occurrences": [], "why": "calibration skipped"}
+        out = self._post({"observed_ms": 5000, "reading_pattern": saved}, {"observed_ms": 9000})
+        self.assertEqual(out["reading_pattern"]["frames"], 900)
+
+    def test_bigger_running_total_wins(self):
+        out = self._post({"observed_ms": 5000, "reading_pattern": {"frames": 900, "occurrences": []}},
+                         {"observed_ms": 9000, "reading_pattern": {"frames": 1500, "occurrences": []}})
+        self.assertEqual(out["reading_pattern"]["frames"], 1500)
+        # a reloaded page starts again from 0 -> the older, bigger one stays
+        out = self._post(out, {"observed_ms": 1000, "reading_pattern": {"frames": 40, "occurrences": []}})
+        self.assertEqual(out["reading_pattern"]["frames"], 1500)
+
+
 if __name__ == "__main__":
     unittest.main()

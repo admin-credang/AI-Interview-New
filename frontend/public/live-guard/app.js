@@ -1441,7 +1441,7 @@ function download(blob, name) { const url = URL.createObjectURL(blob), a = docum
 // v38: the report must ALWAYS reach the interviewer. (1) a failed attempt can be repeated (End used to do nothing the 2nd time because running was already false),
 // (2) if the PDF cannot be built, the complete Q&A + conversation is saved as an .html file instead, (3) download buttons stay on the page after the report.
 let reportFailed = false;
-function showReportViewer(url, name, opened) { // v76: see / open / save the PDF (the URL is kept until this page is closed)
+function showReportViewer(url, name, opened, makeFull) { // v76: see / open / save the PDF (the URL is kept until this page is closed)
   let box = document.getElementById("reportView");
   if (!box) { box = document.createElement("div"); box.id = "reportView"; box.style.cssText = "margin:10px 0;padding:10px;border:2px solid #6d3fe0;border-radius:10px;background:#fff"; $("status").insertAdjacentElement("afterend", box); }
   box.innerHTML = "";
@@ -1456,7 +1456,22 @@ function showReportViewer(url, name, opened) { // v76: see / open / save the PDF
   const tip = document.createElement("div"); tip.className = "muted"; tip.style.cssText = "font-size:12px;margin-top:4px;width:100%";
   tip.textContent = (opened ? "The report also opened in a new tab. " : "Pop-ups are blocked: use 'Open report in a new tab'. ") +
     "Nothing is downloaded automatically. If your antivirus (e.g. Avast) removes a saved PDF, use 'Print / Save as PDF', or add the Downloads folder as an exception in the antivirus.";
-  bar.append(title, open, save, print, tip);
+  const parts = [title, open, save, print];
+  if (makeFull) { // v90: the report is SHORT by default; this builds the long one (every table, photo and answer)
+    const full = btn("Full report", "border:1px solid #1c1b3a;color:#1c1b3a");
+    full.onclick = (e) => {
+      e.preventDefault(); full.textContent = "Building full report…";
+      setTimeout(() => {
+        try {
+          const fu = URL.createObjectURL(makeFull().output("blob"));
+          full.textContent = "Full report"; full.href = fu; full.target = "_blank"; full.download = name.replace(/\.pdf$/i, "") + "_full.pdf"; full.onclick = null;
+          if (!window.open(fu, "_blank")) full.click();
+        } catch (err) { full.textContent = "Full report failed - retry"; console.error(err); }
+      }, 30);
+    };
+    parts.push(full);
+  }
+  bar.append(...parts, tip);
   box.append(bar, fr);
   try { box.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
 }
@@ -1746,7 +1761,7 @@ async function finishInner() {
     let opened = false;
     try { if (reportTab && !reportTab.closed) { reportTab.location.href = pdfUrl; opened = true; } } catch {}
     if (!opened) { try { opened = !!window.open(pdfUrl, "_blank"); } catch {} }
-    showReportViewer(pdfUrl, base + ".pdf", opened);
+    showReportViewer(pdfUrl, base + ".pdf", opened); // v101: one report only (no "Full report" button)
     try {
       const json = { candidate: data.candidate, email: data.email, role: data.role, level: lvKey, levelEval, identity: { enabled: identity.enabled, status: identity.status, reason: identity.reason, idType: identity.idType, said: identity.said, startClock: identity.startClock, idClock: identity.idClock, idCardShaped: !!identity.idSnap?.cardLike }, started: data.started, generated: data.generated, duration: data.duration,
         finalStatus: data.finalStatus, reasons: data.finalReasons, monitoringQuality: data.monitoringQuality, challenge: chalRuns, voice: vg ? { clusters: vg.clusters, windows: vg.log.slice(-300), secondVoiceAlerts: counts.second_voice || 0, typingBursts: typingBursts.length } : null, trackingQuality: data.trackQ, flagCounts: counts, timeline: data.timeline, fusion: fusionSegs, insights: ins, screenChanges: scr.changes, durationSec: dur, evidence: evidence.map(({ img, w, h, ...e }) => e),

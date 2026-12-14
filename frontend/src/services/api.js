@@ -1,6 +1,7 @@
 import axios from "axios";
 import API_BASE_URL from "../apiBaseUrl";
 import { getAccessToken } from "../authStorage";
+import { uiSoundAfterResponse } from "./uiSoundEffects";
 
 // AXIOS INSTANCE
 const api = axios.create({
@@ -42,6 +43,15 @@ api.interceptors.request.use(
   },
 );
 
+// v96: the backend answers 503 "db_reconnect" when the database dropped its connection;
+// the request never ran, so it is sent once more after a short pause.
+function retryAfterDbReconnect(client, error) {
+  const cfg = error?.config;
+  if (!cfg || cfg.__dbRetried || error?.response?.status !== 503 || error?.response?.data?.code !== "db_reconnect") return null;
+  cfg.__dbRetried = true;
+  return new Promise((resolve) => setTimeout(resolve, 800)).then(() => client(cfg));
+}
+
 // RESPONSE INTERCEPTOR
 api.interceptors.response.use(
   (response) => {
@@ -49,9 +59,13 @@ api.interceptors.response.use(
       console.debug("API RESPONSE:", response.status, response.config?.url);
     }
 
+    uiSoundAfterResponse(response); // v92: "success" sound after a save the user clicked
+
     return response;
   },
   (error) => {
+    const again = retryAfterDbReconnect(api, error);
+    if (again) return again;
     if (error.response) {
       const { status, data } = error.response;
       console.error("API ERROR:", status, data);

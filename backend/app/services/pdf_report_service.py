@@ -1348,8 +1348,17 @@ def _eye_movement_data(data: dict) -> dict | None:
         return rp
     return None
 
-def build_report_pdf(data: dict) -> bytes:
-    """Candidate Interview Report - the interviewer PDF."""
+def build_report_pdf(data: dict, full: bool = False) -> bytes:
+    """Candidate Interview Report - the interviewer PDF.
+
+    v90: the default is the SHORT report (about 4 pages, limited tables and photos,
+    pdf_compact_report.py); full=True gives every table, photo and answer."""
+
+    # v101: ONE report only (the 4-page one); full=True is kept for old callers / tests
+    if not full:
+        from app.services.pdf_compact_report import build_compact_report_pdf
+
+        return build_compact_report_pdf(data)
 
     st = _styles()
     base = getSampleStyleSheet()
@@ -1579,11 +1588,11 @@ def build_report_pdf(data: dict) -> bytes:
     return buffer.getvalue()
 
 
-def build_report_pdf_for_session(db: Session, session_id) -> tuple[bytes, str]:
-    """Returns (pdf_bytes, filename)."""
+def build_report_pdf_for_session(db: Session, session_id, full: bool = False) -> tuple[bytes, str]:
+    """Returns (pdf_bytes, filename). full=False = the short report (about 4 pages)."""
 
     data = collect_report_data(db, session_id)
-    pdf = build_report_pdf(data)
+    pdf = build_report_pdf(data, full=full)
 
     safe = "".join(
         c if c.isascii() and c.isalnum() else "_"

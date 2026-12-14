@@ -2724,6 +2724,7 @@ def get_candidate_detail(
 @router.get("/candidates/{session_id}/report.pdf")
 def download_candidate_report_pdf(
     session_id: UUID,
+    full: bool = False,  # v101: ignored - there is only ONE report (the 4-page one)
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -3345,10 +3346,16 @@ def liveness_summary(
     else:
         merged.pop("hands", None)
 
-    # reading pattern: keep the one with more recorded looks (the browser sends running totals)
+    # reading pattern: keep the one with more analysed frames (the browser sends running totals).
+    # v95: a flush WITHOUT reading_pattern used to delete the saved one (the eye-movement section
+    # then vanished from the report, e.g. Kiruba_4); the occurrence list is cut to 80, so frames decide.
     old_rp = old.get("reading_pattern") or {}
     new_rp = entry.get("reading_pattern") or {}
-    rp = new_rp if len(new_rp.get("occurrences") or []) >= len(old_rp.get("occurrences") or []) else old_rp
+
+    def _rp_size(x):
+        return (x.get("frames") or 0, len(x.get("occurrences") or []))
+
+    rp = new_rp if new_rp and _rp_size(new_rp) >= _rp_size(old_rp) else old_rp
     if rp:
         merged["reading_pattern"] = rp
     else:

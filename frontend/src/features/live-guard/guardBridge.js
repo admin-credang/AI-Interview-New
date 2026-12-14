@@ -383,8 +383,7 @@ export function hookJsPDF(jsPDF, getSection, onAdded) {
 // colouring hooks still get the column numbers they expect.
 const cellText = (c) => {
   if (c === null || c === undefined) return "";
-  // v90: the short report shows a short observation (content) but keeps the full text (full) for the checks
-  if (typeof c === "object" && !Array.isArray(c)) return String(c.full ?? c.content ?? c.title ?? "");
+  if (typeof c === "object" && !Array.isArray(c)) return String(c.content ?? c.title ?? "");
   return String(c);
 };
 const norm = (c) => cellText(c).replace(/\s+/g, " ").trim().toLowerCase();
@@ -508,12 +507,7 @@ export function addHandRowsToTimeline(opts, section) {
   const iEvent = names.findIndex((n) => n === "event" || n.startsWith("event"));
   if (iTime < 0 || iEvent < 0 || opts.__lgHandRows) return opts;
   const iDetail = names.findIndex((n) => n.startsWith("detail"));
-  let events = groupHandTimeline(section.summary.timeline || []).slice(0, 40);
-  if (opts.__lgShort) { // v91 short report: max N rows per detection kind, max 4 phone / object rows in all
-    const per = {};
-    const cap = opts.__lgPerType || 2;
-    events = events.filter((e) => (per[e.type] = (per[e.type] || 0) + 1) <= cap).slice(0, 4);
-  }
+  const events = groupHandTimeline(section.summary.timeline || []).slice(0, 40);
   if (!events.length) return opts;
 
   const secs = (c) => {

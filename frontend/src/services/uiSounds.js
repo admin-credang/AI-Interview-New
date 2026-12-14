@@ -151,7 +151,7 @@ export function playUiSound(profileName = "soft-click") {
         const source = context.createBufferSource();
         const gain = context.createGain();
         source.buffer = buffer;
-        gain.gain.value = 0.7; // v93: was 0.18 - the clicks were too quiet to hear on laptop speakers
+        gain.gain.value = 0.18;
         source.connect(gain);
         gain.connect(context.destination);
         source.start();

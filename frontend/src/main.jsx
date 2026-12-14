@@ -2,10 +2,12 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
-import { installUiSoundEffects } from './services/uiSoundEffects'
+import { playUiInteraction, playUiSelection, preloadUiSounds } from './services/uiSounds.js'
 
-// Premium UI sound effects
-installUiSoundEffects()
+const clickPaths = new WeakMap()
+document.addEventListener('click', (e) => {
+  clickPaths.set(e, window.location.pathname)
+}, true)
 
 // Click effect: a clicked button turns dark (dark purple) for a moment.
 // (the look lives in index.css -> "3D buttons")
@@ -15,8 +17,17 @@ document.addEventListener('click', (e) => {
     btn.setAttribute('data-clicked', '')
     setTimeout(() => btn.removeAttribute('data-clicked'), 600)
   }
+
+  const control = e.target.closest?.(
+    'button, a[href], .btn-blue, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitemradio"], [aria-haspopup], [aria-expanded], [data-ui-sound]'
+  )
+  const startPath = clickPaths.get(e) || window.location.pathname
+  playUiInteraction(control, startPath, startPath !== window.location.pathname)
 })
 
+document.addEventListener('change', (e) => {
+  playUiSelection(e.target)
+})
 
 // ------------------------------------------------------------
 // 3D tilt for every element with data-tilt (pure visual effect).
@@ -76,6 +87,8 @@ document.addEventListener('pointerleave', () => {
   resetTilt(tiltEl)
   tiltEl = null
 })
+
+preloadUiSounds()
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>

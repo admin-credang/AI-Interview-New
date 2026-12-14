@@ -116,7 +116,7 @@ from app.contact import chat as chat_mod  # noqa: E402
 def _chat_client(monkeypatch, ai=None):
     chat_mod._RATE.clear()
     if ai is None:
-        def boom(_msgs, _retrieval=None):
+        def boom(_):
             raise RuntimeError("no key")
         monkeypatch.setattr(chat_mod, "ai_reply", boom)
     else:
@@ -127,7 +127,7 @@ def _chat_client(monkeypatch, ai=None):
 def test_chat_uses_ai_when_available(monkeypatch):
     seen = {}
 
-    def fake(msgs, retrieval=None):
+    def fake(msgs):
         seen["n"] = len(msgs)
         return "Our Professional plan is $40/month. Tap **Talk to our team** for a demo."
     c = _chat_client(monkeypatch, fake)
@@ -143,8 +143,7 @@ def test_chat_falls_back_to_faq(monkeypatch):
                       ("I have an interview id, how to join", "Interview ID"), ("where is your office", "Bangalore"),
                       ("tell me a joke about cats", "/contact"), ("give me your contact link", "/contact"), ("how do I sign up", "/register")]:
         body = c.post("/contact/chat", json={"messages": [{"role": "user", "content": q}]}).json()
-        # offline: the best knowledge-base section ("kb") or the built-in FAQ ("faq")
-        assert body["source"] in ("faq", "kb") and needle in body["reply"], (q, body["reply"])
+        assert body["source"] == "faq" and needle in body["reply"], q
 
 
 def test_chat_validation_and_rate_limit(monkeypatch):

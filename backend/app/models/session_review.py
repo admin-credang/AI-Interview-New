@@ -103,6 +103,13 @@ class SessionReview(Base):
         nullable=True,
     )
 
+    # v107: interviewer's live controls for this session
+    # {"recording_paused": bool, "timeline": [{"action", "at", "by"}]}
+    hr_control: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
     # snapshots taken when a phone / extra person was seen
     # [{type, at, image (small JPEG data URL)}] - interviewer only
     evidence: Mapped[list | None] = mapped_column(

@@ -9,7 +9,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import api, { postStreaming } from "../api";
 import {
   ALLOW_VOICE_INTERRUPTION,
-  SILENCE_SECONDS,
+  silenceSecondsFor,
   THINK_TIME_SECONDS,
 } from "../config/interviewTiming";
 import {
@@ -60,6 +60,11 @@ const EYE_ML_DOTS = (() => {
 const eyeSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // arm / elbow / shoulder movement: the same engine as the Live Interview Guard
 import { createHandAnalyzer, HAND_EVENT_TEXT } from "../features/live-guard/handGuard";
+import useScreenShare from "../features/screen-share/useScreenShare";
+import ScreenShareGate from "../features/screen-share/ScreenShareGate";
+import useInterviewRecording, { formatRecTime } from "../features/recording/useInterviewRecording";
+import CodingWorkspace from "./coding/CodingWorkspace";
+import { coding as codingApi } from "../services/codingService";
 
 const POSE_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
@@ -831,6 +836,9 @@ export default function InterviewSession() {
       hand: false,
       objects: false,
       eyeML: false,
+      screen: false,
+      recording: false,
+      recordingAudio: false,
     });
 
   const [phoneStatus, setPhoneStatus] = useState("Phone detection OFF");
@@ -1724,6 +1732,10 @@ export default function InterviewSession() {
       }
 
       if (completedRef.current || terminatedRef.current) {
+        return;
+      }
+      // v119: the coding round has its own rules (counted, screen photo, auto-submit)
+      if (phaseRef.current === "coding") {
         return;
       }
 
@@ -2823,8 +2835,10 @@ export default function InterviewSession() {
 
             if (audio) {
               try {
+                // v109: the warm-up "yes / ready" is not time-critical,
+                // so it may wait longer than an answer (3 s)
                 finalTranscript =
-                  (await transcribeAnswer(interviewId, audio)) ||
+                  (await transcribeAnswer(interviewId, audio, null, { timeoutMs: 8000 })) ||
                   finalTranscript;
               } catch (error) {
                 console.error("Warm-up audio transcription failed:", error);
@@ -3091,8 +3105,112 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const completeInterview = useCallback(() => {
+  /*
+   * v112: CODING ROUND. When the interviewer added coding problems, the
+   * AI questions are followed by the CodePad round in the SAME session
+   * (camera, recording and screen check keep running). The interview is
+   * completed only after the coding round is finished.
+   */
+  const codingPendingRef = useRef(false);
+  const codingActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    let alive = true;
+    codingApi
+      .round(sessionId)
+      .then((data) => {
+        if (!alive) return;
+        codingPendingRef.current = Boolean(data?.enabled && !data?.finished);
+      })
+      .catch(() => {
+        // older backend without /coding, or no coding round
+        codingPendingRef.current = false;
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId]);
+
+  const stopVoiceForCoding = useCallback(() => {
+    questionPromptGenerationRef.current += 1;
+    bargeInControllerRef.current?.invalidate();
+    questionAudioPrefetcherRef.current?.clear();
+    wantListeningRef.current = false;
+    acceptingSpeechRef.current = false;
+    for (const ref of [
+      mainSilenceTimerRef,
+      recognitionRestartTimerRef,
+      followUpRecognitionRetryTimerRef,
+      candidateSpeakingTimerRef,
+    ]) {
+      if (ref.current) {
+        clearTimeout(ref.current);
+        ref.current = null;
+      }
+    }
+    answerListeningStartedRef.current = false;
+    processingAttemptRef.current = null;
+    processingRef.current = false;
+    setProcessing(false);
+    setTranscribing(false);
+    setIsListening(false);
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+    recorderRef.current?.cancel();
+    setRecordingActive(false);
+    cancelSpeech();
+  }, [cancelSpeech]);
+
+  const codingCheckRef = useRef(false);
+
+  const completeInterview = useCallback((options = {}) => {
     if (completedRef.current || terminatedRef.current) {
+      return;
+    }
+
+    // v116: ask the server AGAIN when the AI questions end. The check made at
+    // the start of the interview can fail (database reconnecting) and must not
+    // skip the coding round. Retries for a few seconds on a server error.
+    if (!options.fromCoding && !options.codingChecked && !codingActiveRef.current) {
+      if (codingCheckRef.current) return;
+      codingCheckRef.current = true;
+      stopVoiceForCoding();
+      (async () => {
+        let pending = codingPendingRef.current;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          try {
+            const data = await codingApi.round(sessionId);
+            pending = Boolean(data?.enabled && !data?.finished);
+            if (!pending && data?.off_reason) console.info(`[coding] ${data.off_reason} (interview ${interviewId})`);
+            break;
+          } catch (err) {
+            const status = err?.response?.status;
+            if (status && status < 500) break; // 404 (old backend) / 403 -> no coding round
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+        codingPendingRef.current = pending;
+        console.info(`[coding] after the AI questions: coding round ${pending ? "ON" : "OFF"}`);
+        codingCheckRef.current = false;
+        completeInterviewRef.current?.({ codingChecked: true });
+      })();
+      return;
+    }
+
+    // v112: go to the coding round first (camera / recording stay on)
+    if (codingPendingRef.current && !codingActiveRef.current && !options.fromCoding) {
+      codingActiveRef.current = true;
+      stopVoiceForCoding();
+      setPhase("coding");
+      void speakText(
+        "Thank you for your answers. The last part is a short coding round. Press Start when you are ready.",
+      ).catch(() => {});
+      return;
+    }
+    // while coding, only the coding round may finish the interview
+    if (codingActiveRef.current && !options.fromCoding) {
       return;
     }
 
@@ -3119,7 +3237,14 @@ export default function InterviewSession() {
     api.post(`/hiring/sessions/${sessionId}/submitted`).catch((err) => {
       console.warn("Submit confirmation failed:", err);
     });
-  }, [interviewId, sessionId, navigate, stopMedia, speakText]);
+  }, [interviewId, sessionId, navigate, stopMedia, speakText, stopVoiceForCoding]);
+
+  const completeInterviewRef = useRef(null);
+  completeInterviewRef.current = completeInterview;
+
+  const finishCodingRef = useRef(null);
+  finishCodingRef.current = () => completeInterview({ fromCoding: true });
+  const onCodingDone = useCallback(() => finishCodingRef.current?.(), []);
 
   /*
    * ============================================================
@@ -3851,8 +3976,9 @@ export default function InterviewSession() {
     // off for not having started). After speech started: a pause of
     // SILENCE_SECONDS means the answer is finished.
     const candidateHasSpoken = lastSpeechActivityAtRef.current !== null;
+    // v106 smart pause: unfinished-looking answers get more time
     const waitMs = candidateHasSpoken
-      ? SILENCE_SECONDS * 1000
+      ? silenceSecondsFor(latestSpeechRef.current || answerValueRef.current) * 1000
       : THINK_TIME_SECONDS * 1000;
     mainSilenceTimerRef.current = scheduleAnswerAttemptTimeout(() => {
       mainSilenceTimerRef.current = null;
@@ -4349,6 +4475,9 @@ export default function InterviewSession() {
         }
 
         let response;
+        // v114: keep trying for up to a minute when the server / database is
+        // reconnecting (the same request id is sent, so it is saved only once)
+        const submitStartedAt = Date.now();
         for (let attempt = 0; ; attempt += 1) {
           try {
             response = await api.post(
@@ -4369,17 +4498,17 @@ export default function InterviewSession() {
             const retryable = !status || status >= 500;
             if (
               !retryable ||
-              attempt >= 2 ||
+              Date.now() - submitStartedAt > 60000 ||
               !mountedRef.current ||
               terminatedRef.current
             ) {
               throw submitError;
             }
             console.warn(
-              `Answer submit failed (${status || "network"}), retrying...`,
+              `Answer submit failed (${status || "network"}), retrying (${attempt + 1})...`,
             );
             await new Promise((resolve) =>
-              setTimeout(resolve, 2000 * (attempt + 1)),
+              setTimeout(resolve, Math.min(2000 * (attempt + 1), 6000)),
             );
           }
         }
@@ -4848,6 +4977,8 @@ export default function InterviewSession() {
         answerValueRef.current = full;
 
         setAnswer(full);
+        // v106: re-time the pause with the NEW words (smart pause)
+        resetAnswerSilenceTimer();
       }
     };
 
@@ -5137,6 +5268,15 @@ export default function InterviewSession() {
     try {
       recognitionRef.current.start();
     } catch (error) {
+      // v116: "recognition has already started" = it is ALREADY listening.
+      // That is fine - keep going, no error for the candidate.
+      if (error?.name === "InvalidStateError") {
+        setTextFallback(false);
+        setIsListening(true);
+        answerListeningStartedRef.current = true;
+        resetAnswerSilenceTimer();
+        return;
+      }
       console.warn("Speech recognition could not start:", error);
       if (recorderRef.current?.isActive()) {
         setTextFallback(false);
@@ -5707,6 +5847,14 @@ export default function InterviewSession() {
           enabled &&
           raw.eye_ml !== false;
 
+        // v104: screen sharing check - own switch, works without the camera
+        // (ON unless the server says OFF - same rule as the lobby)
+        const screen = raw.screen !== false;
+
+        // v107: full interview video recording (own switches)
+        const recording = raw.recording === true;
+        const recordingAudio = recording && raw.recording_audio !== false;
+
         gazeTrackerRef.current?.setLevel(
           raw.gaze_level
         );
@@ -5720,6 +5868,9 @@ export default function InterviewSession() {
           hand,
           objects,
           eyeML,
+          screen,
+          recording,
+          recordingAudio,
         });
       } catch (err) {
         console.warn(
@@ -6904,6 +7055,47 @@ export default function InterviewSession() {
     setObjectStatus,
   ] = useState("Object check OFF");
 
+  /*
+   * v104: SCREEN SHARING CHECK. The interviewer's switch makes the candidate
+   * share the ENTIRE screen; an overlay waits until they do (and again if
+   * they stop). Every ~12 s a screenshot is checked by the AI on the server.
+   */
+  const screenShare = useScreenShare({
+    required: policy.loaded && policy.screen,
+    sessionId,
+    stopped:
+      phase === "completed" ||
+      phase === "terminated" ||
+      phase === "error",
+    getQuestion: () => gazeTrackerRef.current?.currentQuestion || null,
+  });
+
+  /*
+   * v107: FULL INTERVIEW VIDEO RECORDING. Starts when the interview
+   * starts, uses the monitoring camera, follows the interviewer's
+   * pause / resume / end controls, and is finalised at the end.
+   */
+  const [endedByInterviewer, setEndedByInterviewer] = useState(false);
+  const terminateRef = useRef(null);
+  const recording = useInterviewRecording({
+    enabled: policy.loaded && policy.recording,
+    audio: policy.recordingAudio,
+    sessionId,
+    active:
+      ready &&
+      !["warmup", "error", "completed", "terminated"].includes(phase),
+    ended:
+      phase === "completed" ||
+      phase === "terminated" ||
+      phase === "error",
+    getCameraStream: () => streamRef.current,
+    onEndedByInterviewer: () => {
+      setEndedByInterviewer(true);
+      terminateRef.current?.("ended_by_interviewer");
+    },
+  });
+  terminateRef.current = terminateInterview;
+
   useEffect(() => {
     if (!policy.objects || !sessionId) {
       setObjectStatus("Object check OFF");
@@ -7187,6 +7379,7 @@ export default function InterviewSession() {
 
     return (
       <div className="min-h-screen bg-[#f5f7fa] text-navy-900 flex items-center justify-center p-6 relative overflow-hidden font-sans">
+        <ScreenShareGate share={screenShare} show />
         <div className="max-w-lg w-full bg-white border border-slate-200/80 p-8 rounded-2xl text-center space-y-5 shadow-[var(--shadow-card-hover)] relative z-10">
           <h1 className="text-2xl font-bold text-slate-900">
             Welcome to your interview
@@ -7420,8 +7613,9 @@ export default function InterviewSession() {
           <h1 className="text-2xl font-bold text-slate-900">Interview Ended</h1>
 
           <p className="text-slate-500 text-sm leading-relaxed">
-            The interview was ended because the interview monitoring condition
-            was violated.
+            {endedByInterviewer
+              ? "The interviewer has ended this interview. Thank you for your time."
+              : "The interview was ended because the interview monitoring condition was violated."}
           </p>
 
           <p className="text-xs text-slate-500">
@@ -7438,6 +7632,46 @@ export default function InterviewSession() {
    * COMPLETED
    * ============================================================
    */
+
+  /*
+   * v112: CODING ROUND (CodePad)
+   */
+  if (phase === "coding") {
+    return (
+      <>
+        <CodingWorkspace
+          sessionId={sessionId}
+          onDone={onCodingDone}
+          onScreenEvidence={(reason, stillAway) => screenShare.captureNow?.(reason, stillAway)}
+          topRight={
+            policy.recording && recording.state !== "off" ? (
+              <span
+                className={`rounded-md px-2 py-1 text-[10px] font-bold ${
+                  recording.state === "paused" ? "bg-amber-500 text-white" : "bg-slate-900 text-white"
+                }`}
+              >
+                {recording.state === "paused"
+                  ? "⏸ REC paused by interviewer"
+                  : recording.state === "error"
+                    ? "REC unavailable"
+                    : `⏺ REC ${formatRecTime(recording.seconds)}`}
+              </span>
+            ) : null
+          }
+        />
+        {/* the camera stays on (monitoring + recording) */}
+        <div className="fixed bottom-4 right-4 z-40 w-44 overflow-hidden rounded-xl border-2 border-white bg-black shadow-2xl">
+          <video ref={attachVideo} autoPlay playsInline muted className="h-28 w-full object-cover -scale-x-100" />
+        </div>
+        {violationNotice && (
+          <div className="fixed top-14 left-1/2 z-50 max-w-[92%] -translate-x-1/2 rounded-xl border-2 border-amber-500 bg-amber-100 px-6 py-3 text-center text-lg font-extrabold text-amber-900 shadow-2xl">
+            ⚠ {violationNotice}
+          </div>
+        )}
+        <ScreenShareGate share={screenShare} show />
+      </>
+    );
+  }
 
   if (phase === "completed") {
     return (
@@ -7575,6 +7809,7 @@ export default function InterviewSession() {
 
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-navy-900 font-sans lg:h-screen lg:overflow-hidden">
+      <ScreenShareGate share={screenShare} show={!eyeCal} />
       {/* ML EYE MOVEMENT CALIBRATION: look at each dot (about 35 s) */}
       {eyeCal && (
         <div className="fixed inset-0 z-[60] bg-slate-950">
@@ -7703,6 +7938,26 @@ export default function InterviewSession() {
             {cameraEnabled && (
               <span className="absolute top-3 left-3 px-2 py-1 rounded-md bg-rose-600 text-white text-[10px] font-bold shadow">
                 ● LIVE
+              </span>
+            )}
+
+            {/* v107: interview video recording status */}
+            {policy.recording && recording.state !== "off" && (
+              <span
+                className={`absolute top-3 left-20 px-2 py-1 rounded-md text-[10px] font-bold shadow ${
+                  recording.state === "paused"
+                    ? "bg-amber-500 text-white"
+                    : recording.state === "error"
+                      ? "bg-slate-700 text-white"
+                      : "bg-slate-900/80 text-white"
+                }`}
+                title={recording.error || "This interview is being recorded"}
+              >
+                {recording.state === "paused"
+                  ? "⏸ REC paused by interviewer"
+                  : recording.state === "error"
+                    ? "REC unavailable"
+                    : `⏺ REC ${formatRecTime(recording.seconds)}`}
               </span>
             )}
 

@@ -8,6 +8,7 @@ import StatCard from "../../components/dashboard/StatCard";
 import AddCandidateForm from "../../components/dashboard/controls/AddCandidateForm";
 import CandidatesTable from "../../components/dashboard/controls/CandidatesTable";
 import FeaturesPanel from "../../components/dashboard/controls/FeaturesPanel";
+import CodingPanel from "../../components/dashboard/controls/CodingPanel";
 import GmailConnectCard from "../../components/dashboard/controls/GmailConnectCard";
 import { readBase64, validResume } from "../../components/dashboard/controls/shared";
 import { Toggle } from "../../components/dashboard/hiring";
@@ -19,6 +20,7 @@ const TABS = [
   { key: "candidates", label: "Candidates" },
   { key: "add", label: "Add Candidate" },
   { key: "features", label: "Features" },
+  { key: "coding", label: "Coding" },
   { key: "job", label: "Job Details" },
 ];
 
@@ -315,6 +317,10 @@ function ControlCard({ item, t, catalog, groups, defaultOpen = false }) {
                     onFeatureState={setFeatureState}
                     onFollowCount={setFollowCount}
                   />
+                </Panel>
+
+                <Panel id="coding" tab={tab} seen={seen}>
+                  <CodingPanel interviewId={item.id} />
                 </Panel>
 
                 <Panel id="job" tab={tab} seen={seen}>

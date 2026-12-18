@@ -84,10 +84,28 @@ EVENT_LABELS = {
     "reading_repeat": "Looked at the SAME spot of the screen again and again (repeated reading pattern MATCH)",
     "looking_off": "Looked away for 4+ s while answering (phone / notes?)",
     "reading": "Reading-like eye movement while answering",
+    # v104: screen sharing
+    "screen_cheating": "AI saw cheating on the shared screen (ChatGPT / search / notes / chat app)",
+    "screen_share_stopped": "Stopped sharing the screen",
+    "screen_share_denied": "Refused to share the screen",
+    "screen_not_entire": "Tried to share only a window / tab, not the entire screen",
+    "extra_monitor": "A second monitor is connected",
+    # v107
+    "ended_by_interviewer": "The interviewer ended the interview",
+    # v119: coding round (CodePad)
+    "coding_copy_question": "Coding round: tried to COPY the problem text (to search it online?)",
+    "coding_paste_blocked": "Coding round: tried to PASTE code from outside the editor (blocked)",
+    "coding_tab_left": "Coding round: left the coding test tab / window",
+    "coding_fullscreen_exit": "Coding round: left full screen",
+    "coding_auto_submitted": "Coding round: submitted automatically (left the test too many times)",
+    "tab_left_screen": "Coding round: screen photo taken when the candidate left the test",
 }
 
+# events that are information, not a flag (v104: screen share start too)
+INFO_EVENTS_EXTRA = {"screen_share_started"}
+
 # events that are information, not a flag
-INFO_EVENTS = {"monitoring_started"}
+INFO_EVENTS = {"monitoring_started"} | INFO_EVENTS_EXTRA
 
 
 def _num(value):
@@ -149,6 +167,36 @@ def _rating_text(score):
 # =========================================================
 # COLLECT DATA  (own queries; no import from api/hiring.py)
 # =========================================================
+
+def _recording_summary(db, session):
+    try:
+        from app.api.interview_recording import summary_for_report
+
+        return summary_for_report(db, session)
+    except Exception as exc:  # never break the report
+        return {"enabled": False, "parts": [], "status": "none", "why": f"Recording status unavailable ({type(exc).__name__})."}
+
+
+def _full_transcript_summary(db, session):
+    try:
+        from app.services import full_transcript
+
+        return full_transcript.summary(db, session.id)
+    except Exception as exc:
+        print(f"[full-transcript] report skipped: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _coding_summary(db, session):
+    """v112: coding round result (None when the interview had no coding round)."""
+    try:
+        from app.coding.api import summary_for_report
+
+        return summary_for_report(db, session.id, session.interview_id)
+    except Exception as exc:  # never break the report
+        print(f"[coding] report summary skipped: {type(exc).__name__}: {exc}")
+        return None
+
 
 def collect_report_data(db: Session, session_id) -> dict:
     session = (
@@ -409,9 +457,15 @@ def collect_report_data(db: Session, session_id) -> dict:
         ],
         "identity": identity,
         # raw photos for the PDF only (never sent as JSON)
+        # v108: interview video recording (status only - the video is in the dashboard)
+        "recording": _recording_summary(db, session),
+        # v112: coding assessment
+        "coding": _coding_summary(db, session),
+        # v118: full answers from the interview video
+        "full_transcript": _full_transcript_summary(db, session),
         "identity_photos": (
             {"id": identity_row.id_image, "selfie": identity_row.selfie_image}
-            if identity_row is not None
+            if identity_row is not None and identity.get("required")
             else None
         ),
         "human_ai": human_ai,

@@ -60,6 +60,27 @@ class WarmupReplyRequest(BaseModel):
     answer: str = Field(min_length=1, max_length=400)
 
 
+def _coding_lobby(db, interview_id) -> dict:
+    """v112: does this interview end with a coding round?"""
+    try:
+        from app.coding.api import _active_questions, coding_only, settings_for
+
+        settings = settings_for(db, interview_id)
+        count = 0
+        if settings["enabled"]:
+            bank = len(_active_questions(db, interview_id, settings))
+            # v115: AI may create the problems, so an empty bank is fine there
+            count = int(settings["questions_count"]) if (bank or settings["question_mode"] == "ai_generate") else 0
+            if settings["question_mode"] == "fixed":
+                count = min(bank, int(settings["questions_count"]))
+        return {"enabled": count > 0, "questions": count, "duration_min": settings["duration_min"],
+                "languages": settings["languages"][:6], "ai_chosen": settings["question_mode"] != "fixed",
+                # v120: coding test from Live Guard (no AI questions)
+                "coding_only": coding_only(db, interview_id)}
+    except Exception:
+        return {"enabled": False, "questions": 0, "duration_min": 0}
+
+
 @router.post("/{interview_id}/warmup-response")
 def create_warmup_response(
     interview_id: UUID,
@@ -369,7 +390,15 @@ def get_interview_lobby(
                 "responsibilities": job.get("responsibilities") or "",
             },
             "monitoring_required": bool(proctoring.get("enabled", False)),
+            # v105: the lobby asks for the ENTIRE screen before the start
+            "screen_share_required": bool(module.get("screen_share")),
+            # v107: video recording (the candidate must agree in the lobby)
+            "recording_required": bool(module.get("recording")),
+            "recording_audio": bool(module.get("recording")) and bool(module.get("recording_audio")),
+            "live_guard": bool(proctoring.get("enabled", False)) and bool(module.get("hand_monitoring")),
             "follow_ups_enabled": follow_ups["enabled"] and module["follow_ups"],
+            # v112: coding round after the AI questions
+            "coding": _coding_lobby(db, interview.id),
             "features": module,
             "question_count": extra.get("question_count"),
         },
@@ -707,6 +736,13 @@ def create_session(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This invitation attempt could not be recorded.",
             )
+
+    # v120: a coding-only test (sent from Live Interview Guard) has no AI
+    # questions - the candidate goes straight to the coding round
+    if ((configuration.extra_config or {}).get("coding_only")):
+        db.commit()
+        db.refresh(session)
+        return session
 
     # =====================================================
     # 8. GENERATE QUESTIONS

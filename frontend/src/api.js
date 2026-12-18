@@ -32,8 +32,28 @@ export async function postStreaming(path, data, { signal, headers = {} } = {}) {
   });
 }
 
+// v114: while the database is reconnecting, the frequent MONITORING checks
+// wait a few seconds, so the important calls (saving the answer, the next
+// question, video upload) get the free database connections first.
+let dbCooldownUntil = 0;
+const LOW_PRIORITY = /\/(object-check|liveness|gaze-summary|screen-check|recording\/status)(\?|$)|\/control(\?|$)/;
+const DB_DOWN_CODES = new Set(["db_reconnect", "db_offline", "db_busy"]);
+
+function noteDbTrouble(error) {
+  const code = error?.response?.data?.code;
+  if (error?.response?.status === 503 && DB_DOWN_CODES.has(code)) {
+    dbCooldownUntil = Date.now() + (code === "db_offline" ? 8000 : 4000);
+  }
+}
+
 api.interceptors.request.use(
   (config) => {
+    if (Date.now() < dbCooldownUntil && LOW_PRIORITY.test(config.url || "")) {
+      const skip = new Error("skipped while the database reconnects");
+      skip.__dbSkip = true;
+      skip.config = config;
+      return Promise.reject(skip);
+    }
     const token = getAccessToken();
 
     if (token) {
@@ -50,14 +70,20 @@ api.interceptors.request.use(
 // the request never ran, so it is sent once more after a short pause.
 function retryAfterDbReconnect(client, error) {
   const cfg = error?.config;
-  if (!cfg || cfg.__dbRetried || error?.response?.status !== 503 || error?.response?.data?.code !== "db_reconnect") return null;
+  const code = error?.response?.data?.code;
+  if (!cfg || cfg.__dbRetried || error?.response?.status !== 503 || !["db_reconnect", "db_busy"].includes(code)) return null;
+  // monitoring checks are not retried (the next one comes in a few seconds anyway)
+  if (LOW_PRIORITY.test(cfg.url || "")) return null;
   cfg.__dbRetried = true;
-  return new Promise((resolve) => setTimeout(resolve, 800)).then(() => client(cfg));
+  const wait = 800 + Math.round(Math.random() * 1200); // spread the retries
+  return new Promise((resolve) => setTimeout(resolve, wait)).then(() => client(cfg));
 }
 
 api.interceptors.response.use(
   (response) => response,
   (error) => {
+    if (error?.__dbSkip) return Promise.reject(error);
+    noteDbTrouble(error);
     const again = retryAfterDbReconnect(api, error);
     if (again) return again;
     if (error.response) {

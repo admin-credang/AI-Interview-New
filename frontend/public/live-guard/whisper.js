@@ -123,6 +123,49 @@
     return 0;
   }
 
+  // ---- v111: server speech-to-text (OpenAI, like the AI interview) when the tool is opened from the dashboard / a link
+  const serverStt = (() => {
+    let fails = 0, offUntil = 0, ok = 0;
+    function api() {
+      if (window.__lgApi && typeof window.__lgApi.post === "function") return (url, blob) => window.__lgApi.post(url, blob, 30000);
+      const a = window.__lgAuth;
+      if (a && a.api && a.token) return (url, blob) => fetch(a.api + url, { method: "POST", headers: { Authorization: "Bearer " + a.token, "Content-Type": "audio/wav" }, body: blob }).then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))));
+      return null;
+    }
+    function wav(f32) { // 16 kHz mono float -> 16-bit PCM WAV
+      const n = f32.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+      const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+      w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+      v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      w(36, "data"); v.setUint32(40, n * 2, true);
+      for (let i = 0, o = 44; i < n; i++, o += 2) { const x = Math.max(-1, Math.min(1, f32[i])); v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+      return new Blob([buf], { type: "audio/wav" });
+    }
+    return {
+      usable: () => !!api() && Date.now() >= offUntil,
+      get stats() { return { ok, fails }; },
+      run: async (f32, who) => {
+        const post = api(); if (!post) throw new Error("no server");
+        try {
+          const r = await post(`/live-guard/transcribe?who=${who}`, wav(f32));
+          if (r && r.text) {
+            fails = 0; ok++;
+            const el = document.getElementById("sttStatus");
+            if (el) { el.textContent = `Speech-to-text: SERVER (accurate) · ${ok} piece(s)`; el.className = "pill good"; }
+            return r.text;
+          }
+          if (r && r.fallback) { if (++fails >= 3) { offUntil = Date.now() + 60000; fails = 0; } }
+          return "";
+        } catch (e) {
+          if (++fails >= 3) { offUntil = Date.now() + 60000; fails = 0; } // server not reachable: browser Whisper for 1 min
+          if (e && /HTTP 404/.test(String(e.message || e))) offUntil = Date.now() + 3600000; // old backend
+          throw e;
+        }
+      },
+    };
+  })();
+  window.LGServerSTT = serverStt;
+
   // ---- one audio capture (voice activity detection -> segments -> Whisper) -----------------------------------------
   function createCapture(label) {
     const S = { ctx: null, proc: null, src: null, active: false, opts: {}, seg: null, preroll: [], noise: 0, lang: null, units: [] };
@@ -130,6 +173,23 @@
     W.listeners.push((t, b) => { if (S.active || S.opts.always) status(t, b); });
 
     function transcribe(samples, startAt, endAt) {
+      // v111: the SERVER speech-to-text first (same accurate model as the AI interview); the in-browser Whisper is the backup
+      if (serverStt.usable()) {
+        W.pending++;
+        const copy = new Float32Array(samples);
+        serverStt.run(copy, label === "Microphone" ? "interviewer" : "candidate")
+          .then((text) => {
+            const t = cleanText(text);
+            if (t) { try { S.opts.onText(t, endAt, startAt); } catch {} }
+            else localRun(copy, startAt, endAt);
+          })
+          .catch(() => localRun(copy, startAt, endAt))
+          .finally(() => { W.pending = Math.max(0, W.pending - 1); });
+        return;
+      }
+      localRun(samples, startAt, endAt);
+    }
+    function localRun(samples, startAt, endAt) {
       if (!W.worker || W.failed) return;
       const id = W.nextId++; W.pending++;
       W.cb[id] = (text) => { const t = cleanText(text); if (t) { try { S.opts.onText(t, endAt, startAt); } catch {} } };

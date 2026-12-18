@@ -17,10 +17,14 @@ Remove those two lines and this folder to take the feature out again.
 from fastapi import FastAPI
 
 from .api import router
+from .recording_api import router as recording_router  # v110: video recording + AI screen check
+from .coding_link import router as coding_router  # v120: coding test (CodePad) from Live Guard
 
 
 def register_live_guard(app: FastAPI) -> None:
     app.include_router(router)
+    app.include_router(recording_router)
+    app.include_router(coding_router)
 
 
 __all__ = ["register_live_guard", "router"]

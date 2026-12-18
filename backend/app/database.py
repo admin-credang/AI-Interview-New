@@ -38,11 +38,23 @@ _engine_kwargs = {"pool_pre_ping": True}
 # v102: Supabase TRANSACTION pooler (port 6543) does its own pooling -> no app-side pool
 IS_TRANSACTION_POOLER = ":6543" in settings.database_url
 
-if IS_SERVERLESS or IS_TRANSACTION_POOLER:
+if IS_SERVERLESS:
     # Every serverless instance is short lived; a big pool just exhausts
     # the database's connection limit. Use the provider's pooled URL
     # (e.g. Neon "-pooler" / Supabase pooler) + no app-side pool.
     _engine_kwargs["poolclass"] = NullPool
+elif IS_TRANSACTION_POOLER:
+    # v114: Supabase TRANSACTION pooler (port 6543) accepts many client
+    # connections (it shares the real ones per transaction), so a normal
+    # app pool works and saves a new SSL handshake on every request.
+    # The interview page sends many small monitoring requests at once.
+    _engine_kwargs.update(
+        pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "30")),
+        pool_timeout=15,
+        pool_recycle=280,
+        pool_use_lifo=True,
+    )
 else:
     _engine_kwargs.update(
         pool_size=10,
@@ -60,7 +72,17 @@ if "pooler.supabase.com" in _DB_URL and not (IS_SERVERLESS or IS_TRANSACTION_POO
     # v100: the Supabase pooler closes extra connections ("SSL error:
     # unexpected eof while reading") when one app opens too many - keep
     # the pool small (the free session pooler allows only a few clients)
-    _engine_kwargs.update(pool_size=4, max_overflow=4, pool_timeout=20)
+    _engine_kwargs.update(
+        pool_size=int(os.getenv("DB_POOL_SIZE", "4")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "4")),
+        pool_timeout=20,
+    )
+    print(
+        "WARNING: DATABASE_URL uses the Supabase SESSION pooler (port 5432) - it allows only a few "
+        "connections, and a live interview sends many requests at once (answers, monitoring, video). "
+        "Use the TRANSACTION pooler instead: same URL with port 6543 "
+        "(Supabase -> Connect -> Transaction pooler)."
+    )
 
 if _DB_URL.startswith("postgresql"):
     # v96: TCP keepalives so an idle connection is not silently dropped,
@@ -105,6 +127,15 @@ def is_db_disconnect(exc: Exception) -> bool:
         "too many clients",
         "remaining connection slots are reserved",
         "timeout expired",
+        # v107: no internet / DNS down -> the database host cannot be found
+        "could not translate host name",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "no such host is known",
+        "network is unreachable",
+        "no route to host",
+        "connection refused",
     )) or ("connection to server at" in text and "failed" in text)
 
 SessionLocal = sessionmaker(

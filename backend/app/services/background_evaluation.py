@@ -52,7 +52,8 @@ def _env_flag(name: str, default: str = "1") -> bool:
 FAST_NEXT_QUESTION_ENABLED = _env_flag("FAST_NEXT_QUESTION", "1")
 # SPEED: the whole "answer -> next question" step should stay inside
 # about 3-5 seconds, so every foreground AI call has a short deadline.
-FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "2.5"))
+# v105: 2.5 -> 1.5 s; a slow guard simply means "it is an answer"
+FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "1.5"))
 # one call that classifies the answer AND writes the follow-up question
 FAST_FOLLOW_UP_TIMEOUT_S = float(
     os.getenv("FAST_FOLLOW_UP_TIMEOUT_SECONDS", "3.5")
@@ -175,7 +176,8 @@ def obviously_an_answer(answer: str) -> bool:
     """v99: a long statement with no request / question words is an answer -
     the AI guard call (1-3 s) is skipped and the next question comes at once."""
     text = " ".join(str(answer or "").split())
-    if len(text.split()) < 15 or "?" in text:
+    # v105: 15 -> 8 words, so most answers skip the 1-2 s AI guard call
+    if len(text.split()) < 8 or "?" in text:
         return False
     return not _NOT_ANSWER_HINT.search(text[:160])
 
@@ -679,3 +681,99 @@ def schedule_report_generation(session_id):
                 thread_name_prefix="interview-report",
             )
     return _report_executor.submit(_generate_report_job, session_id)
+
+
+# =========================================================
+# v111: RE-RUN AI EVALUATION for answers that only got the
+# "AI service did not respond" fallback (OpenAI was down / the
+# network dropped while the interview ran). Without this the
+# 50/100 placeholder stayed in the report forever.
+# =========================================================
+
+_rescore_lock = threading.Lock()
+_rescore_last: dict[str, float] = {}
+_rescore_running: set[str] = set()
+RESCORE_EVERY_S = float(os.getenv("RESCORE_FALLBACK_EVERY_SECONDS", "600"))
+
+
+def fallback_answer_ids(db: Session, session_id) -> list:
+    """Answers of this session whose stored feedback is the fallback text."""
+    from app.services.evaluation_service import FALLBACK_FEEDBACK
+
+    rows = (
+        db.query(Answer.id, Feedback.feedback_text)
+        .join(Feedback, Feedback.answer_id == Answer.id)
+        .filter(Answer.session_id == session_id)
+        .all()
+    )
+    return [aid for aid, text in rows if str(text or "").strip() == FALLBACK_FEEDBACK]
+
+
+def rescore_fallback_answers(session_id, db: Session | None = None) -> dict:
+    """Score the fallback answers again and rebuild the report."""
+    own = db is None
+    if own:
+        from app.database import SessionLocal
+
+        db = SessionLocal()
+    key = str(session_id)
+    try:
+        ids = fallback_answer_ids(db, session_id)
+        if not ids:
+            return {"retried": 0, "fixed": 0, "still_failed": 0}
+        for aid in ids:
+            db.query(Score).filter(Score.answer_id == aid).delete(synchronize_session=False)
+            fb = db.query(Feedback).filter(Feedback.answer_id == aid).first()
+            if fb is not None:
+                fb.feedback_text = PENDING_FEEDBACK_TEXT
+        db.commit()
+        for aid in ids:
+            try:
+                evaluate_and_store(aid, db=db, request_id="rescore")
+            except Exception:  # noqa: BLE001
+                db.rollback()
+        still = len(fallback_answer_ids(db, session_id))
+        try:
+            from app.services.report_service import generate_interview_report
+
+            generate_interview_report(db=db, session_id=session_id)
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        logger.info("Re-scored fallback answers session_id=%s retried=%d still_failed=%d", key, len(ids), still)
+        return {"retried": len(ids), "fixed": len(ids) - still, "still_failed": still}
+    finally:
+        with _rescore_lock:
+            _rescore_running.discard(key)
+            _rescore_last[key] = time.monotonic()
+        if own:
+            db.close()
+
+
+def schedule_rescore_if_needed(db: Session, session_id, force: bool = False) -> int:
+    """Open report -> retry the fallback answers in the background
+    (at most every RESCORE_EVERY_S per session). Returns how many."""
+    key = str(session_id)
+    try:
+        ids = fallback_answer_ids(db, session_id)
+    except Exception:  # noqa: BLE001
+        return 0
+    if not ids:
+        return 0
+    with _rescore_lock:
+        if key in _rescore_running:
+            return len(ids)
+        last = _rescore_last.get(key)
+        if not force and last is not None and time.monotonic() - last < RESCORE_EVERY_S:
+            return len(ids)
+        _rescore_running.add(key)
+    _report_pool().submit(rescore_fallback_answers, session_id)
+    return len(ids)
+
+
+def _report_pool():
+    global _report_executor
+    with _executor_lock:
+        if _report_executor is None:
+            _report_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="interview-report")
+    return _report_executor

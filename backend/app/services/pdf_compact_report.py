@@ -89,6 +89,7 @@ def L(name):
 # photo kinds, strongest first (phone / extra person before "looked away")
 PHOTO_RANK = {
     "phone_detected": 0, "yolo_phone": 0, "phone_use_suspected": 0,
+    "screen_cheating": 0, "tab_left_screen": 0,
     "multiple_faces": 1, "extra_person": 1, "object_detected": 2,
     "reading_repeat": 3, "reading_pattern": 4, "looking_away": 5, "looking_down": 5,
 }
@@ -493,11 +494,99 @@ def pick_photos(items, limit=None, per_type=PHOTOS_PER_TYPE):
     return chosen, len(items)
 
 
+SCREEN_PHOTO_TYPES = {"screen_cheating", "tab_left_screen"}
+SCREEN_GROUP_PHOTOS = 2
+
+
+def _screen_group_key(item) -> tuple[str, str]:
+    """(group key, group title): the app / site, else the kind of cheating."""
+    from app.services.screen_check import CATEGORIES
+
+    app = " ".join(str(item.get("app") or "").split())
+    if app:
+        return app.lower(), app
+    category = item.get("category") or ""
+    if item.get("type") == "tab_left_screen" and category in ("", "left_test", "none"):
+        return "~left", "Left the coding test (nothing clearly suspicious seen by AI)"
+    title = CATEGORIES.get(category) or "Suspicious screen"
+    return f"~{category}", title
+
+
+def _screen_apps_short(data, s, st):
+    """v119: everything the AI saw on the SHARED SCREEN, grouped by app / site
+    (ChatGPT, Gemini, Google search...), with up to 2 photos per app."""
+    from app.services.integrity_report_service import _dt, _rel, mmss
+
+    events = [e for e in (data.get("events") or []) if isinstance(e, dict) and e.get("type") == "screen_cheating"]
+    photos = [e for e in (data.get("evidence") or [])
+              if isinstance(e, dict) and e.get("type") in SCREEN_PHOTO_TYPES and e.get("image")]
+    left = [e for e in (data.get("events") or []) if isinstance(e, dict) and e.get("type") == "coding_tab_left"]
+    if not events and not photos and not left:
+        return []
+    start = _dt(data.get("started_at"))
+    groups: dict[str, dict] = {}
+    for e in events:
+        key, title = _screen_group_key(e)
+        if key == "~ai_chat" or key.startswith("~"):
+            # older events have no "app": use the text after the kind
+            detail = str(e.get("detail") or "")
+            if ": " in detail and not e.get("app"):
+                guess = detail.split(": ", 1)[1].split(" - ")[0].split(" (")[0].strip()
+                if 2 < len(guess) < 40:
+                    key, title = guess.lower(), guess
+        g = groups.setdefault(key, {"title": title, "times": 0, "first": None, "photos": [], "detail": e.get("detail")})
+        g["times"] += 1
+        rel = _rel(e.get("at"), start)
+        if rel is not None and (g["first"] is None or rel < g["first"]):
+            g["first"] = rel
+    for p in photos:
+        key, title = _screen_group_key(p)
+        g = groups.setdefault(key, {"title": title, "times": 0, "first": None, "photos": [], "detail": p.get("detail")})
+        if len(g["photos"]) < SCREEN_GROUP_PHOTOS:
+            g["photos"].append(p)
+    out = [_section("Shared screen: what the candidate used (grouped by app)", st)]
+    if left:
+        out.append(Paragraph(f"<b>Left the coding test {len(left)} time(s).</b> A photo of the shared screen was taken "
+                             "each time, to show what was opened.", s["body"]))
+    cap = ParagraphStyle("c_scap", parent=s["small"], alignment=1, fontSize=7, leading=8.6)
+    order = sorted(groups.values(), key=lambda g: (-(g["times"] or 0), g["first"] if g["first"] is not None else 1e9))
+    for g in order:
+        first = f", first at {mmss(g['first'])}" if g["first"] is not None else ""
+        times = f"{g['times']} time(s)" if g["times"] else "photo"
+        block = [Paragraph(f"<b>{_e(g['title'])}</b> - {times}{first}", s["bold"])]
+        cells = []
+        for p in g["photos"]:
+            try:
+                raw = base64.b64decode(p["image"].split(",", 1)[-1])
+                img = RLImage(BytesIO(raw))
+                ratio = img.imageHeight / float(img.imageWidth or 1)
+                img.drawWidth = 82 * mm
+                img.drawHeight = min(52 * mm, 82 * mm * ratio)
+                img.drawWidth = img.drawHeight / ratio if ratio else 82 * mm
+            except Exception:
+                continue
+            rel = _rel(p.get("at"), start)
+            q = f"Q{p['question']} · " if p.get("question") else ""
+            cells.append([img, Paragraph(_e(q + (mmss(rel) if rel is not None else "")) + "<br/>" +
+                                         _e(_cap(p.get("detail"), 140)), cap)])
+        if cells:
+            chunk = cells + [["", ""]] * (2 - len(cells))
+            t = Table([[c[0] for c in chunk], [c[1] for c in chunk]], colWidths=[88 * mm] * 2)
+            t.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
+            block.append(t)
+        out.append(KeepTogether(block))
+    out.append(Paragraph("Photos are kept only when the AI saw an AI tool / search / notes / chat on the shared screen, "
+                         "or when the candidate left the coding test.", s["small"]))
+    return out
+
+
 def _photos_short(data, s, st):
     from app.services.integrity_report_service import SNAPSHOT_LABELS, _dt, _rel, mmss
     from app.services.pdf_report_service import EVENT_LABELS
 
-    chosen, total = pick_photos(data.get("evidence"))
+    # v119: screen photos are shown grouped by app in "Shared screen" (not twice)
+    chosen, total = pick_photos([e for e in (data.get("evidence") or [])
+                                 if isinstance(e, dict) and e.get("type") not in SCREEN_PHOTO_TYPES])
     if not chosen:
         return []
     start = _dt(data.get("started_at"))
@@ -535,10 +624,213 @@ def _photos_short(data, s, st):
             Spacer(1, 2), t]
 
 
+def _recording_short(rec, s, st):
+    """v108: one short block about the full interview video."""
+    if not rec:
+        return []
+    if not rec.get("parts"):
+        if not rec.get("enabled"):
+            return []
+        return [_section("Interview recording", st),
+                Paragraph("<b>No video.</b> " + _e(rec.get("why") or ""), s["body"])]
+    secs = int(rec.get("seconds") or 0)
+    length = f"{secs // 60} min {secs % 60:02d} s"
+    status = {
+        "complete": "Complete",
+        "incomplete": f"Saved, {rec.get('missing', 0)} part(s) of 10 s missing (network)",
+        "interrupted": "Interrupted (browser closed / network lost before the end)",
+        "recording": "Still recording",
+    }.get(rec.get("status"), rec.get("status") or "")
+    parts = len(rec["parts"])
+    pauses = sum(1 for p in rec["parts"] for t in (p.get("timeline") or []) if t.get("action") == "paused")
+    text = (f"<b>{_e(status)}</b> - about {length}, {rec.get('mb', 0)} MB, "
+            f"{'with the candidate' + chr(39) + 's voice' if rec.get('audio') else 'video only (no sound)'}"
+            f"{f', {parts} parts (page reloaded)' if parts > 1 else ''}"
+            f"{f', paused {pauses} time(s) by the interviewer' if pauses else ''}.")
+    return [_section("Interview recording", st), Paragraph(text, s["body"]),
+            Paragraph("Watch or download the full video in the dashboard: Candidate report - "
+                      "<b>Download video</b> / Interview recording.", s["small"])]
+
+
+CODING_STATUS = {
+    "accepted": "All tests passed",
+    "wrong_answer": "Wrong answer",
+    "runtime_error": "Runtime error",
+    "time_limit_exceeded": "Too slow (time limit)",
+    "memory_limit_exceeded": "Memory limit",
+    "output_limit_exceeded": "Too much output",
+    "compilation_error": "Did not compile",
+    "not_submitted": "Not submitted",
+    "not_judged": "Saved, not judged (runner busy)",
+    "saved": "Saved (manual review)",
+    "incomplete": "Incomplete",
+    "internal_error": "Runner error",
+}
+LANG_NAMES = {"python": "Python", "java": "Java", "cpp": "C++", "javascript": "JavaScript", "c": "C"}
+
+
+def _coding_short(coding, s, st):
+    """v112: coding round - score, tests passed, language, status, time."""
+    if not coding or not (coding.get("enabled") or coding.get("questions")):
+        return []
+    out = [_section("Coding assessment", st)]
+    items = coding.get("questions") or []
+    if coding.get("status") == "pending":
+        return out + [Paragraph("<b>Pending.</b> The AI interview is finished; the candidate has not done the "
+                                "coding round yet.", s["body"])]
+    if coding.get("status") == "not_started":
+        return out + [Paragraph("<b>Not attempted.</b> The candidate did not open the coding round "
+                                "(left the interview before it, or the interview ended early).", s["body"])]
+    used = coding.get("time_used_s")
+    used_txt = f"{used // 60} min {used % 60:02d} s of {coding.get('duration_min')} min" if used is not None else "still open"
+    reason = {"time_up": " (time ran out - auto-submitted)", "candidate": "", "interview_ended": " (interview ended)",
+              "tab_left": " (left the test too many times - auto-submitted)"}.get(coding.get("finish_reason") or "", "")
+    out.append(Paragraph(f"<b>Coding score: {float(coding.get('score') or 0):.0f}/100</b> - time used {used_txt}{reason}; "
+                         f"{coding.get('runs') or 0} test run(s).", s["body"]))
+    ig = coding.get("integrity") or {}
+    if ig.get("flagged") or ig.get("coding_fullscreen_exit"):
+        parts = []
+        if ig.get("coding_copy_question"):
+            parts.append(f"tried to copy the problem text {ig['coding_copy_question']} time(s) (to search it online?)")
+        if ig.get("coding_paste_blocked"):
+            parts.append(f"tried to paste code from outside the editor {ig['coding_paste_blocked']} time(s) - blocked")
+        if ig.get("coding_tab_left"):
+            parts.append(f"left the coding test {ig['coding_tab_left']} time(s)"
+                         + (f" ({ig['tab_left_photos']} screen photo(s) - see 'Shared screen')" if ig.get("tab_left_photos") else ""))
+        if ig.get("coding_fullscreen_exit"):
+            parts.append(f"left full screen {ig['coding_fullscreen_exit']} time(s)")
+        out.append(Paragraph("<font color='#B91C1C'><b>Cheating signs during coding:</b></font> " + _e("; ".join(parts)) + ".", s["body"]))
+    else:
+        out.append(Paragraph("<b>During coding:</b> no copying of the problem, no outside paste, did not leave the test.", s["small"]))
+    head = ["Problem", "Language", "Tests passed", "Score", "Status", "Submitted"]
+    rows = [[Paragraph(f"<b>{h}</b>", s["cell"]) for h in head]]
+    for it in items:
+        when = it.get("submitted_at") or ""
+        try:
+            when = datetime.fromisoformat(when).strftime("%H:%M:%S") if when else "-"
+        except ValueError:
+            when = "-"
+        rows.append([
+            Paragraph(_e(_cap(it.get("title"), 60)) + f" <font size=7>({_e(it.get('difficulty') or '')})</font>", s["cell"]),
+            Paragraph(_e(it.get("language_label") or LANG_NAMES.get(it.get("language"), it.get("language") or "-")), s["cell"]),
+            Paragraph(f"{it.get('passed', 0)} / {it.get('total', 0)}", s["cell"]),
+            Paragraph(f"{float(it.get('score') or 0):.0f}", s["cell"]),
+            Paragraph(_e(CODING_STATUS.get(it.get("status"), it.get("status") or "")) +
+                      (" (auto)" if it.get("auto_submitted") else ""), s["cell"]),
+            Paragraph(when, s["cell"]),
+        ])
+    mode_text = {
+        "ai_pick": "AI picked the problems from the interviewer's list based on the candidate's interview answers",
+        "ai_generate": "AI wrote the problems for this candidate from the interview answers",
+    }.get(coding.get("mode") or "")
+    if mode_text:
+        level = (coding.get("profile") or {}).get("level")
+        out.append(Paragraph(_e(mode_text + (f" (answers read as {level} level)" if level else "")) + ".", s["small"]))
+    out.append(_grid(rows, [52 * mm, 22 * mm, 20 * mm, 14 * mm, 40 * mm, 20 * mm],
+                     extra=[("TEXTCOLOR", (0, 0), (-1, 0), colors.white)]))
+    whys = [it for it in items if it.get("why")]
+    if whys and mode_text:
+        out.append(Paragraph("<b>Why these problems:</b> " + "; ".join(
+            f"{_e(_cap(it.get('title'), 40))} - {_e(_cap(it.get('why'), 140))}" for it in whys[:4]), s["small"]))
+    pasted = [it for it in items if (it.get("paste_chars") or 0) >= 200]
+    if pasted:
+        names = ", ".join(_e(_cap(it.get("title"), 40)) + f" ({it['paste_chars']} characters)" for it in pasted)
+        out.append(Paragraph(f"<b>Large paste into the code editor:</b> {names}. Check the code in the dashboard.", s["body"]))
+    out += _coding_details(items, s, st)
+    return out
+
+
+VERDICT_SHORT = {"accepted": "Pass", "wrong_answer": "Wrong", "runtime_error": "Error", "time_limit_exceeded": "Too slow",
+                 "memory_limit_exceeded": "Memory", "output_limit_exceeded": "Output", "compilation_error": "Compile",
+                 "internal_error": "Runner", "skipped": "Skipped"}
+MAX_CODE_LINES = 120
+
+
+def _mono(text, limit=None):
+    text = _latin(text or "")
+    if limit and len(text) > limit:
+        text = text[:limit] + " ..."
+    return _e(text).replace("\n", "<br/>").replace("  ", "&nbsp;&nbsp;")
+
+
+def _coding_details(items, s, st):
+    """v118: the full OnlineCompiler result of every problem - statement, the
+    candidate's best code, every test case, compile error and all attempts."""
+    out = []
+    code_style = ParagraphStyle("c_code", parent=s["cell"], fontName="Courier", fontSize=7, leading=8.4,
+                                backColor=colors.HexColor("#F1F5F9"), borderPadding=4, spaceBefore=2, spaceAfter=4)
+    head_style = ParagraphStyle("c_ph", parent=s["bold"], fontSize=8.8, leading=11, spaceBefore=6)
+    for n, it in enumerate(items, start=1):
+        best = it.get("best") or {}
+        result = best.get("result") or {}
+        block = [Paragraph(f"Problem {n}: {_e(_cap(it.get('title'), 90))} "
+                           f"<font size=7 color='#64748B'>({_e(it.get('difficulty') or '')}, "
+                           f"{it.get('time_limit') or 2}s per test)</font>", head_style)]
+        desc = " ".join(_latin(it.get("description")).split())
+        if desc:
+            block.append(Paragraph(f"<b>Problem statement:</b> {_e(_cap(desc, 1500))}", s["cell"]))
+        if not best.get("code"):
+            block.append(Paragraph("<i>No code was submitted for this problem.</i>", s["cell"]))
+            out += block
+            continue
+        lines = (best.get("code") or "").splitlines()
+        shown = "\n".join(lines[:MAX_CODE_LINES])
+        more = f"  ... {len(lines) - MAX_CODE_LINES} more line(s) in the dashboard" if len(lines) > MAX_CODE_LINES else ""
+        block.append(Paragraph(f"<b>Best submission</b> - {_e(it.get('language_label') or it.get('language') or '')}, "
+                               f"{best.get('passed', 0)}/{best.get('total', 0)} tests, score {float(best.get('score') or 0):.0f}"
+                               f"{' (auto-submitted when time ran out)' if best.get('auto') else ''}:", s["cell"]))
+        block.append(Paragraph(_mono(shown) + (f"<br/><i>{_e(more)}</i>" if more else ""), code_style))
+        if result.get("compile_error"):
+            block.append(Paragraph(f"<b>Compile error:</b> {_mono(result['compile_error'], 600)}", code_style))
+        tests = result.get("tests") or []
+        if tests:
+            rows = [[Paragraph(f"<b>{h}</b>", s["cell"]) for h in ("Test", "Result", "Input", "Expected", "Candidate output", "Time")]]
+            for t in tests[:20]:
+                hidden = t.get("hidden")
+                ok = t.get("verdict") == "accepted"
+                verdict = f"<font color='{'#047857' if ok else '#B91C1C'}'><b>{VERDICT_SHORT.get(t.get('verdict'), t.get('verdict') or '')}</b></font>"
+                rows.append([
+                    Paragraph(f"{t.get('n')}{' (hidden)' if hidden else ''}", s["cell"]),
+                    Paragraph(verdict, s["cell"]),
+                    Paragraph("hidden" if hidden else _mono(t.get("input"), 120), s["cell"]),
+                    Paragraph("hidden" if hidden else _mono(t.get("expected"), 120), s["cell"]),
+                    Paragraph("hidden" if hidden else _mono(t.get("output") or t.get("error"), 160), s["cell"]),
+                    Paragraph(f"{t.get('time')}s" if t.get("time") else "-", s["cell"]),
+                ])
+            block.append(_grid(rows, [18 * mm, 16 * mm, 34 * mm, 34 * mm, 50 * mm, 16 * mm],
+                               extra=[("TEXTCOLOR", (0, 0), (-1, 0), colors.white)]))
+            if len(tests) > 20:
+                block.append(Paragraph(f"{len(tests) - 20} more test(s) in the dashboard.", s["small"]))
+        history = it.get("history") or []
+        if len(history) > 1:
+            parts = []
+            for h in history:
+                when = h.get("at") or ""
+                try:
+                    when = datetime.fromisoformat(when).strftime("%H:%M:%S")
+                except ValueError:
+                    pass
+                parts.append(f"{when} {h.get('language')}: {h.get('passed')}/{h.get('total')} "
+                             f"{CODING_STATUS.get(h.get('verdict'), h.get('verdict'))}{' (auto)' if h.get('auto') else ''}")
+            block.append(Paragraph("<b>All attempts:</b> " + _e("; ".join(parts)), s["small"]))
+        out += block
+    out.append(Paragraph("Code runs on OnlineCompiler.io (isolated sandbox). Hidden test inputs and outputs are not printed.", s["small"]))
+    return out
+
+
 def _feedback_short(data, s, st):
     """v102: every question with the candidate's FULL answer and the full feedback (never cut)."""
     questions = list(data.get("qa") or [])
     out = [_section("Question feedback (every answer, in full)", st)]
+    transcript = data.get("full_transcript") or {}
+    full_answers = transcript.get("by_question") or {} if transcript.get("status") == "ready" else {}
+    if full_answers:
+        out.append(Paragraph(
+            "The saved answer is what the live speech-to-text caught (it stops when the candidate pauses). "
+            "<b>Full answer</b> is everything the candidate said, transcribed later from the interview video "
+            "(may include a few words of the AI interviewer).", s["small"]))
+    elif transcript.get("status") == "preparing":
+        out.append(Paragraph("Full answers from the interview video are still being prepared - download the report again in a minute.", s["small"]))
     if not questions:
         return out + [Paragraph("No answered questions were recorded.", s["small"])]
     qst = ParagraphStyle("c_q", parent=s["bold"], fontSize=8.8, leading=11, spaceBefore=4)
@@ -549,6 +841,12 @@ def _feedback_short(data, s, st):
         answer = " ".join(_latin(item.get("answer")).split()) or "(no answer given)"
         block = [Paragraph(f"{label}: {_e(_latin(item.get('question')))}{mark}", qst),
                  Paragraph(f"<b>Answer:</b> {_e(answer)}", s["cell"])]
+        # v118: what the candidate REALLY said (from the video), when it is more than the saved answer
+        heard = " ".join(_latin(full_answers.get(str(item.get("question_id")))).split())
+        if heard and len(heard) > len(answer) + 15:
+            block.append(Paragraph(
+                f"<b>Full answer (from the interview video, approximate):</b> <font color='#1E3A8A'>{_e(heard)}</font>",
+                s["cell"]))
         fb = " ".join(str(item.get("feedback") or "").split())
         if fb:
             block.append(Paragraph(f"<b>Feedback:</b> {_e(fb)}", s["cell"]))
@@ -559,7 +857,14 @@ def _feedback_short(data, s, st):
 # ------------------------------------------------------------------ build
 
 def build_compact_report_pdf(data: dict) -> bytes:
-    """v98: built again with tighter limits (level 0 -> 3) until it fits in MAX_PAGES (4)."""
+    """v98: built again with tighter limits (level 0 -> 3) until it fits in MAX_PAGES (4).
+    v118: +2 pages when the full coding report is included, +1 for full answers from the video."""
+    max_pages = MAX_PAGES
+    coding = data.get("coding") or {}
+    if coding.get("questions") and coding.get("status") not in ("pending", "not_started"):
+        max_pages += 2
+    if ((data.get("full_transcript") or {}).get("by_question")):
+        max_pages += 1
     pdf = b""
     for level in range(4):
         token = _LEVEL.set(level)
@@ -567,7 +872,7 @@ def build_compact_report_pdf(data: dict) -> bytes:
             pdf, pages = _build_once(data)
         finally:
             _LEVEL.reset(token)
-        if pages <= MAX_PAGES:
+        if pages <= max_pages:
             break
     return pdf
 
@@ -600,6 +905,9 @@ def _build_once(data: dict):
     story += _question_table(data, s)
     story += [Spacer(1, 4)] + _pattern_lines(integrity, s)
 
+    # v112: coding assessment
+    story += [CondPageBreak(45 * mm)] + _coding_short(data.get("coding"), s, st)
+
     # eye movement + timeline
     story += [CondPageBreak(110 * mm)]
     eye = _eye_short(eml, s, st)
@@ -614,8 +922,12 @@ def _build_once(data: dict):
     story += [CondPageBreak(50 * mm)]
     story += _timeline_short(integrity, s, st)
 
+    # v108: interview video recording
+    story += _recording_short(data.get("recording"), s, st)
+
     # photos + feedback
     story += [CondPageBreak(95 * mm)]
+    story += _screen_apps_short(data, s, st)  # v119
     story += _photos_short(data, s, st)
     story += _feedback_short(data, s, st)
     story += [Spacer(1, 6), Paragraph("Webcam and voice signals are indicators, not proof.", s["small"])]

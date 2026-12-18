@@ -129,6 +129,15 @@ export const MONITOR_LABELS = {
   object_detected: "Book / notes, second laptop or second screen seen (YOLO)",
   arm_movement: "Arm / elbow / shoulder moved while the hand was out of view",
   reading_repeat: "Looked at the SAME spot of the screen again (repeated reading pattern)",
+  // v104: screen sharing check
+  screen_cheating: "AI saw cheating on the shared screen",
+  screen_share_started: "Screen sharing started",
+  screen_share_stopped: "Stopped sharing the screen",
+  screen_share_denied: "Refused to share the screen",
+  screen_not_entire: "Tried to share only a window / tab",
+  extra_monitor: "A second monitor is connected",
+  // v107
+  ended_by_interviewer: "The interviewer ended the interview",
 };
 
 export const prettyReason = (reason) =>

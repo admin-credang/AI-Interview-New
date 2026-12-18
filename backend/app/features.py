@@ -42,6 +42,7 @@ GROUPS = [
     ("access", "Candidate access"),
     ("interview", "Interview"),
     ("monitoring", "Monitoring"),
+    ("recording", "Interview recording & HR controls"),
     ("candidates", "Candidate management"),
 ]
 
@@ -130,6 +131,44 @@ FEATURES: list[dict[str, Any]] = [
                      "photo (boxes drawn). Needs the server package "
                      "requirements-object-detection.txt; clues only, the "
                      "interview is never stopped."),
+
+    # v105: default ON - every interview asks for the entire screen in the
+    # lobby unless the interviewer switches it off
+    dict(key="screen_share", group="monitoring", default=True, parent=None,
+         label="Screen sharing check (AI)",
+         description="The candidate must share their ENTIRE screen for the "
+                     "whole interview (the interview waits until they do). "
+                     "Every ~12 s the AI looks at the shared screen and flags "
+                     "ChatGPT / AI tools, Google or answer websites, notes, "
+                     "chat apps, code with ready solutions and remote-control "
+                     "apps. Each finding is in the report; 2 screenshots of "
+                     "the findings are added as photos. Stopping the share is "
+                     "flagged too. Needs OPENAI_API_KEY on the server; works "
+                     "on desktop Chrome / Edge / Firefox (not on mobile). "
+                     "Clues only, the interview is never stopped."),
+
+    # v107: full interview video recording + HR live controls
+    dict(key="recording", group="recording", default=True, parent=None,
+         label="Full interview video recording",
+         description="The candidate's camera is recorded from the start of "
+                     "the interview to the end, as one video. The candidate "
+                     "must agree to the recording in the lobby. The video "
+                     "is uploaded every 10 s to private storage (Supabase "
+                     "Storage when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY "
+                     "are set, otherwise the server's recordings folder) and "
+                     "can be watched in the candidate's report. OFF = no "
+                     "video is saved; AI monitoring and Live Guard still "
+                     "work by their own switches."),
+    dict(key="recording_audio", group="recording", default=True, parent="recording",
+         label="Record the candidate's voice in the video",
+         description="Adds the candidate's microphone to the recorded video. "
+                     "OFF = video only (the answers are still transcribed)."),
+    dict(key="hr_controls", group="recording", default=True, parent=None,
+         label="HR live controls (pause / resume recording)",
+         description="On the Live monitoring page the interviewer can pause "
+                     "and resume the recording while the candidate is in "
+                     "the interview. Every pause is shown on the recording "
+                     "timeline. 'End interview' is always available."),
 
     dict(key="id_verification", group="monitoring", default=True, parent=None,
          label="ID card verification",
@@ -331,6 +370,19 @@ def monitoring_policy(configuration) -> dict:
         flags["objects"] = flags["enabled"] and bool(resolve(configuration)["object_detection"]["on"])
     except Exception:
         flags["objects"] = flags["enabled"]
+    # v107: recording + HR controls - own switches
+    try:
+        r = resolve(configuration)
+        flags["recording"] = bool(r["recording"]["active"])
+        flags["recording_audio"] = bool(r["recording_audio"]["active"])
+        flags["hr_pause"] = bool(r["hr_controls"]["active"])
+    except Exception:
+        flags["recording"] = flags["recording_audio"] = flags["hr_pause"] = False
+    # v104: screen sharing check - own switch, works without the camera too
+    try:
+        flags["screen"] = bool(resolve(configuration)["screen_share"]["active"])
+    except Exception:
+        flags["screen"] = False
     return flags
 
 

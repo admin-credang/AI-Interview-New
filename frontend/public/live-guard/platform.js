@@ -113,6 +113,8 @@
     if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 
     const base = api + "/live-guard/interviews/" + pi;
+    // v110: the video recorder / AI screen check use the same login (when not inside the dashboard)
+    if (!window.__lgApi) window.__lgAuth = { api, token };
     const headers = () => ({ Authorization: "Bearer " + token });
 
     const box = document.createElement("section");

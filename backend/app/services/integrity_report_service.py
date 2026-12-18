@@ -72,6 +72,9 @@ STRONG_TYPES = {
     "answer_pasted", "two_voices", "multiple_faces", "multiple_faces_detected",
     "looking_down", "repeated_looking_down", "virtual_camera",
     "repeated_hand_movement", "hands_below_frame", "object_detected", "arm_movement", "reading_repeat",
+    "screen_cheating",
+    # v119: coding round
+    "coding_copy_question", "coding_paste_blocked", "coding_tab_left",
 }
 
 # events shown in the timeline / fusion (not information events)
@@ -96,6 +99,17 @@ RISK_EVENTS = {
     "object_detected": "Book / second device",
     "arm_movement": "Arm / elbow movement",
     "reading_repeat": "Read the same spot again",
+    # v104: screen sharing
+    "screen_cheating": "Cheating on shared screen",
+    "screen_share_stopped": "Stopped screen sharing",
+    "screen_not_entire": "Shared only a window / tab",
+    "extra_monitor": "Second monitor",
+    # v119: coding round
+    "coding_copy_question": "Copied the coding problem",
+    "coding_paste_blocked": "Pasted code from outside",
+    "coding_tab_left": "Left the coding test",
+    "coding_fullscreen_exit": "Left full screen (coding)",
+    "coding_auto_submitted": "Coding auto-submitted",
 }
 
 HAND_EVENTS = {"hand_near_face", "repeated_hand_movement", "hands_below_frame", "arm_movement"}
@@ -114,6 +128,8 @@ SNAPSHOT_LABELS = {
     "object_detected": "Book / second laptop / second screen (YOLO)",
     "arm_movement": "Arm / elbow moved (hand out of view)",
     "reading_repeat": "Looked at the SAME spot of the screen again (repeated reading pattern)",
+    "screen_cheating": "Shared screen: cheating seen by AI",
+    "tab_left_screen": "Left the coding test - what was on the screen",
 }
 
 # ---------------------------------------------------------
@@ -431,6 +447,7 @@ def build_integrity(
     extra_by_q = Counter(e["q"] for e in timed_events if e["type"] in {"multiple_faces", "multiple_faces_detected"})
     object_by_q = Counter(e["q"] for e in timed_events if e["type"] == "object_detected")
     repeat_by_q = Counter(e["q"] for e in timed_events if e["type"] == "reading_repeat")
+    screen_by_q = Counter(e["q"] for e in timed_events if e["type"] == "screen_cheating")
     hand_by_q: dict = {}
     for e in timed_events:
         if e["type"] in HAND_EVENTS and e.get("q"):
@@ -566,6 +583,9 @@ def build_integrity(
         if repeat_by_q.get(m):
             r_pts += min(50, 30 * repeat_by_q[m])
             r_why.append(f"looked at the SAME spot of the screen again x{repeat_by_q[m]} (repeated reading pattern)")
+        if screen_by_q.get(m):
+            r_pts += min(60, 40 * screen_by_q[m])
+            r_why.append(f"AI saw ChatGPT / search / notes on the shared screen x{screen_by_q[m]}")
         if object_by_q.get(m):
             r_pts += min(30, 15 * object_by_q[m])
             r_why.append(f"book / second laptop / second screen seen x{object_by_q[m]}")
@@ -728,6 +748,8 @@ def build_integrity(
                 else "typing" if typing_by_q.get(m)
                 else "left the page" if left_by_q.get(m)
                 else "reading eyes / voice") + ")"
+        elif screen_by_q.get(m):  # v104: the AI saw cheating on the shared screen
+            who, who_why = "AI", "cheating seen on the shared screen"
         elif phone_by_q.get(m) or extra_by_q.get(m):  # v80: YOLO saw a phone / another person in this answer
             who, who_why = "AI", "mobile phone seen" if phone_by_q.get(m) else "another person in view"
         elif repeat_by_q.get(m):

@@ -25,7 +25,8 @@ FALLBACK_MODEL = "whisper-1"
 # live transcript, so the interview never hangs on "Transcribing...".
 # Override with STT_TOTAL_BUDGET_SECONDS in .env (e.g. 3 or 5).
 # ---------------------------------------------------------------------------
-STT_TOTAL_BUDGET_S = float(os.getenv("STT_TOTAL_BUDGET_SECONDS", "4.5"))
+# v105: 4.5 -> 2.8 s (the browser waits 3 s, then uses its live transcript)
+STT_TOTAL_BUDGET_S = float(os.getenv("STT_TOTAL_BUDGET_SECONDS", "2.8"))
 # a fallback model is only tried when at least this much time is left
 STT_MIN_ATTEMPT_S = float(os.getenv("STT_MIN_ATTEMPT_SECONDS", "1.5"))
 
@@ -245,6 +246,7 @@ def _best_transcript(
     content_type: str | None = None,
     request_id: str = "untracked",
     question: str | None = None,
+    budget_s: float | None = None,
 ) -> str:
     global _ACCOUNT_DOWN_UNTIL
 
@@ -279,7 +281,8 @@ def _best_transcript(
     ]
 
     attempts = [primary] + fallbacks
-    deadline = time.perf_counter() + STT_TOTAL_BUDGET_S
+    # v111: Live Guard is not time-critical and may give a longer budget
+    deadline = time.perf_counter() + (budget_s or STT_TOTAL_BUDGET_S)
 
     for attempt_number, (model, opts) in enumerate(
         attempts,
@@ -402,6 +405,7 @@ def transcribe_answer_audio(
     filename: str | None,
     request_id: str | None = None,
     question: str | None = None,
+    budget_s: float | None = None,
 ) -> str:
     """Return the full, cleaned transcript of one recorded answer."""
     if len(audio_bytes) < MIN_AUDIO_BYTES:
@@ -430,6 +434,7 @@ def transcribe_answer_audio(
             content_type,
             request_id=request_id,
             question=question,
+            budget_s=budget_s,
         )
 
     except Exception as error:

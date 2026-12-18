@@ -411,6 +411,64 @@
       y += 6;
     }
 
+    // ---- v120: coding test (CodePad) sent from Live Interview Guard - same facts as the AI interview report
+    const cd = d.coding;
+    if (cd && cd.exists) {
+      const c = cd.coding || {}, ig = c.integrity || {};
+      const VD = { accepted: "Passed", wrong_answer: "Wrong answer", runtime_error: "Runtime error", time_limit_exceeded: "Too slow", compilation_error: "Did not compile", not_submitted: "Not submitted", not_judged: "Saved, not judged", saved: "Saved" };
+      ensure(80); heading("Coding assessment (CodePad)");
+      const done = c.status === "completed";
+      font(10, "bold", done ? (c.score >= 60 ? GREEN : c.score >= 35 ? AMBER : RED) : AMBER);
+      doc.text(safe(done ? `Coding score: ${Math.round(c.score || 0)}/100` : `Coding test: ${String(cd.state || "not finished").replace(/_/g, " ").toUpperCase()}`), M, y); y += 14;
+      const used = c.time_used_s != null ? `${Math.floor(c.time_used_s / 60)} min ${c.time_used_s % 60} s of ${c.duration_min || "?"} min` : null;
+      const info = [];
+      if (used) info.push(`Time used: ${used}${c.finish_reason ? ` (finished: ${String(c.finish_reason).replace(/_/g, " ")})` : ""}.`);
+      if (c.mode) info.push(`How the problems were chosen: ${c.mode === "ai_generate" ? "created by AI from the interview conversation" : c.mode === "ai_pick" ? "picked by AI from the interviewer's problems, based on the interview conversation" : "set by the interviewer"}.`);
+      const signs = [];
+      if (ig.coding_copy_question) signs.push(`copied the problem text ${ig.coding_copy_question} time(s)`);
+      if (ig.coding_paste_blocked) signs.push(`tried to paste code from outside ${ig.coding_paste_blocked} time(s) (blocked)`);
+      if (ig.coding_tab_left) signs.push(`left the coding test ${ig.coding_tab_left} time(s) (${ig.tab_left_photos || 0} screen photo(s) taken)`);
+      if (ig.coding_fullscreen_exit) signs.push(`left full screen ${ig.coding_fullscreen_exit} time(s)`);
+      if (ig.coding_auto_submitted) signs.push("the test was auto-submitted after too many leaves");
+      info.push(signs.length ? `Integrity: ${signs.join("; ")}.` : "Integrity: no copy, paste or tab-leave was detected during the coding test.");
+      bullets(info, { color: signs.length ? RED : INK });
+      for (const [i, p] of (cd.problems || []).entries()) {
+        ensure(60);
+        font(10, "bold", INK); doc.text(safe(`${i + 1}. ${p.title}  (${p.difficulty || ""}${p.language ? ", " + p.language : ""})`), M, y); y += 13;
+        font(9, "normal", p.status === "accepted" ? GREEN : p.status === "not_submitted" ? GREY : AMBER);
+        doc.text(safe(`${VD[p.status] || p.status} - ${p.passed}/${p.total} tests passed - score ${Math.round(p.score || 0)} - ${p.attempts || 0} submit(s)`), M, y); y += 12;
+        if (p.why) bullets([`Why this problem: ${p.why}`], { size: 8.5, color: GREY });
+        const code = String(p.code || "").replace(/\t/g, "    ").split("\n");
+        const shown = SHORT ? code.slice(0, 40) : code;
+        if (!code.join("").trim()) { bullets(["No code was written."], { size: 8.5, color: GREY }); continue; }
+        doc.setFont("courier", "normal"); doc.setFontSize(7.5); setC(INK);
+        for (const raw of shown) {
+          for (const l of doc.splitTextToSize(safe(raw) || " ", W - 12)) { ensure(10); doc.text(l, M + 8, y); y += 9; }
+        }
+        if (shown.length < code.length) { font(8, "italic", GREY); doc.text(safe(`... ${code.length - shown.length} more line(s) - see the full coding report on the dashboard`), M + 8, y); y += 11; }
+        y += 4;
+      }
+      if (cd.report_url) bullets([`Full coding report (tests, attempts, screen photos): dashboard -> candidate report.`], { size: 8.5, color: GREY });
+      y += 4;
+    }
+
+    // ---- v110: full interview video recording (same section as the AI interview report)
+    const rv = d.recording;
+    if (rv && rv.enabled) {
+      ensure(70); heading("Interview recording");
+      const ok = rv.status === "complete", none = rv.status === "none" || rv.status === "failed" || rv.state === "error";
+      const st = none ? "NO VIDEO" : ok ? "COMPLETE" : rv.status === "incomplete" ? "SAVED - PARTS MISSING" : String(rv.status || "").toUpperCase();
+      font(10, "bold", ok ? GREEN : none ? RED : AMBER); doc.text(safe(`Video: ${st}`), M, y); y += 14;
+      const mins = Math.floor((rv.seconds || 0) / 60), secs = (rv.seconds || 0) % 60;
+      bullets([
+        none ? `No video was recorded${rv.error ? ": " + rv.error : "."}`
+          : `About ${mins} min ${String(secs).padStart(2, "0")} s, ${rv.mb || 0} MB, ${rv.audio ? "with both voices (interviewer mic + meeting audio)" : "video only (no sound)"}${rv.pauses ? `, paused ${rv.pauses} time(s) by the interviewer` : ""}${rv.missing ? `, ${rv.missing} part(s) of 10 s missing (network)` : ""}.`,
+        ...(none ? [] : [rv.mode === "server"
+          ? "Saved privately on the server. Download it with 'Download video (MP4)' next to this report."
+          : "Kept on the interviewer's computer: download it with 'Download video' next to this report before closing the tab."]),
+      ], { size: 9, color: INK });
+    }
+
     // ---- v72: the candidate's shared screen
     const sh = d.screenShare;
     if (sh && sh.mode && sh.mode !== "off") {
@@ -419,6 +477,10 @@
       font(10, "bold", st === "SHARED" ? GREEN : st === "NEVER SEEN" ? RED : AMBER); doc.text(safe(`Screen share: ${st}${sh.mode === "required" ? " (required)" : " (asked)"}`), M, y); y += 14;
       bullets((SHORT ? (a) => a.slice(0, 3) : (a) => a)([
         sh.starts ? `Seen in the meeting for ${sh.seenPct}% of the interview, first at ${sh.firstOn}.` : "The candidate's screen was never seen in the meeting picture (not shared, or the meeting layout hid it).",
+        // v110: the AI screen check (same as the AI interview)
+        sh.aiOff ? "AI screen check: not available (no OPENAI_API_KEY on the server, or the tool was not opened from the dashboard)."
+          : sh.aiChecks ? `AI screen check: ${sh.aiChecks} screenshot(s) checked by AI; cheating seen ${sh.aiHits || 0} time(s) (ChatGPT / Gemini / search / notes / chat apps)${sh.aiHits ? " - see the red photos below" : ""}.`
+          : "AI screen check: no screenshot was checked (the candidate's screen was not visible).",
         `Share stopped ${sh.stops} time(s)${sh.missing ? `; reported as NOT shared ${sh.missing} time(s)` : ""}.`,
         ...(sh.faceHiddenSec ? [`Candidate's face NOT visible while sharing: about ${sh.faceHiddenSec} s (${sh.faceHiddenTimes} time(s)) - the meeting layout showed only the screen, so the camera checks could not run then (not counted against the candidate).`] : []),
         `Large changes on the candidate's screen (window / app / tab switch, or a normal page update): ${sh.changes}${sh.perQ && sh.perQ.length ? " - " + sh.perQ.map((x) => `${x.label}: ${x.n}`).join(", ") : ""}.`,

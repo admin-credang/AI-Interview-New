@@ -27,6 +27,7 @@ from app.services.interview_voice import (
     DEFAULT_VOICE,
     normalize_voice_config,
 )
+from app.services.session_db_cache import invalidate_interview
 
 
 # =========================================================
@@ -155,6 +156,7 @@ def create_configuration(
     try:
         db.add(configuration)
         db.commit()
+        invalidate_interview(interview_id)
         db.refresh(configuration)
 
     except IntegrityError:
@@ -248,6 +250,8 @@ def get_configuration(
                     "question_count": extra.get("question_count"),
                     "categories": extra.get("categories"),
                     "voice_name": extra.get("voice_name", DEFAULT_VOICE),
+                    "speaking_rate": extra.get("speaking_rate", 1.0),
+                    "pitch": extra.get("pitch", 0.0),
                     # monitoring rules the interviewer chose for THIS
                     # interview (the candidate screen needs them)
                     # ONE switch: face, eye / gaze and phone follow it
@@ -350,6 +354,7 @@ def update_configuration(
 
     try:
         db.commit()
+        invalidate_interview(interview_id)
         db.refresh(configuration)
 
     except IntegrityError:
@@ -414,6 +419,7 @@ def delete_configuration(
     try:
         db.delete(configuration)
         db.commit()
+        invalidate_interview(interview_id)
 
     except Exception:
         db.rollback()

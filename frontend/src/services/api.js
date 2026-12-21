@@ -1,6 +1,10 @@
 import axios from "axios";
 import API_BASE_URL from "../apiBaseUrl";
 import { getAccessToken } from "../authStorage";
+import {
+  isRequestCancellation,
+  SUPPRESS_CANCELLED_REQUEST_LOGS,
+} from "./requestCancellation";
 
 // AXIOS INSTANCE
 const api = axios.create({
@@ -52,11 +56,23 @@ api.interceptors.response.use(
     return response;
   },
   (error) => {
+    if (
+      SUPPRESS_CANCELLED_REQUEST_LOGS &&
+      isRequestCancellation(error)
+    ) {
+      return Promise.reject(error);
+    }
+
     if (error.response) {
       const { status, data } = error.response;
       console.error("API ERROR:", status, data);
     } else {
-      console.error("API CONNECTION ERROR:", error.message);
+      console.error(
+        "API CONNECTION ERROR:",
+        error.name || "Error",
+        error.code || "no_code",
+        error.message,
+      );
       console.error("API BASE URL:", API_BASE_URL);
       console.error("REQUEST URL:", error.config?.url);
     }

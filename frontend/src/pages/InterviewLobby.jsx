@@ -6,6 +6,10 @@ import BrandMark from "../components/BrandMark";
 import api from "../services/api";
 import { processSteps } from "../components/dashboard/hiring";
 import IdVerificationStep from "../components/IdVerificationStep";
+import ScreenShareStep from "../features/screen-share/ScreenShareStep";
+import RecordingConsentStep from "../features/recording/RecordingConsentStep";
+import { getScreenStream, requestEntireScreen, stopScreenShare } from "../features/screen-share/screenShareStore";
+import { coding as codingApi } from "../services/codingService";
 
 function InterviewLobby() {
   const { interviewId } = useParams();
@@ -13,6 +17,8 @@ function InterviewLobby() {
   const { user } = useAuth();
 
   const [interview, setInterview] = useState(null);
+  // v115: AI interview done, coding round not finished -> continue it
+  const [pendingCoding, setPendingCoding] = useState(null);
   const [configuration, setConfiguration] = useState(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -25,6 +31,12 @@ function InterviewLobby() {
   const [isVideoMuted, setIsVideoMuted] = useState(false);
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [monitoringRequired, setMonitoringRequired] = useState(false);
+  // v105: screen sharing (interviewer switch) - must be shared before the start
+  const [screenRequired, setScreenRequired] = useState(false);
+  const [screenOk, setScreenOk] = useState(true);
+  // v107: recording consent (when the interviewer records the interview)
+  const [recordingOk, setRecordingOk] = useState(true);
+  const sessionStartedRef = useRef(false);
   const [audioTesting, setAudioTesting] = useState(false);
   const [networkQuality, setNetworkQuality] = useState("Checking...");
   const [bandwidthMbps, setBandwidthMbps] = useState(null);
@@ -69,7 +81,8 @@ function InterviewLobby() {
   const completedCount = Object.values(checks).filter(Boolean).length;
   const allChecksPassed = completedCount === 4;
   // the ID check (when switched on) runs by itself and never blocks the start
-  const canStart = allChecksPassed;
+  // v105: the screen must be shared first when the interviewer requires it
+  const canStart = allChecksPassed && (!screenRequired || screenOk) && recordingOk;
 
   // ID card check (when switched on): passed or failed, the interview
   // starts by itself as soon as the check is over and the ready checks
@@ -212,6 +225,18 @@ function InterviewLobby() {
   };
 
   useEffect(() => {
+    if (!interviewId) return undefined;
+    let alive = true;
+    codingApi
+      .pending(interviewId)
+      .then((data) => alive && setPendingCoding(data))
+      .catch(() => {}); // older backend / no coding round
+    return () => {
+      alive = false;
+    };
+  }, [interviewId]);
+
+  useEffect(() => {
     let mounted = true;
     async function loadData() {
       if (!interviewId) {
@@ -231,6 +256,12 @@ function InterviewLobby() {
         setInterview(interviewData);
         const requiresCamera = Boolean(interviewData.monitoring_required);
         setMonitoringRequired(requiresCamera);
+        // v105: ON unless the server says it is OFF (also works with an
+        // older backend that does not send the flag yet)
+        const requiresScreen =
+          (interviewData.screen_share_required ?? interviewData.features?.screen_share) !== false;
+        setScreenRequired(requiresScreen);
+        setScreenOk(!requiresScreen);
         // camera is always ON in the lobby (default camera), even when
         // monitoring is off - the ID check and the candidate preview use it
         void initMediaStream({ video: true, audio: true });
@@ -344,6 +375,14 @@ function InterviewLobby() {
       setError("Camera monitoring is required. Enable the camera before continuing.");
       return;
     }
+    if (!recordingOk) {
+      setError("Please agree to the interview recording first.");
+      return;
+    }
+    if (screenRequired && !getScreenStream()) {
+      setError("Share your entire screen first - this interview requires screen sharing.");
+      return;
+    }
 
     try {
       setStarting(true);
@@ -367,7 +406,10 @@ function InterviewLobby() {
         /* The API already bound this invitation to the created session. */
       }
       stopAllMediaStreams();
-      navigate(`/interviews/${interviewId}/sessions/${sessionId}`);
+      sessionStartedRef.current = true; // keep the screen share for the interview page
+      // v120: a coding test from Live Interview Guard has no AI questions -> straight to CodePad
+      if (interview?.coding?.coding_only) navigate(`/interviews/${interviewId}/sessions/${sessionId}/coding`);
+      else navigate(`/interviews/${interviewId}/sessions/${sessionId}`);
     } catch (err) {
       setError(getErrorMessage(err));
       setStarting(false);
@@ -378,7 +420,22 @@ function InterviewLobby() {
   // done -> start the interview automatically after a short countdown
   const idFinished = Boolean(idInfo?.required && idInfo?.finished);
   const cameraOk = !monitoringRequired || (camStatus === "success" && !isVideoMuted);
-  const autoReady = idFinished && allChecksPassed && cameraOk && !starting;
+  const autoReady =
+    idFinished && allChecksPassed && cameraOk && (!screenRequired || screenOk) && recordingOk && !starting;
+
+  // leaving the lobby WITHOUT starting the interview ends the screen share
+  const lobbyStopTimerRef = useRef(null);
+  useEffect(() => {
+    if (lobbyStopTimerRef.current) {
+      clearTimeout(lobbyStopTimerRef.current); // StrictMode remount (dev)
+      lobbyStopTimerRef.current = null;
+    }
+    return () => {
+      lobbyStopTimerRef.current = setTimeout(() => {
+        if (!sessionStartedRef.current) stopScreenShare();
+      }, 0);
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoReady || autoStartedRef.current) return undefined;
@@ -402,6 +459,50 @@ function InterviewLobby() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoReady]);
+
+  if (pendingCoding?.pending) {
+    const minutesLeft = pendingCoding.remaining_s != null ? Math.ceil(pendingCoding.remaining_s / 60) : null;
+    return (
+      <div className="min-h-screen bg-[#f5f7fa] flex items-center justify-center p-6">
+        <div className="max-w-lg w-full space-y-4" data-testid="lobby-coding-pending">
+          {!pendingCoding.coding_only && (
+            <div className="rounded-3xl border border-emerald-200 bg-emerald-50 p-6 text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600 text-2xl text-white">✓</div>
+              <h1 className="mt-3 text-xl font-bold text-slate-900">AI Interview Completed</h1>
+              <p className="mt-1 text-sm text-slate-600">Your interview responses were submitted.</p>
+            </div>
+          )}
+          {pendingCoding.pending ? (
+            <div className="rounded-3xl border border-indigo-200 bg-white p-6 shadow-xl">
+              <p className="text-xs font-bold uppercase tracking-widest text-indigo-600">
+                {pendingCoding.coding_only ? "Pending" : "Pending · Round 2"}
+              </p>
+              <h2 className="mt-1 text-xl font-bold text-slate-900">{pendingCoding.coding_only ? "Coding Test" : "Coding Round"}</h2>
+              <p className="mt-1 text-sm text-slate-600">
+                {pendingCoding.started
+                  ? `You already started the coding round. ${minutesLeft != null ? `About ${minutesLeft} minute(s) left` : ""} - your saved code is kept.`
+                  : `${pendingCoding.questions} problem(s), ${pendingCoding.duration_min} minutes. The timer starts when you press Start.`}
+              </p>
+              <button
+                className="mt-5 w-full rounded-xl bg-indigo-600 py-3 font-semibold text-white hover:bg-indigo-700"
+                onClick={() => navigate(`/interviews/${interviewId}/sessions/${pendingCoding.session_id}/coding`)}
+              >
+                {pendingCoding.started ? "Continue coding round" : "Open coding round"}
+              </button>
+              <button className="mt-2 w-full text-xs text-slate-500 underline" onClick={() => setPendingCoding(null)}>
+                I have a new invitation - show the interview lobby
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 text-center shadow">
+              <p className="font-semibold text-slate-900">Coding round finished</p>
+              <p className="mt-1 text-sm text-slate-600">Everything was sent to the interviewer. You can close this page.</p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (loading) {
     return (
@@ -665,6 +766,12 @@ function InterviewLobby() {
 
         </div>
 
+        {/* RECORDING CONSENT + what is monitored (only when recording is ON) */}
+        <RecordingConsentStep info={interview} onChange={setRecordingOk} />
+
+        {/* SCREEN SHARING (only when the interviewer switched it on) */}
+        <ScreenShareStep required={screenRequired} onChange={setScreenOk} />
+
         {/* ID CARD VERIFICATION (only when the interviewer switched it on) */}
         {interviewId ? (
           <IdVerificationStep interviewId={interviewId} onChange={setIdInfo} stream={cameraStream} />
@@ -712,9 +819,38 @@ function InterviewLobby() {
             <div>
               <h4 className="text-sm font-bold text-slate-900 mb-1">Launch Interview Session</h4>
               <p className="text-xs text-slate-500">
-                {allChecksPassed ? "Ready to begin your session securely." : "Complete the 4 ready checks to unlock start button."}
+                {!allChecksPassed
+                  ? "Complete the 4 ready checks to unlock start button."
+                  : !recordingOk
+                    ? "Agree to the interview recording (above) to unlock the start button."
+                    : screenRequired && !screenOk
+                      ? "Share your entire screen (above) to unlock the start button."
+                      : "Ready to begin your session securely."}
               </p>
             </div>
+
+            {/* v112: coding round after the AI questions */}
+            {interview?.coding?.enabled && interview?.coding?.coding_only && (
+              <div className="mt-3 p-3 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs" data-testid="lobby-coding">
+                <b>Coding test:</b> you will solve {interview.coding.questions} coding problem
+                {interview.coding.questions > 1 ? "s" : ""} in {interview.coding.duration_min} minutes, in our online code
+                editor. Keep your entire screen shared and stay on the test page until you submit.
+              </div>
+            )}
+            {interview?.coding?.enabled && !interview?.coding?.coding_only && (
+              <div className="mt-3 p-3 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs" data-testid="lobby-coding">
+                <b>Coding round included:</b> after the AI questions you will solve {interview.coding.questions} coding
+                problem{interview.coding.questions > 1 ? "s" : ""} in {interview.coding.duration_min} minutes, in a programming
+                language of your choice from the ones the interviewer allowed.
+              </div>
+            )}
+
+            {/* v108: show a start error right here, not only at the top of the page */}
+            {error && (
+              <div className="mt-3 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-700 text-xs font-bold" role="alert">
+                ⚠️ {error}
+              </div>
+            )}
 
             <div className="pt-4">
               <button
@@ -732,7 +868,15 @@ function InterviewLobby() {
                     <span>Launching Session...</span>
                   </>
                 ) : (
-                  <span>{allChecksPassed ? "Start Interview Session →" : `Complete Checks (${completedCount}/4)`}</span>
+                  <span>
+                    {!allChecksPassed
+                      ? `Complete Checks (${completedCount}/4)`
+                      : !recordingOk
+                        ? "Agree to the recording to start"
+                        : screenRequired && !screenOk
+                          ? "Share your screen to start"
+                          : "Start Interview Session →"}
+                  </span>
                 )}
               </button>
             </div>
@@ -805,13 +949,23 @@ function InterviewLobby() {
                 Review Setup
               </button>
               <button
-                onClick={() => {
+                onClick={async () => {
                   setShowPopupModal(false);
+                  if (screenRequired && !screenOk) {
+                    // v105: this click opens the browser's screen picker
+                    try {
+                      await requestEntireScreen();
+                      setScreenOk(true);
+                    } catch (err) {
+                      setError(err?.message || "Share your entire screen to start the interview.");
+                      return;
+                    }
+                  }
                   startInterviewSession();
                 }}
  className="flex-1 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 hover:opacity-90 text-xs font-bold text-white shadow-lg transition cursor-pointer"
               >
-                Launch Now →
+                {screenRequired && !screenOk ? "Share Screen & Launch →" : "Launch Now →"}
               </button>
             </div>
           </div>

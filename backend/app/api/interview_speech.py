@@ -14,7 +14,11 @@ from google.oauth2 import service_account
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import (
+    get_db,
+    start_db_statement_tracking,
+    stop_db_statement_tracking,
+)
 from app.models.interview import Interview
 from app.models.interview_configuration import InterviewConfiguration
 from app.models.user import User
@@ -30,8 +34,31 @@ from app.services.interview_voice import (
     get_voice_language_code,
 )
 from app.services.request_tracking import answer_request_id
+from app.services.session_db_cache import (
+    SESSION_DB_CACHE,
+    get_cached_auth,
+    get_cached_interview_configuration,
+    set_cached_auth,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _log_speech_db_tracking(request_id: str, endpoint: str) -> dict:
+    tracking = stop_db_statement_tracking()
+    count = int(tracking["count"])
+    elapsed = round(float(tracking["elapsed_ms"]), 3)
+    average = round(elapsed / count, 3) if count else 0.0
+    logger.info(
+        "[BARGEIN] db-statements endpoint=%s request_id=%s "
+        "count=%d round_trip_total_ms=%.3f round_trip_avg_ms=%.3f",
+        endpoint,
+        request_id,
+        count,
+        elapsed,
+        average,
+    )
+    return tracking
 
 router = APIRouter(
     prefix="/interviews",
@@ -56,6 +83,8 @@ _GOOGLE_TTS_CLIENT_LOCK = Lock()
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=3000)
     voice_name: str | None = None
+    speaking_rate: float | None = Field(default=None, ge=0.25, le=4.0)
+    pitch: float | None = Field(default=None, ge=-20.0, le=20.0)
 
 
 def get_google_tts_client():
@@ -125,10 +154,25 @@ def get_google_tts_client():
 
 def _prepare_speech_request(interview_id, request, db, current_user):
     database_started = time.perf_counter()
-    interview = (
-        db.query(Interview)
-        .filter(Interview.id == interview_id)
-        .first()
+    interview_and_configuration = (
+        get_cached_interview_configuration(db, interview_id)
+        if SESSION_DB_CACHE
+        else None
+    )
+    if interview_and_configuration is None:
+        interview_and_configuration = (
+            db.query(Interview, InterviewConfiguration)
+            .outerjoin(
+                InterviewConfiguration,
+                InterviewConfiguration.interview_id == Interview.id,
+            )
+            .filter(Interview.id == interview_id)
+            .first()
+        )
+    interview, configuration = (
+        interview_and_configuration
+        if interview_and_configuration is not None
+        else (None, None)
     )
 
     if interview is None:
@@ -136,15 +180,6 @@ def _prepare_speech_request(interview_id, request, db, current_user):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Interview not found",
         )
-
-    configuration = (
-        db.query(InterviewConfiguration)
-        .filter(
-            InterviewConfiguration.interview_id == interview_id
-        )
-        .first()
-    )
-    database_seconds = time.perf_counter() - database_started
 
     if configuration is None:
         raise HTTPException(
@@ -159,12 +194,33 @@ def _prepare_speech_request(interview_id, request, db, current_user):
                 detail="You do not have access to this interview",
             )
     elif current_user.role == "candidate":
-        if not candidate_can_access(
-            db,
-            interview_id,
-            current_user,
-            configuration,
-        ):
+        cached_allowed = (
+            get_cached_auth(
+                db,
+                interview_id,
+                getattr(current_user, "id", None),
+                configuration,
+            )
+            if SESSION_DB_CACHE
+            else None
+        )
+        allowed = (
+            cached_allowed
+            if cached_allowed is not None
+            else candidate_can_access(
+                db,
+                interview_id,
+                current_user,
+                configuration,
+            )
+        )
+        if cached_allowed is None:
+            set_cached_auth(
+                interview_id,
+                getattr(current_user, "id", None),
+                allowed,
+            )
+        if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=NOT_INVITED_MESSAGE,
@@ -175,6 +231,7 @@ def _prepare_speech_request(interview_id, request, db, current_user):
             detail="You cannot access interview speech",
         )
 
+    database_seconds = time.perf_counter() - database_started
     extra = configuration.extra_config or {}
     voice_name = (
         request.voice_name
@@ -191,7 +248,31 @@ def _prepare_speech_request(interview_id, request, db, current_user):
             detail="Speech text cannot be empty",
         )
 
-    return voice_name, speech_text, database_seconds
+    speaking_rate = (
+        request.speaking_rate
+        if request.speaking_rate is not None
+        else extra.get("speaking_rate", 1.0)
+    )
+    pitch = (
+        request.pitch
+        if request.pitch is not None
+        else extra.get("pitch", 0.0)
+    )
+    try:
+        speaking_rate = float(speaking_rate)
+        pitch = float(pitch)
+    except (TypeError, ValueError):
+        speaking_rate, pitch = 1.0, 0.0
+    speaking_rate = min(4.0, max(0.25, speaking_rate))
+    pitch = min(20.0, max(-20.0, pitch))
+
+    return (
+        voice_name,
+        speech_text,
+        database_seconds,
+        speaking_rate,
+        pitch,
+    )
 
 
 @router.post("/{interview_id}/speech")
@@ -206,13 +287,15 @@ def generate_interview_speech(
     ),
 ):
     request_id = answer_request_id(request_id_header)
+    start_db_statement_tracking(request_id)
     endpoint_started = time.perf_counter()
-    voice_name, speech_text, database_seconds = _prepare_speech_request(
+    voice_name, speech_text, database_seconds, speaking_rate, pitch = _prepare_speech_request(
         interview_id,
         request,
         db,
         current_user,
     )
+    _log_speech_db_tracking(request_id, "speech")
 
     # No Google key in .env -> no error, no traceback.
     # 204 tells the frontend to use the browser voice instead.
@@ -259,12 +342,15 @@ def generate_interview_speech(
 
         audio_config = texttospeech.AudioConfig(
             audio_encoding=texttospeech.AudioEncoding.MP3,
+            speaking_rate=speaking_rate,
+            pitch=pitch,
         )
 
         result = client.synthesize_speech(
             input=synthesis_input,
             voice=voice,
             audio_config=audio_config,
+            timeout=6.0,
         )
         logger.info(
             "Google TTS synthesis completed request_id=%s "
@@ -315,13 +401,15 @@ def stream_interview_speech(
     ),
 ):
     request_id = answer_request_id(request_id_header)
+    start_db_statement_tracking(request_id)
     endpoint_started = time.perf_counter()
-    voice_name, speech_text, database_seconds = _prepare_speech_request(
+    voice_name, speech_text, database_seconds, speaking_rate, pitch = _prepare_speech_request(
         interview_id,
         request,
         db,
         current_user,
     )
+    _log_speech_db_tracking(request_id, "speech/stream")
 
     if not tts_credentials_configured():
         logger.info(
@@ -351,6 +439,7 @@ def stream_interview_speech(
             streaming_audio_config=texttospeech.StreamingAudioConfig(
                 audio_encoding=texttospeech.AudioEncoding.PCM,
                 sample_rate_hertz=24000,
+                speaking_rate=speaking_rate,
             ),
         )
 
@@ -364,7 +453,7 @@ def stream_interview_speech(
                 ),
             )
 
-        responses = iter(client.streaming_synthesize(requests()))
+        responses = iter(client.streaming_synthesize(requests(), timeout=6.0))
         first_response = None
         for response in responses:
             if response.audio_content:

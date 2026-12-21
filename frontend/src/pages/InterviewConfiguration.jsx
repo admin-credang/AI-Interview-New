@@ -4,6 +4,7 @@ import api from "../services/api";
 import WizardHeader from "../components/WizardHeader";
 import { FlowSteps } from "../components/dashboard/hiring";
 import { playUiSound, setUiSoundsSuppressed } from "../services/uiSounds";
+import { SHOW_VOICE_TUNING_CONTROLS } from "../config/interviewTiming";
 
 const VOICE_GREETINGS = {
   "en-IN-Chirp3-HD-Leda": "Welcome to the AI interview, I am Leda.",
@@ -25,6 +26,8 @@ function InterviewConfiguration() {
     categories: ["technical", "problem_solving", "communication"],
     question_count: 5,
     voice_name: "en-IN-Chirp3-HD-Kore",
+    speaking_rate: 1.0,
+    pitch: 0.0,
   });
 
   const [loading, setLoading] = useState(false);
@@ -61,6 +64,8 @@ function InterviewConfiguration() {
           categories: extra.categories || previous.categories,
           question_count: extra.question_count || previous.question_count,
           voice_name: extra.voice_name || previous.voice_name,
+          speaking_rate: extra.speaking_rate ?? previous.speaking_rate,
+          pitch: extra.pitch ?? previous.pitch,
         }));
       } catch (err) {
         if (!cancelled && err.response?.status !== 404) {
@@ -125,7 +130,7 @@ function InterviewConfiguration() {
           text: greeting,
           voice_name: form.voice_name,
         },
-        { responseType: "blob" },
+        { responseType: "blob", timeout: 6000 },
       );
 
       if (requestId !== previewRequestRef.current) {
@@ -254,6 +259,8 @@ function InterviewConfiguration() {
         categories: form.categories,
         question_count: Number(form.question_count),
         voice_name: form.voice_name,
+        speaking_rate: Number(form.speaking_rate),
+        pitch: Number(form.pitch),
       },
     };
 
@@ -489,6 +496,58 @@ function InterviewConfiguration() {
                 The selected voice is saved with the configuration.
               </p>
             </div>
+
+            {/* Optional voice controls (defaults preserve existing speech) */}
+            {SHOW_VOICE_TUNING_CONTROLS && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="speaking_rate"
+                  className="mb-2 block text-sm font-medium text-slate-600"
+                >
+                  Speaking Rate
+                </label>
+                <input
+                  id="speaking_rate"
+                  name="speaking_rate"
+                  type="number"
+                  min="0.25"
+                  max="4"
+                  step="0.05"
+                  value={form.speaking_rate}
+                  onChange={handleChange}
+                  disabled={loading}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none"
+                />
+                <p className="mt-2 text-xs text-slate-500">
+                  Default 1.0. Streaming TTS applies this setting.
+                </p>
+              </div>
+              <div>
+                <label
+                  htmlFor="pitch"
+                  className="mb-2 block text-sm font-medium text-slate-600"
+                >
+                  Pitch
+                </label>
+                <input
+                  id="pitch"
+                  name="pitch"
+                  type="number"
+                  min="-20"
+                  max="20"
+                  step="1"
+                  value={form.pitch}
+                  onChange={handleChange}
+                  disabled={loading}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none"
+                />
+                <p className="mt-2 text-xs text-slate-500">
+                  Default 0.0. Streaming TTS does not expose pitch.
+                </p>
+              </div>
+            </div>
+            )}
 
             {/* Error */}
             {error && (

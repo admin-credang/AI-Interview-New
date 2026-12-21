@@ -4,6 +4,7 @@ from app.models.answer import Answer
 from app.models.question import Question
 from app.models.score import Score
 from app.models.report import Report
+from app.models.session import InterviewSession
 from app.services.background_evaluation import ensure_session_answers_scored
 
 
@@ -261,6 +262,15 @@ def generate_interview_report(
     # =========================================================
     # FIND EXISTING REPORT
     # =========================================================
+
+    # Serialize report writers for a session. The unique constraint on
+    # reports.session_id otherwise races with completion/background jobs.
+    (
+        db.query(InterviewSession)
+        .filter(InterviewSession.id == session_id)
+        .with_for_update()
+        .first()
+    )
 
     report = (
         db.query(Report)

@@ -6,6 +6,7 @@ import { formatDate, useDashboard } from "../../context/DashboardContext";
 import { prettyReason } from "../../components/dashboard/hiring";
 import { IconActivity, IconAlertTriangle, IconEye, IconRefresh, IconShield, IconVideo } from "../../components/dashboard/icons";
 import { Avatar, Card, EmptyState, PageHeader, SegTabs } from "../../components/ui";
+import InterviewControlPanel from "../../features/recording/InterviewControlPanel";
 
 // ============================================================
 // LIVE MONITORING
@@ -371,6 +372,11 @@ export default function LiveMonitoring() {
             </div>
           ) : (
             <>
+              {/* v107: HR interview control (recording, pause / resume / end) */}
+              <InterviewControlPanel
+                sessionId={selected}
+                live={live.some((c) => c.session_id === selected)}
+              />
               {detail?.monitoring?.terminated_reason && (
                 <div className="mb-4 flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
                   <IconShield className="mt-0.5 h-4 w-4 shrink-0" />

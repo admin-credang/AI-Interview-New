@@ -11,7 +11,7 @@ header{background:linear-gradient(120deg,#211d3d,#46317c 65%,#713b91);color:#fff
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}input,select{width:100%;padding:11px 12px;border:1px solid #d7d2e2;border-radius:9px;font:inherit;color:var(--ink);background:#fff}input:focus,select:focus{outline:2px solid #d9cbff;border-color:var(--purple)}
 button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);color:#fff;font-weight:750;cursor:pointer;margin:4px 6px 4px 0;box-shadow:0 4px 12px #7042e826}button.secondary{background:#211d3d}button.end{background:#d63b53}button:disabled{background:#b9b7c0;cursor:not-allowed;box-shadow:none}
 .steps{margin:8px 0 10px;padding-left:22px}.steps li{padding:3px 0}.notice{font-size:13px;color:#635d7b;background:#f7f4ff;border-left:3px solid var(--purple);padding:11px 13px;border-radius:8px;margin-top:12px}.warning{background:#fff8eb;border-left-color:#d97706;color:#79520d}
-#wrap{display:none}#wrap canvas{width:100%;max-height:540px;object-fit:contain;border-radius:10px;background:#100e1b;cursor:crosshair}.muted{color:var(--muted);font-size:13px}.status-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.status-card{border:1px solid var(--line);background:#fbfaff;border-radius:10px;padding:11px}.status-card b{display:block;margin-bottom:3px}.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#f0eaff;color:#643ac8;margin:2px;font-size:12px;font-weight:700}.pill.good{background:#e8f7ee;color:#137847}.pill.bad{background:#fff0f1;color:#b4233b}
+#wrap{display:none}#wrap canvas{width:100%;max-height:540px;object-fit:contain;border-radius:10px;background:#100e1b;cursor:crosshair}.muted{color:var(--muted);font-size:13px}.status-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.status-card{border:1px solid var(--line);background:#fbfaff;border-radius:10px;padding:11px}.status-card b{display:block;margin-bottom:3px}.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#f0eaff;color:#643ac8;margin:2px;font-size:12px;font-weight:700}.pill.good{background:#e8f7ee;color:#137847}.pill.bad{background:#fff0f1;color:#b4233b}.pill.warn{background:#fff7e0;color:#92400e}
 .live-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.live-panel{border:1px solid var(--line);border-radius:11px;overflow:hidden;background:white;min-height:200px}.live-head{padding:11px 13px;background:#f7f5ff;border-bottom:1px solid var(--line);font-weight:800}.live-body{padding:11px 13px;max-height:300px;overflow:auto}.transcript-line{padding:8px 9px;margin:7px 0;border-radius:8px;background:#fbfaff;border:1px solid #eeeaf7;font-size:13px}.transcript-line .who.iv{color:#0e7490}.transcript-line .who.cd{color:#9d2a6b}.transcript-line .who{display:block;font-weight:800;color:var(--purple);font-size:11px;text-transform:uppercase;letter-spacing:.4px}.qa-card{padding:11px 12px;margin:8px 0;background:#fbfaff;border:1px solid #e9e3f7;border-radius:10px}.qa-card .qhead{font-size:11px;font-weight:800;color:#6d3beA;text-transform:uppercase;letter-spacing:.4px}.qa-card .answer{margin-top:8px;padding-top:8px;border-top:1px dashed #dcd4ee}.empty{padding:16px;color:var(--muted);text-align:center;border:1px dashed #d8d1e6;border-radius:9px;background:#fcfbff}
 #log{max-height:190px;overflow:auto;font-size:13px}footer{text-align:center;color:var(--muted);font-size:11px;padding:18px}@media(max-width:760px){.grid,.grid.two,.status-row,.live-grid{grid-template-columns:1fr}header{padding:20px}header h1{font-size:23px}.box{padding:14px}}
 </style>
@@ -64,7 +64,7 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
     <label><span class="muted">AI model</span><input id="apiModel" value="claude-haiku-5-5"></label>
   </div>
   <p class="muted" style="margin:6px 0 0;display:none">Without a key, scores are an offline estimate. With a key, the questions and answers (text only) are sent to the AI provider once, when you click End. The key stays in this page and is never saved.</p>
-  <label class="notice" style="display:block;cursor:pointer"><input id="consentConfirmed" type="checkbox" style="width:auto;margin-right:8px"> I confirm that the candidate has been informed about camera/audio analysis, transcription, optional screen sharing, the snapshot of the candidate and of their ID document, and report generation, and has agreed to proceed.</label>
+  <label class="notice" style="display:block;cursor:pointer"><input id="consentConfirmed" type="checkbox" style="width:auto;margin-right:8px"> I confirm that the candidate has been informed about camera/audio analysis, transcription, optional screen sharing, the snapshot of the candidate and of their ID document, and report generation, the full video recording of the interview, and has agreed to proceed.</label>
 </section>
 
 <div style="margin:12px 0">
@@ -78,6 +78,7 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
     <label>Meeting app
       <select id="ssPlatform"><option value="meet">Google Meet</option><option value="zoom">Zoom</option><option value="teams">Microsoft Teams</option></select></label>
     <span id="ssStatus" class="pill">Off</span>
+    <span id="ssAi" class="pill">AI screen check: waiting</span>
   </div>
   <div id="ssFaceWarn" class="notice" style="display:none;margin-top:8px;border:2px solid #dc2626;background:#fef2f2;color:#991b1b;font-weight:600"></div>
   <div class="grid two" style="margin-top:8px;align-items:start">
@@ -146,6 +147,13 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
   <p id="videoStatus" class="muted">Webcam models are loading…</p>
   <button id="start" disabled>2. Start automatic analysis</button>
   <button id="end" class="end" disabled>End &amp; generate report</button>
+  <!-- v110: full interview video recording (same feature as the AI interview) -->
+  <div id="recBox" class="notice" style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer"><input id="recOn" type="checkbox" checked style="width:auto"> Record the full interview video (shared meeting picture + both voices)</label>
+    <span id="recStatus" class="pill">REC off</span>
+    <button id="recPause" type="button" disabled style="margin:0">⏸ Pause recording</button>
+    <span id="recWhere" class="muted" style="font-size:12px"></span>
+  </div>
   <div class="grid" style="grid-template-columns:140px 1fr 120px;margin-top:8px"><select id="mRole"><option>Interviewer</option><option>Candidate</option></select><input id="mText" placeholder="Missed or wrongly heard? Type the line here"><button id="mAdd" type="button" style="margin:0">Add line</button></div>
   <div id="qWarn" class="notice" style="display:none;margin-top:8px;border-color:#d63b53;color:#d63b53"></div>
 </section>
@@ -170,9 +178,9 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <script src="analysis.js?v=71"></script>
 <script src="challengeCore.js?v=30"></script>
 <script src="voiceGuard.js?v=78"></script>
-<script src="whisper.js?v=83"></script>
+<script src="whisper.js?v=111"></script>
 <script src="behaviourFusion.js?v=31"></script>
-<script src="report.js?v=87"></script>
+<script src="report.js?v=120"></script>
 <script src="reviewPolicy.js?v=311"></script>
 <script src="candidateLevel.js?v=47"></script>
 <script src="idCheck.js?v=47"></script>
@@ -181,7 +189,9 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <script src="riskModel.js?v=84"></script>
 <script src="screenShare.js?v=74"></script>
 <script src="readingPattern.js?v=87"></script>
-<script src="app.js?v=87"></script>
+<script src="lgRecorder.js?v=110"></script>
+<script src="app.js?v=120"></script>
 <script>/* v55: Chrome autofill sometimes puts your own e-mail into the Role box - clear it */(function(){var r=document.getElementById("crole");if(!r)return;var fix=function(){if(/@/.test(r.value)){r.value="";}};[0,300,1000,2500].forEach(function(t){setTimeout(fix,t)});r.addEventListener("change",fix);r.addEventListener("blur",fix);})();</script>
-<script src="platform.js?v=1"></script>
+<script src="platform.js?v=110"></script>
+<script src="codingTest.js?v=121"></script>
 </body></html>

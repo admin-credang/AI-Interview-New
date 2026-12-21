@@ -125,6 +125,22 @@ export default function LiveGuardPage() {
     try {
       const win = frameRef.current?.contentWindow;
       if (win) win.__lgApiPost = (url, body, timeout = 30000) => api.post(url, body, { timeout }).then((r) => r.data);
+      // v110: video recording (raw 10-second parts), video download and AI screen check
+      if (win)
+        win.__lgApi = {
+          post: (url, body, timeout = 60000) =>
+            api
+              .post(url, body, {
+                timeout,
+                headers: body instanceof win.Blob || body instanceof Blob ? { "Content-Type": "application/octet-stream" } : undefined,
+              })
+              .then((r) => r.data),
+          get: (url) => api.get(url).then((r) => r.data),
+          getBlob: (url) =>
+            api
+              .get(url, { responseType: "blob", timeout: 15 * 60 * 1000 })
+              .then((r) => ({ data: r.data, type: r.headers?.["content-type"] || "" })),
+        };
     } catch {
       /* other origin */
     }

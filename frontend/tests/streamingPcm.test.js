@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { playPcmStream } from "../src/services/streamingPcm.js";
+import {
+  fadeInAudioElement,
+  fadeOutAudioElement,
+  playPcmStream,
+} from "../src/services/streamingPcm.js";
 
 class MockAudioContext {
   constructor() {
@@ -9,6 +13,7 @@ class MockAudioContext {
     this.destination = {};
     this.buffers = [];
     this.sources = [];
+    this.gains = [];
   }
 
   createBuffer(_channels, length, sampleRate) {
@@ -33,10 +38,32 @@ class MockAudioContext {
         source.startAt = startAt;
         setTimeout(() => source.onended?.(), 5);
       },
-      stop: () => source.onended?.(),
+      stop: (stopAt) => {
+        source.stopAt = stopAt;
+        source.onended?.();
+      },
     };
     this.sources.push(source);
     return source;
+  }
+
+  createGain() {
+    const gain = {
+      gain: {
+        value: 1,
+        cancelScheduledValues() {},
+        setValueAtTime(value) {
+          this.value = value;
+        },
+        linearRampToValueAtTime(value, endAt) {
+          this.value = value;
+          gain.endAt = endAt;
+        },
+      },
+      connect() {},
+    };
+    this.gains.push(gain);
+    return gain;
   }
 
   close() {
@@ -138,4 +165,108 @@ test("cancelling PCM playback stops scheduled audio", async () => {
   await assert.rejects(playback, { name: "AbortError" });
   assert.equal(context.sources.length, 1);
   assert.equal(context.state, "closed");
+});
+
+test("PCM cancellation fades scheduled sources before stopping them", async () => {
+  const context = new MockAudioContext();
+  const controller = new AbortController();
+  const fadeOutRef = { current: null };
+  const playback = playPcmStream(pcmResponse([[0x00, 0x40]]), {
+    AudioContextConstructor: class extends MockAudioContext {
+      constructor() {
+        super();
+        return context;
+      }
+    },
+    signal: controller.signal,
+    fadeOutRef,
+    onPlaybackStart: () => {
+      fadeOutRef.current(150);
+      controller.abort();
+    },
+  });
+
+  await assert.rejects(playback, { name: "AbortError" });
+  assert.equal(context.sources[0].stopAt, 0.15);
+  assert.equal(context.gains[0].endAt, 0.15);
+  assert.equal(context.state, "closed");
+});
+
+test("MP3 fade begins without blocking its caller", () => {
+  let timestamp = 0;
+  let nextFrame = null;
+  let paused = false;
+  let completed = 0;
+  const audio = {
+    volume: 0.8,
+    get paused() {
+      return paused;
+    },
+    pause() {
+      paused = true;
+    },
+  };
+  const cancel = fadeOutAudioElement(audio, 150, {
+    now: () => timestamp,
+    requestFrame(callback) {
+      nextFrame = callback;
+      return 1;
+    },
+    cancelFrame() {},
+    onComplete: () => {
+      completed += 1;
+    },
+  });
+
+  assert.equal(typeof cancel, "function");
+  assert.equal(paused, false);
+  timestamp = 75;
+  nextFrame();
+  assert.equal(audio.volume, 0.4);
+  assert.equal(paused, false);
+  timestamp = 150;
+  nextFrame();
+  assert.equal(audio.volume, 0);
+  assert.equal(paused, true);
+  assert.equal(completed, 1);
+});
+
+test("MP3 fade-in schedules playback immediately and ramps volume", () => {
+  let timestamp = 0;
+  let nextFrame = null;
+  const audio = { volume: 1 };
+  const cancel = fadeInAudioElement(audio, 80, {
+    now: () => timestamp,
+    requestFrame(callback) {
+      nextFrame = callback;
+      return 1;
+    },
+    cancelFrame() {},
+  });
+
+  assert.equal(typeof cancel, "function");
+  assert.equal(audio.volume, 0);
+  timestamp = 40;
+  nextFrame();
+  assert.equal(audio.volume, 0.5);
+  timestamp = 80;
+  nextFrame();
+  assert.equal(audio.volume, 1);
+});
+
+test("PCM fade-in schedules gain without delaying the first audio chunk", async () => {
+  const context = new MockAudioContext();
+  await playPcmStream(pcmResponse([[0x00, 0x40]]), {
+    fadeInMs: 80,
+    AudioContextConstructor: class extends MockAudioContext {
+      constructor() {
+        super();
+        return context;
+      }
+    },
+  });
+
+  assert.equal(context.gains[0].gain.value, 1);
+  assert.equal(context.gains[0].endAt, 0.08);
+  assert.equal(context.sources[0].startAt, 0.025);
 });

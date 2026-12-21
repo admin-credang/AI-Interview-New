@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import random
+from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 from time import perf_counter
 
@@ -10,6 +11,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models.session import InterviewSession
 from app.models.question import Question
 from app.models.answer import Answer
@@ -27,18 +29,39 @@ from app.services.evaluation_service import (
     evaluate_answer,
     is_skip_answer,
 )
-from app.services.interview_service import move_to_next_question
+from app.services.interview_service import (
+    find_next_main_question,
+    move_to_next_question,
+)
 from app.services.report_service import generate_interview_report
 from app.services.interview_policy import max_follow_ups
-from app.services.interruption_service import InterviewGuardDecision
+from app.services.interruption_service import (
+    UNCLEAR_GUARD_RESPONSE,
+    InterviewGuardDecision,
+    build_interview_guard_decision,
+)
 from app.services.request_tracking import answer_request_id
+from app.services.transcription_service import transcript_implausibility_reason
 from app.services.background_evaluation import (
     FAST_NEXT_QUESTION_ENABLED,
+    PARALLEL_GUARD_DB_READS,
+    FastGuardFailure,
     PENDING_FEEDBACK_TEXT,
     quick_guard,
     quick_guard_with_follow_up,
     schedule_answer_evaluation,
     schedule_report_generation,
+)
+from app.services.session_db_cache import (
+    SESSION_DB_CACHE,
+    get_cached_configuration,
+    get_cached_question,
+    get_cached_ordered_questions,
+    invalidate_session,
+)
+from app.database import (
+    start_db_statement_tracking,
+    stop_db_statement_tracking,
 )
 
 
@@ -51,6 +74,41 @@ logger = logging.getLogger(__name__)
 # Maximum follow-up questions allowed
 # for the ENTIRE interview.
 MAX_FOLLOW_UPS_PER_INTERVIEW = 2
+FOREGROUND_FALLBACK_BUDGET_SECONDS = 100.0
+
+
+def _find_cached_next_main_question(
+    db: Session,
+    session_id: UUID,
+    next_order: int,
+) -> Question | None:
+    if SESSION_DB_CACHE:
+        questions = get_cached_ordered_questions(db, session_id)
+        if questions is not None:
+            for question in questions:
+                if int(question.question_order) == next_order:
+                    return question
+            return None
+    return find_next_main_question(
+        db=db,
+        session_id=session_id,
+        next_order=next_order,
+    )
+
+
+def _log_slow_db_phase(
+    request_id: str,
+    phase: str,
+    started_at: float,
+) -> None:
+    elapsed_ms = round((perf_counter() - started_at) * 1000)
+    if elapsed_ms >= 100:
+        logger.info(
+            "[BARGEIN] db request_id=%s phase=%s elapsed_ms=%d",
+            request_id,
+            phase,
+            elapsed_ms,
+        )
 
 
 # =========================================================
@@ -289,11 +347,31 @@ def process_answer(
     answer_data: AnswerCreate,
     candidate_id: UUID | None = None,
     request_id: str | None = None,
+    transcript_source: str = "live_transcript",
 ) -> EvaluationResponse | InterviewGuardDecision:
 
     request_id = answer_request_id(request_id)
+    start_db_statement_tracking(request_id)
+    if transcript_source not in {
+        "server_stt",
+        "speculative",
+        "live_transcript",
+    }:
+        transcript_source = "live_transcript"
     processing_started = perf_counter()
     database_validation_started = perf_counter()
+    fallback_started: float | None = None
+    backend_timing: dict[str, object] = {
+        "guard_model": "none",
+        "guard_call_ms": "none",
+        "guard_input_tokens": "none",
+        "guard_output_tokens": "none",
+        "guard_output_chars": "none",
+        "guard_result": "not_called",
+        "fallback_ms": "none",
+        "db_ms": 0,
+        "path": "guard_only",
+    }
 
     try:
 
@@ -346,16 +424,23 @@ def process_answer(
         # =================================================
 
         question = (
-            db.query(Question)
-            .filter(
-                Question.id
-                == answer_data.question_id,
-
-                Question.session_id
-                == answer_data.session_id,
+            get_cached_question(
+                db,
+                answer_data.session_id,
+                answer_data.question_id,
             )
-            .first()
+            if SESSION_DB_CACHE
+            else None
         )
+        if question is None:
+            question = (
+                db.query(Question)
+                .filter(
+                    Question.id == answer_data.question_id,
+                    Question.session_id == answer_data.session_id,
+                )
+                .first()
+            )
 
         if question is None:
 
@@ -547,15 +632,19 @@ def process_answer(
         # =================================================
 
         configuration = (
-            db.query(
-                InterviewConfiguration
-            )
-            .filter(
-                InterviewConfiguration.interview_id
-                == session.interview_id
-            )
-            .first()
+            get_cached_configuration(db, session.interview_id)
+            if SESSION_DB_CACHE
+            else None
         )
+        if configuration is None:
+            configuration = (
+                db.query(InterviewConfiguration)
+                .filter(
+                    InterviewConfiguration.interview_id
+                    == session.interview_id
+                )
+                .first()
+            )
 
         if configuration is None:
 
@@ -593,14 +682,65 @@ def process_answer(
                 ),
             )
 
+        if (
+            settings.stt_plausibility_check
+            and transcript_source in {"server_stt", "speculative"}
+            and answer_data.speech_ms
+        ):
+            plausibility_reason = transcript_implausibility_reason(
+                answer_text,
+                answer_data.speech_ms,
+            )
+            if plausibility_reason:
+                logger.warning(
+                    "[BARGEIN] stt-hallucination request_id=%s bytes=unknown "
+                    "speechMs=%d words=%d reason=%s",
+                    request_id,
+                    answer_data.speech_ms,
+                    len(answer_text.split()),
+                    plausibility_reason,
+                )
+                db.rollback()
+                return build_interview_guard_decision(
+                    "UNCLEAR",
+                    UNCLEAR_GUARD_RESPONSE,
+                )
+
+        question_preview = " ".join(
+            str(question.question or "").split()
+        )[:80].replace('"', '\\"')
+        transcript_preview = " ".join(answer_text.split())[:120].replace(
+            '"', '\\"'
+        )
+        logger.info(
+            '[BARGEIN] answer-check request_id=%s question_id=%s '
+            'question_text="%s" transcript_source=%s transcript="%s" '
+            "words=%d",
+            request_id,
+            question.id,
+            question_preview,
+            transcript_source,
+            transcript_preview,
+            len(answer_text.split()),
+        )
+
         logger.info(
             "Answer database validation completed request_id=%s "
             "elapsed_seconds=%.3f",
             request_id,
             perf_counter() - database_validation_started,
         )
+        _log_slow_db_phase(
+            request_id,
+            "answer_validation_reads",
+            database_validation_started,
+        )
+        backend_timing["db_ms"] = round(
+            (perf_counter() - database_validation_started) * 1000
+        )
 
         candidate_skipped = is_skip_answer(answer_text)
+        fast_guard_failure_reason = None
 
         # =================================================
         # 10A. FAST NEXT QUESTION
@@ -624,8 +764,22 @@ def process_answer(
                 candidate_skipped=candidate_skipped,
                 request_id=request_id,
                 processing_started=processing_started,
+                timing=backend_timing,
             )
-            if fast_result is not None:
+            if isinstance(fast_result, FastGuardFailure):
+                fast_guard_failure_reason = fast_result.reason
+            elif fast_result is not None:
+                logger.info(
+                    "[BARGEIN] process_answer total request_id=%s "
+                    "server_ms=%d outcome=%s",
+                    request_id,
+                    round((perf_counter() - processing_started) * 1000),
+                    (
+                        fast_result.category
+                        if isinstance(fast_result, InterviewGuardDecision)
+                        else "answer"
+                    ),
+                )
                 return fast_result
 
         # =================================================
@@ -639,25 +793,41 @@ def process_answer(
 
         evaluation_start = perf_counter()
 
-        evaluation = evaluate_answer(
-            question=question.question,
+        foreground_timeout = None
+        if fast_guard_failure_reason is not None:
+            foreground_timeout = max(
+                0.0,
+                FOREGROUND_FALLBACK_BUDGET_SECONDS
+                - (perf_counter() - processing_started),
+            )
+            fallback_started = perf_counter()
 
-            answer=answer_text,
+        try:
+            evaluation = evaluate_answer(
+                question=question.question,
 
-            difficulty=configuration.difficulty,
+                answer=answer_text,
 
-            knowledge_expectation=(
-                configuration.knowledge_expectation
-            ),
+                difficulty=configuration.difficulty,
 
-            question_type=question.type,
+                knowledge_expectation=(
+                    configuration.knowledge_expectation
+                ),
 
-            category=question.category,
+                question_type=question.type,
 
-            question_id=str(question.id),
+                category=question.category,
 
-            request_id=request_id,
-        )
+                question_id=str(question.id),
+
+                request_id=request_id,
+                foreground_timeout=foreground_timeout,
+            )
+        finally:
+            if fallback_started is not None:
+                backend_timing["fallback_ms"] = round(
+                    (perf_counter() - fallback_started) * 1000
+                )
 
         evaluation_time = (
             perf_counter()
@@ -666,9 +836,11 @@ def process_answer(
 
         logger.info(
             "Answer guard/evaluation returned request_id=%s "
-            "elapsed_seconds=%.3f outcome=%s",
+            "elapsed_seconds=%.3f server_guard_evaluation_ms=%d "
+            "outcome=%s",
             request_id,
             evaluation_time,
+            round(evaluation_time * 1000),
             (
                 evaluation.category
                 if isinstance(evaluation, InterviewGuardDecision)
@@ -1308,7 +1480,11 @@ def process_answer(
 
         commit_started = perf_counter()
         db.commit()
+        invalidate_session(answer_data.session_id)
         commit_seconds = perf_counter() - commit_started
+        backend_timing["db_ms"] = int(backend_timing["db_ms"]) + round(
+            (perf_counter() - persistence_started) * 1000
+        )
 
         # =================================================
         # 23. RETURN RESULT
@@ -1317,6 +1493,7 @@ def process_answer(
         result = EvaluationResponse(
 
             answer_id=answer.id,
+            candidate_skipped=candidate_skipped,
 
             relevance=evaluation[
                 "relevance"
@@ -1433,6 +1610,53 @@ def process_answer(
                 "Failed to process interview answer"
             ),
         )
+    finally:
+        total_server_ms = round(
+            (perf_counter() - processing_started) * 1000
+        )
+        db_tracking = stop_db_statement_tracking()
+        db_tracking_count = int(db_tracking["count"])
+        db_tracking_elapsed = round(
+            float(db_tracking["elapsed_ms"]),
+            3,
+        )
+        db_tracking_average = round(
+            db_tracking_elapsed / db_tracking_count,
+            3,
+        ) if db_tracking_count else 0.0
+        logger.info(
+            "[BARGEIN] db-statements request_id=%s "
+            "count=%d round_trip_total_ms=%.3f "
+            "round_trip_avg_ms=%.3f",
+            request_id,
+            db_tracking_count,
+            db_tracking_elapsed,
+            db_tracking_average,
+        )
+        try:
+            guard_call_ms = int(backend_timing["guard_call_ms"])
+        except (TypeError, ValueError):
+            overhead_ms = total_server_ms
+        else:
+            overhead_ms = max(0, total_server_ms - guard_call_ms)
+        logger.info(
+            "[BARGEIN] backend-timing request_id=%s guard_model=%s "
+            "guard_call_ms=%s guard_input_tokens=%s guard_output_tokens=%s "
+            "guard_output_chars=%s guard_result=%s fallback_ms=%s db_ms=%s "
+            "overhead_ms=%d total_server_ms=%d path=%s",
+            request_id,
+            backend_timing["guard_model"],
+            backend_timing["guard_call_ms"],
+            backend_timing["guard_input_tokens"],
+            backend_timing["guard_output_tokens"],
+            backend_timing["guard_output_chars"],
+            backend_timing["guard_result"],
+            backend_timing["fallback_ms"],
+            backend_timing["db_ms"],
+            overhead_ms,
+            total_server_ms,
+            backend_timing["path"],
+        )
 
 
 def _pending_evaluation_response(
@@ -1442,9 +1666,11 @@ def _pending_evaluation_response(
     next_question: Question | None = None,
     follow_up_question: str | None = None,
     follow_up_question_id=None,
+    candidate_skipped: bool = False,
 ) -> EvaluationResponse:
     return EvaluationResponse(
         answer_id=answer.id,
+        candidate_skipped=candidate_skipped,
         relevance=0,
         accuracy=0,
         technical_knowledge=0,
@@ -1483,7 +1709,8 @@ def _fast_next_question(
     candidate_skipped: bool,
     request_id: str,
     processing_started: float,
-) -> EvaluationResponse | InterviewGuardDecision | None:
+    timing: dict[str, object],
+) -> EvaluationResponse | InterviewGuardDecision | FastGuardFailure | None:
     """Answer -> next step in about 3-5 seconds.
 
     The slow AI scoring (up to 3 x 20 s) is NEVER awaited here. Only one
@@ -1505,6 +1732,7 @@ def _fast_next_question(
     follow_up_due = False
     follow_ups_used = 0
     if not is_follow_up:
+        follow_up_read_started = perf_counter()
         follow_ups_used = get_follow_up_count(
             db=db,
             session_id=answer_data.session_id,
@@ -1525,30 +1753,122 @@ def _fast_next_question(
             and not candidate_skipped
             and str(question.category or "").lower() != "compulsory"
         )
+        _log_slow_db_phase(
+            request_id,
+            "follow_up_count_and_slots",
+            follow_up_read_started,
+        )
+        timing["db_ms"] = int(timing["db_ms"]) + round(
+            (perf_counter() - follow_up_read_started) * 1000
+        )
 
     # ---- ONE short AI call: guard (+ follow-up text when due)
     follow_up_text = None
+    existing_follow_up = None
+    existing_follow_up_preloaded = False
+    next_question = None
+    next_question_preloaded = False
     if not candidate_skipped:
         guard_started = perf_counter()
-        if follow_up_due:
+        if PARALLEL_GUARD_DB_READS:
+            with ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="fast-guard",
+            ) as guard_executor:
+                if follow_up_due:
+                    guard_future = guard_executor.submit(
+                        quick_guard_with_follow_up,
+                        question.question,
+                        answer_text,
+                        difficulty=configuration.difficulty,
+                        knowledge_expectation=configuration.knowledge_expectation,
+                        request_id=request_id,
+                        timing=timing,
+                    )
+                else:
+                    guard_future = guard_executor.submit(
+                        quick_guard,
+                        question.question,
+                        answer_text,
+                        request_id=request_id,
+                        timing=timing,
+                    )
+
+                parallel_read_started = perf_counter()
+                if follow_up_due:
+                    existing_follow_up = (
+                        db.query(Question)
+                        .filter(
+                            Question.session_id == answer_data.session_id,
+                            Question.parent_question_id == question.id,
+                        )
+                        .first()
+                    )
+                    existing_follow_up_preloaded = True
+                    _log_slow_db_phase(
+                        request_id,
+                        "existing_follow_up_prefetch",
+                        parallel_read_started,
+                    )
+                else:
+                    current_order = max(
+                        1,
+                        int(session.current_question or 1),
+                    )
+                    next_question = _find_cached_next_main_question(
+                        db=db,
+                        session_id=answer_data.session_id,
+                        next_order=current_order + 1,
+                    )
+                    next_question_preloaded = True
+                    _log_slow_db_phase(
+                        request_id,
+                        "next_main_question_prefetch",
+                        parallel_read_started,
+                    )
+                timing["db_ms"] = int(timing["db_ms"]) + round(
+                    (perf_counter() - parallel_read_started) * 1000
+                )
+
+                guard_result = guard_future.result()
+            if follow_up_due:
+                decision, follow_up_text = guard_result
+            else:
+                decision = guard_result
+        elif follow_up_due:
             decision, follow_up_text = quick_guard_with_follow_up(
                 question.question,
                 answer_text,
                 difficulty=configuration.difficulty,
                 knowledge_expectation=configuration.knowledge_expectation,
                 request_id=request_id,
+                timing=timing,
             )
         else:
             decision = quick_guard(
                 question.question,
                 answer_text,
                 request_id=request_id,
+                timing=timing,
             )
+        guard_elapsed = perf_counter() - guard_started
+        if isinstance(decision, FastGuardFailure):
+            db.rollback()
+            logger.info(
+                "[BARGEIN] fast guard failed -> sync fallback "
+                "request_id=%s reason=%s",
+                request_id,
+                decision.reason,
+            )
+            return decision
+
         logger.info(
             "Fast path guard request_id=%s elapsed_seconds=%.3f "
-            "outcome=%s follow_up_due=%s follow_up_ready=%s",
+            "server_guard_ms=%d outcome=%s follow_up_due=%s "
+            "follow_up_ready=%s",
             request_id,
-            perf_counter() - guard_started,
+            guard_elapsed,
+            round(guard_elapsed * 1000),
             decision.category if decision else "ANSWER",
             follow_up_due,
             bool(follow_up_text),
@@ -1556,8 +1876,11 @@ def _fast_next_question(
         if decision is not None:
             db.rollback()
             return decision
+    else:
+        timing["guard_result"] = "skipped"
 
     # ---- save the answer
+    answer_write_started = perf_counter()
     answer = Answer(
         session_id=answer_data.session_id,
         question_id=answer_data.question_id,
@@ -1569,14 +1892,15 @@ def _fast_next_question(
 
     # ---- A. follow-up offer
     if follow_up_due and follow_up_text:
-        existing_follow_up = (
-            db.query(Question)
-            .filter(
-                Question.session_id == answer_data.session_id,
-                Question.parent_question_id == question.id,
+        if not existing_follow_up_preloaded:
+            existing_follow_up = (
+                db.query(Question)
+                .filter(
+                    Question.session_id == answer_data.session_id,
+                    Question.parent_question_id == question.id,
+                )
+                .first()
             )
-            .first()
-        )
         if existing_follow_up is not None:
             follow_up_record = existing_follow_up
         else:
@@ -1604,6 +1928,15 @@ def _fast_next_question(
         )
         db.flush()
         db.commit()
+        invalidate_session(answer_data.session_id)
+        timing["db_ms"] = int(timing["db_ms"]) + round(
+            (perf_counter() - answer_write_started) * 1000
+        )
+        _log_slow_db_phase(
+            request_id,
+            "answer_and_follow_up_write",
+            answer_write_started,
+        )
 
         schedule_answer_evaluation(
             answer_data.session_id,
@@ -1622,13 +1955,41 @@ def _fast_next_question(
             next_action="ask_follow_up_confirmation",
             follow_up_question=follow_up_record.question,
             follow_up_question_id=follow_up_record.id,
+            candidate_skipped=candidate_skipped,
         )
 
     # ---- B. next main question / C. interview complete
+    if (
+        not next_question_preloaded
+        and PARALLEL_GUARD_DB_READS
+        and not candidate_skipped
+    ):
+        current_order = max(
+            1,
+            int(session.current_question or 1),
+        )
+        parallel_read_started = perf_counter()
+        next_question = _find_cached_next_main_question(
+            db=db,
+            session_id=answer_data.session_id,
+            next_order=current_order + 1,
+        )
+        next_question_preloaded = True
+        timing["db_ms"] = int(timing["db_ms"]) + round(
+            (perf_counter() - parallel_read_started) * 1000
+        )
+        _log_slow_db_phase(
+            request_id,
+            "next_main_question_prefetch",
+            parallel_read_started,
+        )
+
     next_question = move_to_next_question(
         db=db,
         session_id=answer_data.session_id,
         interview_session=session,
+        preloaded_next_question=next_question,
+        next_question_preloaded=next_question_preloaded,
     )
     if next_question is not None and next_question.parent_question_id is not None:
         # unexpected - undo and let the full path decide
@@ -1642,6 +2003,15 @@ def _fast_next_question(
         db.add(session)
 
     db.commit()
+    invalidate_session(answer_data.session_id)
+    timing["db_ms"] = int(timing["db_ms"]) + round(
+        (perf_counter() - answer_write_started) * 1000
+    )
+    _log_slow_db_phase(
+        request_id,
+        "answer_and_question_progression_write",
+        answer_write_started,
+    )
 
     schedule_answer_evaluation(
         answer_data.session_id,
@@ -1657,7 +2027,11 @@ def _fast_next_question(
             request_id,
             perf_counter() - processing_started,
         )
-        return _pending_evaluation_response(answer, next_action="complete")
+        return _pending_evaluation_response(
+            answer,
+            next_action="complete",
+            candidate_skipped=candidate_skipped,
+        )
 
     logger.info(
         "Fast next question returned request_id=%s total_seconds=%.3f "
@@ -1669,4 +2043,5 @@ def _fast_next_question(
         answer,
         next_action="next_question",
         next_question=next_question,
+        candidate_skipped=candidate_skipped,
     )

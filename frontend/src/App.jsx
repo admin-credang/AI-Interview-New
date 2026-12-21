@@ -42,6 +42,7 @@ const InterviewConfiguration = lazy(() => import("./pages/InterviewConfiguration
 const InterviewLobby = lazy(() => import("./pages/InterviewLobby"));
 const InviteAccept = lazy(() => import("./pages/InviteAccept"));
 const InterviewSession = lazy(() => import("./pages/InterviewSession"));
+const CodingRoundPage = lazy(() => import("./pages/coding/CodingRoundPage"));
 const MonitoringSetup = lazy(() => import("./pages/MonitoringSetup"));
 
 function PageLoader() {
@@ -331,6 +332,16 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <InterviewSession />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* v115: CODING ROUND opened again after the AI interview */}
+      <Route
+        path="/interviews/:interviewId/sessions/:sessionId/coding"
+        element={
+          <ProtectedRoute>
+            <CodingRoundPage />
           </ProtectedRoute>
         }
       />

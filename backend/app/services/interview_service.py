@@ -172,6 +172,8 @@ def move_to_next_question(
     db: Session,
     session_id: UUID,
     interview_session: InterviewSession | None = None,
+    preloaded_next_question: Question | None = None,
+    next_question_preloaded: bool = False,
 ) -> Optional[Question]:
     """
     Move the interview pointer to the next MAIN question.
@@ -209,6 +211,21 @@ def move_to_next_question(
         raise ValueError(
             "Interview session does not match the requested session."
         )
+
+    if next_question_preloaded:
+        current_order = max(1, int(session.current_question or 1))
+        next_order = current_order + 1
+        if preloaded_next_question is not None:
+            if (
+                preloaded_next_question.session_id != session_id
+                or preloaded_next_question.parent_question_id is not None
+                or preloaded_next_question.question_order != next_order
+            ):
+                raise ValueError("Invalid preloaded next main question.")
+            session.current_question = next_order
+            return preloaded_next_question
+        session.current_question = next_order
+        return None
 
     # -----------------------------------------------------
     # Current question number
@@ -312,18 +329,20 @@ def move_to_next_question(
     # -----------------------------------------------------
 
     next_question = (
-        db.query(Question)
-        .filter(
-            Question.session_id == session_id,
-
-            # IMPORTANT:
-            # Follow-ups are never returned here.
-            Question.parent_question_id.is_(None),
-
-            Question.question_order == next_order,
+        preloaded_next_question
+        if next_question_preloaded
+        else find_next_main_question(
+            db=db,
+            session_id=session_id,
+            next_order=next_order,
         )
-        .first()
     )
+    if next_question_preloaded and next_question is not None and (
+        next_question.session_id != session_id
+        or next_question.parent_question_id is not None
+        or next_question.question_order != next_order
+    ):
+        raise ValueError("Invalid preloaded next main question.")
 
     # -----------------------------------------------------
     # No next main question
@@ -379,6 +398,22 @@ def move_to_next_question(
     # -----------------------------------------------------
 
     return next_question
+
+
+def find_next_main_question(
+    db: Session,
+    session_id: UUID,
+    next_order: int,
+) -> Optional[Question]:
+    return (
+        db.query(Question)
+        .filter(
+            Question.session_id == session_id,
+            Question.parent_question_id.is_(None),
+            Question.question_order == next_order,
+        )
+        .first()
+    )
 
 
 # =========================================================

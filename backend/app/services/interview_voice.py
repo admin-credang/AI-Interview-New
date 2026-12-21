@@ -24,5 +24,22 @@ def normalize_voice_config(extra_config: dict | None) -> dict:
     if not isinstance(voice_name, str) or voice_name not in ALLOWED_VOICES:
         raise ValueError("Invalid interviewer voice selection")
 
+    if "speaking_rate" in extra:
+        try:
+            speaking_rate = float(extra["speaking_rate"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid interviewer speaking rate") from exc
+        if not 0.25 <= speaking_rate <= 4.0:
+            raise ValueError("Invalid interviewer speaking rate")
+        extra["speaking_rate"] = speaking_rate
+    if "pitch" in extra:
+        try:
+            pitch = float(extra["pitch"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid interviewer pitch") from exc
+        if not -20.0 <= pitch <= 20.0:
+            raise ValueError("Invalid interviewer pitch")
+        extra["pitch"] = pitch
+
     extra["voice_name"] = voice_name
     return extra

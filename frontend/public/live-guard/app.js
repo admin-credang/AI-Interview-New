@@ -9,7 +9,8 @@ const LABEL = {
   face_not_found: "No face", multiple_faces: "Multiple faces", eyes_closed: "Eyes closed",
   looking_down: "Looking down", looking_away: "Looking away", phone_detected: "Phone", phone_use: "Using phone?",
   voice_mismatch: "Voice but lips still", screen_change: "Candidate screen changed", screen_share_stopped: "Candidate stopped screen share", screen_share_missing: "Candidate screen NOT shared", screen_face_hidden: "Face hidden by screen share", reading_repeat: "Read the SAME spot again", tracking_lost: "Video hidden by share", challenge_fail: "Number challenge FAILED", challenge_review: "Number challenge: review", second_voice: "Another voice heard", typing_sound: "Typing sounds",
-  phone_beside_laptop: "Phone / notes beside laptop?", second_monitor: "Second monitor?", reading_pattern: "Reading-like pattern", ai_answer_text: "ChatGPT / AI-style answer wording", ai_style_jump: "Sudden polished answer (style jump)", id_not_shown: "ID proof NOT shown", id_captured: "ID proof captured"
+  phone_beside_laptop: "Phone / notes beside laptop?", second_monitor: "Second monitor?", reading_pattern: "Reading-like pattern", ai_answer_text: "ChatGPT / AI-style answer wording", ai_style_jump: "Sudden polished answer (style jump)", id_not_shown: "ID proof NOT shown", id_captured: "ID proof captured",
+  screen_cheating: "AI saw cheating on the candidate's screen" // v110: same AI screen check as the AI interview
 };
 const WHOLE_CALL = 1000000;
 let busy = 0, lastBest = 0, snapRes, stream, micStream, meetingAudioTrack, crop = null, drag = null;
@@ -292,6 +293,7 @@ function ssTick() {
     ss.lastMissing = now;
     raiseEvent("screen_share_missing", "Screen share was REQUIRED but the candidate's screen is not visible in the meeting picture (for 60 s or more).", fullShot(), 0, true);
   }
+  if (st.on && st.box && now - (ss.lastAi || 0) >= 12000) lgScreenAi(src, st.box, now); // v110
   if (st.on && st.box && now - ss.lastShot >= 30000) { // a photo of the candidate's screen every 30 s for the report
     const r = ssPixelBox(st.box), sh = r && ssShot(src, r);
     if (sh) { ss.lastShot = now; ss.shots.push({ s, clock: fmt(s), why: "every 30 s", ...sh }); if (ss.shots.length > 24) ss.shots.splice(1, 1); }
@@ -313,7 +315,30 @@ function ssTick() {
   const th = $("ssThumb");
   if (th) { const tg = th.getContext("2d"); tg.fillStyle = "#1f2430"; tg.fillRect(0, 0, th.width, th.height); const r = screenBox; if (r) { try { tg.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, th.width, th.height); } catch {} } else { tg.fillStyle = "#9aa3b2"; tg.font = "12px sans-serif"; tg.fillText(st.on ? "" : "Candidate screen not visible yet", 10, th.height / 2); } }
 }
-function ssStart() { if (!SS) return; SS.reset(); ss.hiddenMs = 0; ss.hiddenTimes = 0; ss.hidden = false; ss.warnAt = 0; ss.askedAt = 0; ss.shots = []; ss.lastShot = 0; ss.lastMissing = 0; ss.log = []; ss.manual = false; clearInterval(ss.timer); ss.timer = setInterval(() => { try { ssTick(); } catch (e) { console.warn(e); } }, 2000); ssUi(); }
+// ---- v110: AI screen check (same as the AI interview): the candidate's shared screen goes to the server's vision AI
+// every ~12 s; ChatGPT / Gemini / search / notes / chat apps -> "screen_cheating" event + max 2 photos in the report.
+function lgApi() { return window.__lgApi || (window.LGRecorder && window.__lgAuth ? { post: (u, b) => fetch(window.__lgAuth.api + u, { method: "POST", headers: { Authorization: "Bearer " + window.__lgAuth.token, "Content-Type": "application/json" }, body: JSON.stringify(b) }).then((r) => r.json()) } : null); }
+async function lgScreenAi(src, box, now) {
+  if (ss.aiBusy || ss.aiOff) return;
+  const api = lgApi(); if (!api) return;
+  const r = ssPixelBox(box); if (!r || r.w < 120 || r.h < 80) return;
+  ss.lastAi = now; ss.aiBusy = true;
+  try {
+    const c = document.createElement("canvas"), sc = Math.min(1, 1280 / r.w);
+    c.width = Math.round(r.w * sc); c.height = Math.round(r.h * sc);
+    c.getContext("2d").drawImage(src, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
+    const res = await api.post("/live-guard/screen-check", { image: c.toDataURL("image/jpeg", 0.72) }, 30000);
+    if (res && res.enabled === false) { ss.aiOff = true; setPill("ssAi", "AI screen check OFF (" + (res.reason || "server") + ")", ""); return; }
+    ss.aiChecks = (ss.aiChecks || 0) + 1;
+    if (res && res.flagged) {
+      ss.aiHits = (ss.aiHits || 0) + 1;
+      const photos = evidence.filter((e) => e.type === "screen_cheating").length;
+      raiseEvent("screen_cheating", `${res.label}${res.reason ? " - " + res.reason : ""} (${Math.round((res.confidence || 0) * 100)}%)`, photos < 2 ? c : null, 0, photos < 2);
+    }
+    setPill("ssAi", `AI screen check: ${ss.aiChecks} checked · ${ss.aiHits || 0} cheating`, ss.aiHits ? "bad" : "good");
+  } catch (e) { /* next time */ } finally { ss.aiBusy = false; }
+}
+function ssStart() { if (!SS) return; ss.lastAi = 0; ss.aiChecks = 0; ss.aiHits = 0; ss.aiOff = false; SS.reset(); ss.hiddenMs = 0; ss.hiddenTimes = 0; ss.hidden = false; ss.warnAt = 0; ss.askedAt = 0; ss.shots = []; ss.lastShot = 0; ss.lastMissing = 0; ss.log = []; ss.manual = false; clearInterval(ss.timer); ss.timer = setInterval(() => { try { ssTick(); } catch (e) { console.warn(e); } }, 2000); ssUi(); }
 function ssStop() { clearInterval(ss.timer); ss.timer = null; window.__lgShareBox = null; }
 function ssReport(items) { // the numbers + photos for the report
   if (!SS || ssMode() === "off") return { mode: "off" };
@@ -324,9 +349,9 @@ function ssReport(items) { // the numbers + photos for the report
     return { label: it.label, n: ch.filter((t) => t.s >= a && t.s < b).length };
   }).filter((x) => x.n);
   const shots = ss.shots.slice();
-  evidence.filter((e) => e.type === "screen_change" || e.type === "screen_share_stopped").forEach((e) => shots.push({ s: e.s, clock: e.clock, why: e.label, img: e.img, w: e.w, h: e.h }));
-  shots.sort((x, y) => x.s - y.s);
-  return { faceHiddenSec: Math.round(ss.hiddenMs / 1000), faceHiddenTimes: ss.hiddenTimes, mode: ssMode(), platform: ssPlatform(), seenPct, starts: st.starts, stops: st.stops, firstOn: st.firstOnAt ? fmt(Math.round((st.firstOnAt - t0) / 1000)) : "", changes: ch.length, perQ, missing: counts.screen_share_missing || 0, manual: ss.manual, shots: shots.slice(0, 30) };
+  evidence.filter((e) => e.type === "screen_change" || e.type === "screen_share_stopped" || e.type === "screen_cheating").forEach((e) => shots.push({ s: e.s, clock: e.clock, why: e.label, img: e.img, w: e.w, h: e.h }));
+  shots.sort((x, y) => (y.why === LABEL.screen_cheating) - (x.why === LABEL.screen_cheating) || x.s - y.s); // v110: AI cheating photos first
+  return { faceHiddenSec: Math.round(ss.hiddenMs / 1000), faceHiddenTimes: ss.hiddenTimes, mode: ssMode(), platform: ssPlatform(), seenPct, starts: st.starts, stops: st.stops, firstOn: st.firstOnAt ? fmt(Math.round((st.firstOnAt - t0) / 1000)) : "", changes: ch.length, perQ, missing: counts.screen_share_missing || 0, manual: ss.manual, shots: shots.slice(0, 30), aiChecks: ss.aiChecks || 0, aiHits: counts.screen_cheating || 0, aiOff: !!ss.aiOff };
 }
 function fullShot() { const v = latestVF || video, W = latestVF ? latestVF.displayWidth : video.videoWidth, H = latestVF ? latestVF.displayHeight : video.videoHeight; if (!W) return work; const c = document.createElement("canvas"), sc = Math.min(1, 640 / W); c.width = Math.round(W * sc); c.height = Math.round(H * sc); try { c.getContext("2d").drawImage(v, 0, 0, W, H, 0, 0, c.width, c.height); } catch {} return c; }
 const tileCv = document.createElement("canvas");
@@ -1306,7 +1331,8 @@ $("start").onclick = async () => {
   autoBox = null; autoTry = 0; autoAt = 0; autoStart = Date.now();
   hasTab = !!meetingAudioTrack && meetingAudioTrack.readyState === "live";
   if (!hasTab && !confirm("NO MEETING AUDIO is shared.\n\nThe candidate's voice (coming from your speakers / Teams / Zoom) will NOT be captured, so every candidate answer will be empty.\n\nClick Cancel, then click button '1b. Share SYSTEM AUDIO', choose 'Entire screen' and tick 'Also share system audio'.\n\nClick OK only if the candidate is sitting next to you and speaking into this microphone.")) return say("Cancelled. Click '1b. Share SYSTEM AUDIO' (Entire screen + 'Also share system audio'), then press Start.");
-  if (window.CandidateSTT && !CandidateSTT.ready && !CandidateSTT.failed) return say("The speech model is still loading (see 'Speech model' status). Wait until it says READY, then press Start. Until then nothing can be written down.");
+  // v111: with the server speech-to-text the in-browser model is only a backup, so Start does not wait for it
+  if (window.CandidateSTT && !CandidateSTT.ready && !CandidateSTT.failed && !(window.LGServerSTT && LGServerSTT.usable())) return say("The speech model is still loading (see 'Speech model' status). Wait until it says READY, then press Start. Until then nothing can be written down.");
   abortHits = 0; heard = { Mic: 0, Tab: 0 }; interviewerUntil = 0; lastCandActivity = 0;
   resetSession(); resetV27();
   counts = {}; timeline = []; last = {}; analysed = 0; lastTick = 0; t0 = Date.now();
@@ -1456,7 +1482,33 @@ function showReportViewer(url, name, opened) { // v76: see / open / save the PDF
   const tip = document.createElement("div"); tip.className = "muted"; tip.style.cssText = "font-size:12px;margin-top:4px;width:100%";
   tip.textContent = (opened ? "The report also opened in a new tab. " : "Pop-ups are blocked: use 'Open report in a new tab'. ") +
     "Nothing is downloaded automatically. If your antivirus (e.g. Avast) removes a saved PDF, use 'Print / Save as PDF', or add the Downloads folder as an exception in the antivirus.";
-  bar.append(title, open, save, print, tip);
+  const parts = [title, open, save, print];
+  // v110: the full interview video, like the PDF
+  if (window.LGRecorder && LGRecorder.result && (LGRecorder.result.serverId || LGRecorder.result.blob)) {
+    const vid = btn("Download video" + (LGRecorder.result.mode === "server" ? " (MP4)" : ""), "background:#1c1b3a;color:#fff");
+    vid.href = "#";
+    vid.onclick = async (e) => {
+      e.preventDefault(); const was = vid.textContent; vid.textContent = "Preparing video…";
+      try { const f = await LGRecorder.download(name.replace(/\.pdf$/i, "").replace(/^Interview_Report/, "Interview_Video")); vid.textContent = "Saved " + f; }
+      catch (err) { vid.textContent = was; alert("The video could not be downloaded: " + (err.message || err)); }
+    };
+    parts.push(vid);
+  }
+  if (makeFull) { // v90: the report is SHORT by default; this builds the long one (every table, photo and answer)
+    const full = btn("Full report", "border:1px solid #1c1b3a;color:#1c1b3a");
+    full.onclick = (e) => {
+      e.preventDefault(); full.textContent = "Building full report…";
+      setTimeout(() => {
+        try {
+          const fu = URL.createObjectURL(makeFull().output("blob"));
+          full.textContent = "Full report"; full.href = fu; full.target = "_blank"; full.download = name.replace(/\.pdf$/i, "") + "_full.pdf"; full.onclick = null;
+          if (!window.open(fu, "_blank")) full.click();
+        } catch (err) { full.textContent = "Full report failed - retry"; console.error(err); }
+      }, 30);
+    };
+    parts.push(full);
+  }
+  bar.append(...parts, tip);
   box.append(bar, fr);
   try { box.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
 }
@@ -1500,6 +1552,7 @@ async function finishInner() {
   if (!running && !reportFailed) return;
   reportFailed = false;
   running = false; window.__lgRunning = false; clearInterval(voiceTimer); voiceTimer = null;
+  const videoRec = await lgVideoStop(); // v110: finish the full interview video first (the parts are uploaded meanwhile)
   screenBox = null; pickMode = "face"; scr.prev = null; scr.ref = null; scr.changes = 0; setPill("screenStatus", "Off", "");
   if ($("pickScreen")) $("pickScreen").disabled = true;
   ssStop();
@@ -1514,7 +1567,7 @@ async function finishInner() {
     CandidateSTT.flush(); MicSTT.flush();
     let skip = false; const endBtn = $("end"); endBtn.disabled = false; endBtn.textContent = "End now (skip waiting)"; endBtn.onclick = () => { skip = true; };
     const w0 = Date.now();
-    while (CandidateSTT.pending && !CandidateSTT.failed && !skip && Date.now() - w0 < 30000) {
+    while (CandidateSTT.pending && (!CandidateSTT.failed || window.LGServerSTT?.usable()) && !skip && Date.now() - w0 < 30000) {
       say(`Interview stopped. Writing down the last answers: ${CandidateSTT.pending} speech piece(s) left (${Math.max(0, 30 - Math.round((Date.now() - w0) / 1000))}s). Click "End now" to skip.`);
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -1696,6 +1749,7 @@ async function finishInner() {
   else if (counts.phone_use) reasons.push(`phone use suspected ${counts.phone_use} time(s)`);
   else if (counts.phone_detected) reasons.push(`phone-like object seen ${counts.phone_detected} time(s)`);
   if (nMulti) reasons.push(`more than one face in frame ${nMulti} time(s)`);
+  if (counts.screen_cheating) reasons.push(`the AI saw ChatGPT / search / notes on the candidate's shared screen ${counts.screen_cheating} time(s)`);
   if (usable.some((r) => r.a.reading)) reasons.push(`reading pattern in ${usable.filter((r) => r.a.reading).length} answer(s)`);
   if (ins.events.some((e) => e.type === "phone_beside_laptop")) reasons.push(`phone / notes beside the laptop pattern: looked ${ins.phoneBeside.side} in ${ins.phoneBeside.answers} answer(s)`);
   if (ins.secondMonitor.level === "REVIEW" || ins.secondMonitor.level === "STRONG") reasons.push(`second-monitor pattern: repeated looks ${ins.secondMonitor.direction} in ${ins.secondMonitor.answers} of ${ins.secondMonitor.ofAnswers} answers`);
@@ -1716,7 +1770,7 @@ async function finishInner() {
   if (sideRows) reasons.push(`repeated looks to the same side in ${sideRows} answer(s) (phone beside the screen, or just thinking: review only)`);
   const nChalFail = chalRuns.filter((c) => c.level === "FAIL").length, nChalRev = chalRuns.filter((c) => c.level === "REVIEW").length;
   if (nChalFail) reasons.push(`random-number challenge failed ${nChalFail} time(s)`); else if (nChalRev) reasons.push(`random-number challenge needs review (${nChalRev})`);
-  const strongFlag = fixedGaze || nAiT >= 2 || nChalFail > 0 || nV2 > 1 || (sideRows > 1 && nPhone > 0) || high > 0 || (!phoneConstant && !!counts.phone_use) || nMulti > 0 || (!phoneConstant && nPhone > 1) || nVoice > 1 || nScr >= 3 || nPrio > 0 || ins.perAnswer.some((x) => x.p.level === "STRONG") || ins.secondMonitor.level === "STRONG";
+  const strongFlag = fixedGaze || nAiT >= 2 || nChalFail > 0 || nV2 > 1 || (sideRows > 1 && nPhone > 0) || high > 0 || (!phoneConstant && !!counts.phone_use) || nMulti > 0 || (!phoneConstant && nPhone > 1) || nVoice > 1 || nScr >= 3 || (counts.screen_cheating || 0) > 0 || nPrio > 0 || ins.perAnswer.some((x) => x.p.level === "STRONG") || ins.secondMonitor.level === "STRONG";
   // A missing face is a tracking-quality problem, not a candidate-integrity signal.
   const weakFlag = nAiT > 0 || nAiJ > 0 || identity.status === "not_shown" || nChalRev > 0 || nV2 > 0 || nTyp > 1 || sideRows > 0 || flaggedRows.length > 0 || nPhone > 0 || nVoice > 0 || nScr > 0 || fusionSegs.length > 0 || ins.events.length > 0;
   const singleFaceRatio = qualityN ? Math.max(0, (qualityN - qualityBad) / qualityN) : 0;
@@ -1730,6 +1784,7 @@ async function finishInner() {
     monitoringQuality: { analysedFrames: qualityN, exactlyOneFaceFrames: qualityN - qualityBad, exactlyOneFacePercent: Math.round(singleFaceRatio * 100), usableAnswerWindows: usable.length },
     timeline: timeline.map((t) => ({ clock: fmt(t.s), s: t.s, label: LABEL[t.type] || t.type, type: t.type, detail: t.detail })),
     level: lvKey, levelEval, identity,
+    recording: window.LGRecorder ? { ...LGRecorder.summary(), result: videoRec ? { mode: videoRec.mode, status: videoRec.status } : null } : null, // v110
     candidate: $("cname").value, email: $("cmail").value, role: $("crole").value, started: fmtDT(new Date(t0)), generated: fmtDT(new Date()),
     screenShare,
     readingPattern: rpS.rp ? { ...rpS.rp.summary(), t0, mapped: !!rpS.mapped } : null,
@@ -1739,6 +1794,8 @@ async function finishInner() {
   };
   const base = `Interview_Report_${($("cname").value || "Candidate").replace(/[^a-z0-9_-]+/gi, "_")}`;
   const audioBlob = await Promise.race([stopRecording(), new Promise((r) => setTimeout(() => r(null), 6000))]); // v38: a stuck recorder must never block the PDF
+  // v120: coding test (CodePad) sent from this tool - its result goes into the same report
+  try { data.coding = window.LGCoding ? await Promise.race([LGCoding.fetchSummary(), new Promise((r) => setTimeout(() => r(LGCoding.last || null), 5000))]) : null; } catch (e) { data.coding = null; }
   try {
     const { doc, nonLatin } = ReportPDF.generate(data);
     // v76: Generate -> OPEN (new tab + viewer on this page) -> Save only when the interviewer clicks it. Nothing is downloaded automatically.
@@ -1751,6 +1808,7 @@ async function finishInner() {
       const json = { candidate: data.candidate, email: data.email, role: data.role, level: lvKey, levelEval, identity: { enabled: identity.enabled, status: identity.status, reason: identity.reason, idType: identity.idType, said: identity.said, startClock: identity.startClock, idClock: identity.idClock, idCardShaped: !!identity.idSnap?.cardLike }, started: data.started, generated: data.generated, duration: data.duration,
         finalStatus: data.finalStatus, reasons: data.finalReasons, monitoringQuality: data.monitoringQuality, challenge: chalRuns, voice: vg ? { clusters: vg.clusters, windows: vg.log.slice(-300), secondVoiceAlerts: counts.second_voice || 0, typingBursts: typingBursts.length } : null, trackingQuality: data.trackQ, flagCounts: counts, timeline: data.timeline, fusion: fusionSegs, insights: ins, screenChanges: scr.changes, durationSec: dur, evidence: evidence.map(({ img, w, h, ...e }) => e),
         perQuestion: items.map((i, k) => ({ label: i.label, question: i.question, answer: i.answer, score: rows[k]?.score?.total ?? null, category: rows[k]?.score?.category || Analysis.categorize(i.question, i.answer), skills: rows[k] ? { relevance: rows[k].score.relevance, accuracy: rows[k].score.accuracy, technical: rows[k].score.technical, completeness: rows[k].score.completeness, communication: rows[k].score.communication } : null, gaze: gazeRows.find((g) => g.question === i.seq) ? (({ a, ...g }) => ({ ...g, risk: a.risk, riskPoints: a.points, observation: a.obs }))(gazeRows.find((g) => g.question === i.seq)) : null })),
+        recording: data.recording ? { status: data.recording.status, mode: data.recording.mode, seconds: data.recording.seconds, pauses: data.recording.pauses, missing: data.recording.missing, recording_id: LGRecorder.serverId || null } : null,
         note: "Webcam indicators are not proof of misconduct; interviewer review is required." };
       try { window.AIInterviewHook?.report?.({ pdf: doc.output("blob"), name: base + ".pdf", json }); } catch {} // AI Interview app: save the report to the dashboard
     } catch {}
@@ -1774,6 +1832,39 @@ async function finishInner() {
   $("micStatus").textContent = "Not connected"; $("micStatus").className = "pill";
 }
 $("end").onclick = finish;
+
+// ================= v110: FULL INTERVIEW VIDEO RECORDING (lgRecorder.js) =================
+// Starts with "2. Start", stops with "End & generate report". Records the shared meeting picture + mic + meeting audio.
+function lgRecUi(r) {
+  const st = $("recStatus"), pb = $("recPause"), wh = $("recWhere"); if (!st) return;
+  const map = { off: ["REC off", ""], starting: ["REC starting…", ""], recording: ["⏺ REC " + LGRecorder.fmt(r.seconds), "bad"], paused: ["⏸ REC paused " + LGRecorder.fmt(r.seconds), "warn"], finishing: ["Saving the video…", ""], done: ["Video saved " + LGRecorder.fmt(r.seconds), "good"], error: ["REC failed", "bad"] };
+  const [t, c] = map[r.state] || ["REC", ""];
+  st.textContent = t; st.className = "pill" + (c ? " " + c : "");
+  if (pb) { pb.disabled = !(r.state === "recording" || r.state === "paused"); pb.textContent = r.state === "paused" ? "▶ Resume recording" : "⏸ Pause recording"; }
+  if (wh) wh.textContent = r.error ? r.error : r.mode === "server" ? `Saved to the dashboard every 10 s (${r.uploaded} part(s) uploaded${r._queue.length ? `, ${r._queue.length} waiting` : ""}).` : r.mode === "local" ? "Kept in this tab - click Download video after the report." : "";
+}
+async function lgVideoStart() {
+  if (!window.LGRecorder || !$("recOn")?.checked || !stream?.active) return;
+  const pi = new URLSearchParams(location.search).get("pi");
+  await LGRecorder.start({
+    video: stream.getVideoTracks()[0],
+    audio: [micStream?.getAudioTracks()[0], meetingAudioTrack],
+    candidate: $("cname")?.value || "",
+    interviewId: /^[0-9a-f-]{36}$/i.test(pi || "") ? pi : null,
+    onChange: lgRecUi,
+  });
+  if (LGRecorder.state === "recording") say(($("status").textContent || "") + " Full interview video is being recorded.");
+}
+async function lgVideoStop() {
+  if (!window.LGRecorder || LGRecorder.state === "off" || LGRecorder.state === "done" || LGRecorder.state === "error") return LGRecorder?.result || null;
+  say("Saving the interview video…");
+  try { return await Promise.race([LGRecorder.stop(), new Promise((r) => setTimeout(() => r(null), 45000))]); } catch { return null; }
+}
+$("recPause")?.addEventListener("click", () => { if (!window.LGRecorder) return; if (LGRecorder.state === "paused") LGRecorder.resume(); else LGRecorder.pause(); });
+{ // start the video when the analysis starts (after the mic is ready, so both voices are in the video)
+  const startHandler = $("start").onclick;
+  $("start").onclick = async (e) => { await startHandler(e); if (running) { try { await lgVideoStart(); } catch (err) { console.warn("video", err); } } };
+}
 
 
 window.addEventListener("beforeunload", () => {

@@ -399,6 +399,18 @@ def summary_for_interviewer(row, required: bool) -> dict:
     """Identity block of the candidate report (no photos - those are
     downloaded separately)."""
 
+    # v106: switch OFF in the settings -> no ID section in any report,
+    # even when an older check (or a check from before it was switched
+    # off) is stored for this session
+    if not required:
+        return {
+            "required": False,
+            "status": "missing",
+            "label": STATUS_LABELS["missing"],
+            "reasons": ["ID card verification was switched off for this interview."],
+            "has_photos": False,
+        }
+
     if row is None:
         return {
             "required": required,

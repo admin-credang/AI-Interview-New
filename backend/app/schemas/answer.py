@@ -9,6 +9,7 @@ class AnswerCreate(BaseModel):
     question_id: UUID
     answer_text: str | None = None
     audio_url: str | None = None
+    speech_ms: int | None = None
 
 
 class AnswerResponse(AnswerCreate):

@@ -26,6 +26,7 @@ Interviewer
     GET  /hiring/candidates/{session_id}/identity/{id|selfie}   ID photos
 """
 
+import os
 import re
 from urllib.parse import urlparse
 from datetime import datetime, timezone
@@ -287,6 +288,27 @@ def _get_or_create_review(
         db.flush()
 
     return review
+
+
+def _full_transcript_for_detail(db: Session, session) -> dict | None:
+    try:
+        from app.services import full_transcript
+
+        return full_transcript.summary(db, session.id)
+    except Exception as exc:
+        print(f"[full-transcript] detail skipped: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _coding_for_detail(db: Session, session) -> dict | None:
+    """v112: coding round for the candidate report (never breaks the page)."""
+    try:
+        from app.coding.api import summary_for_report
+
+        return summary_for_report(db, session.id, session.interview_id)
+    except Exception as exc:
+        print(f"[coding] detail skipped: {type(exc).__name__}: {exc}")
+        return None
 
 
 def _session_for_recruiter(
@@ -675,6 +697,18 @@ class MonitoringEventRequest(BaseModel):
         "arm_movement",
         # repeated reading pattern: looked at the SAME spot of the screen again
         "reading_repeat",
+        # v104: screen sharing
+        "screen_share_started",
+        "screen_share_stopped",
+        "screen_share_denied",
+        "screen_not_entire",
+        "extra_monitor",
+        # v119: coding round (CodePad) anti-cheating
+        "coding_copy_question",
+        "coding_paste_blocked",
+        "coding_tab_left",
+        "coding_fullscreen_exit",
+        "coding_auto_submitted",
     ]
     detail: str | None = Field(None, max_length=200)
 
@@ -2266,6 +2300,25 @@ def hiring_analytics(
 # INTERVIEWER: CANDIDATE DETAIL
 # =========================================================
 
+@router.post("/sessions/{session_id}/re-evaluate")
+def re_evaluate_answers(
+    session_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """v111: score again every answer that only got the "AI service did
+    not respond" placeholder, then rebuild the report (runs in background)."""
+    _require_recruiter(current_user)
+    _session_for_recruiter(db, current_user, session_id)
+    from app.services.background_evaluation import schedule_rescore_if_needed
+
+    count = schedule_rescore_if_needed(db, session_id, force=True)
+    return {"scheduled": count, "message": (
+        f"Re-running the AI evaluation for {count} answer(s). Reload the report in a minute."
+        if count else "Every answer already has an AI evaluation."
+    )}
+
+
 @router.get("/candidates/{session_id}")
 def get_candidate_detail(
     session_id: UUID,
@@ -2278,6 +2331,15 @@ def get_candidate_detail(
     session, interview = _session_for_recruiter(
         db, current_user, session_id
     )
+
+    # v111: answers that only got the "AI did not respond" placeholder are
+    # scored again in the background (at most every 10 min per session)
+    try:
+        from app.services.background_evaluation import schedule_rescore_if_needed
+
+        pending_rescore = schedule_rescore_if_needed(db, session.id)
+    except Exception:
+        pending_rescore = 0
 
     candidate = (
         db.query(User)
@@ -2593,6 +2655,9 @@ def get_candidate_detail(
     ] or human_ai["question_flags"]
 
     return {
+        "ai_evaluation_retrying": int(pending_rescore or 0),  # v111
+        "coding": _coding_for_detail(db, session),  # v112
+        "full_transcript": _full_transcript_for_detail(db, session),  # v118
         "identity": identity,
         "human_ai": human_ai,
         "integrity": {
@@ -2677,6 +2742,7 @@ def get_candidate_detail(
             "required": policy["enabled"],
             "face": policy["face"],
             "eye": policy["eye"],
+            "screen": bool(policy.get("screen")),
             "terminated_reason": (
                 review.termination_reason if review else None
             ),
@@ -2692,6 +2758,7 @@ def get_candidate_detail(
                     "question": e.get("question"),
                     "at": e.get("at"),
                     "image": e.get("image"),
+                    "detail": e.get("detail"),
                 }
                 for e in ((getattr(review, "evidence", None) or []) if review else [])
                 if isinstance(e, dict)
@@ -2990,7 +3057,9 @@ def monitoring_event(
 
     events = list(review.proctoring_events or [])
 
-    if len(events) >= 200:
+    # v119: 400 events, and the coding round always has room (it comes last)
+    limit = 450 if body.type.startswith("coding_") else 400
+    if len(events) >= limit:
         db.commit()
         return {"success": True, "stored": False}
 
@@ -3437,6 +3506,149 @@ def save_evidence(
 # the boxes drawn. Needs requirements-object-detection.txt; without it the
 # answer is {"enabled": false} and the interview goes on.
 # =========================================================
+
+# =========================================================
+# CANDIDATE BROWSER -> SCREEN SHARING CHECK (v104)
+# One screenshot of the shared ENTIRE screen every ~12 s. An OpenAI vision
+# model looks for ChatGPT / search / notes / chat apps / ready code /
+# remote tools. Every finding -> "screen_cheating" event; max
+# SCREEN_EVIDENCE_PHOTOS (2) screenshots go to the report as photos.
+# =========================================================
+
+# v119: more screen photos, one per DIFFERENT app / kind (grouped by app in the report)
+SCREEN_EVIDENCE_PHOTOS = int(os.getenv("SCREEN_EVIDENCE_PHOTOS", "6"))
+# photos of the screen taken because the candidate LEFT the coding test tab
+TAB_LEFT_PHOTOS = int(os.getenv("TAB_LEFT_PHOTOS", "6"))
+
+
+class ScreenCheckRequest(BaseModel):
+    image: str = Field(..., min_length=100, max_length=900_000)
+    question: int | None = Field(None, ge=0, le=500)
+    # v119: "tab_left" = taken right after the candidate left the coding test tab
+    reason: str | None = Field(None, max_length=20, pattern="^(tab_left|coding)$")
+
+
+def _screen_check_result(session, body: ScreenCheckRequest, db: Session, analyzer=None) -> dict:
+    from app.services import screen_check
+
+    if not body.image.startswith("data:image/"):
+        raise HTTPException(status_code=422, detail="Image expected")
+
+    configuration = (
+        db.query(InterviewConfiguration)
+        .filter(InterviewConfiguration.interview_id == session.interview_id)
+        .first()
+    )
+    if not _policy(configuration).get("screen"):
+        return {"enabled": False, "reason": "screen check is off for this interview"}
+    tab_left = body.reason == "tab_left"
+    ai_ready = analyzer is not None or screen_check.enabled()
+    if not ai_ready and not tab_left:
+        return {"enabled": False, "reason": "OPENAI_API_KEY is not set on the server"}
+
+    allowed, why = screen_check.allow(f"ai:{session.id}", urgent=tab_left)
+    if not allowed:
+        return {"enabled": True, "checked": False, "reason": why}
+
+    result = {"flagged": False, "category": "none", "app": "", "confidence": 0.0, "reason": ""}
+    if ai_ready:
+        try:
+            result = screen_check.analyze(body.image, analyzer=analyzer)
+        except Exception as exc:  # never break the interview
+            if not tab_left:
+                return {"enabled": True, "checked": False, "reason": f"check failed: {type(exc).__name__}"}
+
+    stored_photo = False
+    if tab_left:
+        # v119: the candidate LEFT the coding test - keep a photo of the screen
+        # every time (what they opened), with the AI verdict when there is one
+        review = _get_or_create_review(db, session.id)
+        events = list(review.proctoring_events or [])
+        evidence = list(review.evidence or [])
+        now = datetime.now(timezone.utc).isoformat()
+        seen = screen_check.label(result) if result.get("flagged") else (
+            "AI check is off" if not ai_ready else "nothing clearly suspicious seen by AI")
+        if result.get("flagged") and result.get("reason"):
+            seen += f" - {result['reason']}"
+        if result.get("flagged") and len(events) < 200:
+            events.append({
+                "type": "screen_cheating",
+                "detail": f"after leaving the coding test: {seen} ({int(result['confidence'] * 100)}%)"[:200],
+                "at": now,
+                "app": result.get("app") or "",
+                "category": result.get("category"),
+            })
+        taken = sum(1 for e in evidence if isinstance(e, dict) and e.get("type") == "tab_left_screen")
+        if taken < TAB_LEFT_PHOTOS and len(evidence) < MAX_EVIDENCE + TAB_LEFT_PHOTOS:
+            image = screen_check.evidence_image(body.image, MAX_EVIDENCE_IMAGE)
+            if image:
+                evidence.append({
+                    "type": "tab_left_screen",
+                    "question": body.question,
+                    "at": now,
+                    "image": image,
+                    "source": "screen",
+                    "category": result.get("category") if result.get("flagged") else "left_test",
+                    "app": result.get("app") or "",
+                    "detail": f"Left the coding test: {seen}"[:200],
+                })
+                stored_photo = True
+        review.proctoring_events = events
+        review.evidence = evidence
+        db.commit()
+        return {"enabled": True, "checked": True, "photo": stored_photo}
+
+    if result["flagged"]:
+        review = _get_or_create_review(db, session.id)
+        events = list(review.proctoring_events or [])
+        evidence = list(review.evidence or [])
+        now = datetime.now(timezone.utc).isoformat()
+        text = screen_check.label(result)
+        if result.get("reason"):
+            text += f" - {result['reason']}"
+        if len(events) < 200:
+            events.append({
+                "type": "screen_cheating",
+                "detail": f"{text} ({int(result['confidence'] * 100)}%)"[:200],
+                "at": now,
+                # v119: app / kind, so the report can group what was used
+                "app": result.get("app") or "",
+                "category": result.get("category"),
+            })
+        if len(evidence) < MAX_EVIDENCE and screen_check.keep_photo(
+            evidence, result, now, SCREEN_EVIDENCE_PHOTOS
+        ):
+            image = screen_check.evidence_image(body.image, MAX_EVIDENCE_IMAGE)
+            if image:
+                evidence.append({
+                    "type": "screen_cheating",
+                    "question": body.question,
+                    "at": now,
+                    "image": image,
+                    "source": "screen",
+                    "category": result["category"],
+                    "app": result.get("app") or "",
+                    "detail": text[:200],
+                })
+                stored_photo = True
+        review.proctoring_events = events
+        review.evidence = evidence
+        db.commit()
+
+    # the candidate's browser only learns that the check ran, not the verdict
+    return {"enabled": True, "checked": True, "photo": stored_photo}
+
+
+@router.post("/sessions/{session_id}/screen-check")
+def screen_check_endpoint(
+    session_id: UUID,
+    body: ScreenCheckRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = _own_session(db, current_user, session_id)
+    return _screen_check_result(session, body, db)
+
 
 class ObjectCheckRequest(BaseModel):
     image: str = Field(..., min_length=100, max_length=400_000)

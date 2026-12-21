@@ -1,8 +1,11 @@
+import json
 from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
+import httpx
 from fastapi import HTTPException
+from openai import OpenAI
 import pytest
 from sqlalchemy.orm import Session
 
@@ -10,11 +13,13 @@ from app.config import Settings
 from app.services import evaluation_service
 from app.api import dialogflow_webhook
 from app.models.answer import Answer
+from app.models.feedback import Feedback
 from app.models.interview_configuration import InterviewConfiguration
 from app.models.question import Question
+from app.models.score import Score
 from app.models.session import InterviewSession
 from app.schemas.answer import AnswerCreate
-from app.services import answer_service, interview_service
+from app.services import answer_service, background_evaluation, interview_service
 from app.services.interruption_service import (
     InterviewGuardDecision,
     build_interview_guard_decision,
@@ -372,6 +377,7 @@ def test_next_question_uses_locked_session_without_requerying_it():
     )
     next_question = SimpleNamespace(
         id=uuid4(),
+        session_id=session_id,
         question_order=2,
         parent_question_id=None,
     )
@@ -397,6 +403,45 @@ def test_next_question_uses_locked_session_without_requerying_it():
 
     assert result is next_question
     assert session.current_question == 2
+
+
+def test_next_question_reuses_prefetched_main_question():
+    session_id = uuid4()
+    session = SimpleNamespace(id=session_id, current_question=1)
+    current_question = SimpleNamespace(
+        id=uuid4(),
+        question_order=1,
+        parent_question_id=None,
+    )
+    next_question = SimpleNamespace(
+        id=uuid4(),
+        session_id=session_id,
+        question_order=2,
+        parent_question_id=None,
+    )
+    queried_questions = 0
+
+    class Database:
+        def query(self, model):
+            nonlocal queried_questions
+            if model is Question:
+                queried_questions += 1
+                return FakeQuery(current_question)
+            if model is Answer:
+                return FakeQuery(object())
+            raise AssertionError(f"Unexpected query: {model}")
+
+    result = interview_service.move_to_next_question(
+        db=cast(Session, Database()),
+        session_id=session_id,
+        interview_session=cast(InterviewSession, session),
+        preloaded_next_question=cast(Question, next_question),
+        next_question_preloaded=True,
+    )
+
+    assert result is next_question
+    assert session.current_question == 2
+    assert queried_questions == 0
 
 
 def test_follow_up_question_keeps_parent_order_and_link():
@@ -705,6 +750,9 @@ def test_non_follow_up_answer_returns_next_question_with_no_follow_up_id(
         def commit(self):
             self.commit_count += 1
 
+        def rollback(self):
+            pass
+
     monkeypatch.setattr(
         answer_service,
         "evaluate_answer",
@@ -787,7 +835,7 @@ def test_guard_and_evaluation_share_one_structured_request(monkeypatch):
     assert calls[0]["max_output_tokens"] == 500
     assert calls[0]["text"]["format"]["type"] == "json_schema"
     assert calls[0]["text"]["format"]["strict"] is True
-    assert calls[0]["timeout"] == 20.0
+    assert calls[0]["timeout"] == 60.0
     assert set(result) == set(evaluation_service.REQUIRED_FIELDS)
     assert calls[0]["text"]["format"]["schema"] == (
         evaluation_service.INTERVIEW_GUARD_EVALUATION_SCHEMA
@@ -812,11 +860,29 @@ def test_evaluation_model_is_configurable_from_environment(monkeypatch):
     )
     assert configured_settings.openai_evaluation_model == "gpt-4.1"
 
+    monkeypatch.delenv("OPENAI_GUARD_MODEL", raising=False)
+    inherited_settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+    )
+    assert (
+        inherited_settings.effective_openai_guard_model
+        == inherited_settings.openai_evaluation_model
+    )
+
+    monkeypatch.setenv("OPENAI_GUARD_MODEL", "gpt-4o-mini")
+    guard_override_settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+    )
+    assert guard_override_settings.effective_openai_guard_model == "gpt-4o-mini"
+    assert guard_override_settings.openai_evaluation_model == "gpt-4.1"
+
 
 def test_guard_failure_fails_closed_without_evaluation(monkeypatch):
     class FailedResponses:
         def create(self, **kwargs):
-            assert kwargs["timeout"] == 20.0
+            assert kwargs["timeout"] == 60.0
             raise TimeoutError("simulated provider timeout")
 
     monkeypatch.setattr(
@@ -834,3 +900,265 @@ def test_guard_failure_fails_closed_without_evaluation(monkeypatch):
     assert isinstance(result, InterviewGuardDecision)
     assert result.category == "UNCLEAR"
     assert result.response
+
+
+def test_foreground_guard_fallback_uses_one_no_retry_attempt(monkeypatch):
+    calls = []
+    client_options = []
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            raise TimeoutError("simulated fallback timeout")
+
+    class FakeClient:
+        responses = FakeResponses()
+
+        def with_options(self, **kwargs):
+            client_options.append(kwargs)
+            return self
+
+    monkeypatch.setattr(evaluation_service, "client", FakeClient())
+    result = evaluation_service.evaluate_answer(
+        question="Explain the difference between X and Y.",
+        answer="X is one approach; Y is another.",
+        difficulty="medium",
+        knowledge_expectation="intermediate",
+        foreground_timeout=17.5,
+    )
+
+    assert isinstance(result, InterviewGuardDecision)
+    assert result.category == "UNCLEAR"
+    assert client_options == [{"max_retries": 0, "timeout": 17.5}]
+    assert len(calls) == 1
+    assert calls[0]["timeout"] == 17.5
+
+
+def test_foreground_guard_fallback_bypasses_app_retry_loop(monkeypatch):
+    calls = []
+
+    def fail_once(**kwargs):
+        calls.append(kwargs)
+        raise TimeoutError("simulated setup failure")
+
+    monkeypatch.setattr(evaluation_service, "_evaluate_answer_once", fail_once)
+    result = evaluation_service.evaluate_answer(
+        question="Explain the difference between X and Y.",
+        answer="X is one approach; Y is another.",
+        difficulty="medium",
+        knowledge_expectation="intermediate",
+        foreground_timeout=17.5,
+    )
+
+    assert isinstance(result, InterviewGuardDecision)
+    assert result.category == "UNCLEAR"
+    assert len(calls) == 1
+    assert calls[0]["request_timeout"] == 17.5
+
+
+def test_background_evaluation_keeps_default_client_retry_policy(monkeypatch):
+    session_id = uuid4()
+    answer = SimpleNamespace(
+        id=uuid4(),
+        session_id=session_id,
+        question_id=uuid4(),
+        answer_text="I would compare the two approaches.",
+        audio_url=None,
+    )
+    question = SimpleNamespace(
+        id=answer.question_id,
+        question="Explain the difference between X and Y.",
+        type="technical",
+        category="technical",
+    )
+    interview_session = SimpleNamespace(
+        id=session_id,
+        interview_id=uuid4(),
+    )
+    configuration = SimpleNamespace(
+        difficulty="medium",
+        knowledge_expectation="intermediate",
+    )
+    values = {
+        Answer: answer,
+        Question: question,
+        InterviewSession: interview_session,
+        InterviewConfiguration: configuration,
+        Feedback: None,
+    }
+
+    class Query:
+        def __init__(self, value):
+            self.value = value
+
+        def filter(self, *_conditions):
+            return self
+
+        def first(self):
+            return self.value
+
+    class FakeDatabase:
+        def query(self, model):
+            if model is Score.id:
+                return Query(None)
+            return Query(values[model])
+
+        def add(self, _value):
+            pass
+
+        def flush(self):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    response_data = {
+        "category": "ANSWER",
+        "response": "",
+        "relevance": 75,
+        "accuracy": 75,
+        "technical_knowledge": 75,
+        "completeness": 75,
+        "communication": 75,
+        "overall_score": 75,
+        "feedback_text": "Clear response.",
+        "follow_up_required": False,
+        "follow_up_question": None,
+    }
+    calls = []
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(output_text=json.dumps(response_data))
+
+    class FakeClient:
+        responses = FakeResponses()
+
+        def with_options(self, **_kwargs):
+            pytest.fail("background evaluation must use the default client")
+
+    db = FakeDatabase()
+    monkeypatch.setattr("app.database.SessionLocal", lambda: db)
+    monkeypatch.setattr(evaluation_service, "client", FakeClient())
+
+    assert background_evaluation.evaluate_and_store(answer.id) is True
+    assert len(calls) == 1
+    assert calls[0]["timeout"] == 60.0
+
+
+def test_real_lazy_openai_wrapper_classifies_answer_and_runs_fallback(
+    monkeypatch,
+):
+    guard_json = {"category": "ANSWER", "response": ""}
+    evaluation_json = {
+        "category": "ANSWER",
+        "response": "",
+        "relevance": 75,
+        "accuracy": 75,
+        "technical_knowledge": 75,
+        "completeness": 75,
+        "communication": 75,
+        "overall_score": 75,
+        "feedback_text": "Clear response.",
+        "follow_up_required": False,
+        "follow_up_question": None,
+    }
+    request_payloads = []
+
+    def mock_openai_network(request):
+        payload = json.loads(request.content)
+        request_payloads.append(payload)
+        schema_name = payload["text"]["format"]["name"]
+        output = (
+            guard_json
+            if schema_name == "interview_guard"
+            else evaluation_json
+        )
+        response_body = {
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1765730000,
+            "status": "completed",
+            "model": "gpt-4.1-mini",
+            "output": [
+                {
+                    "id": "msg_test",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": json.dumps(output),
+                            "annotations": [],
+                        }
+                    ],
+                }
+            ],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 10,
+                "total_tokens": 20,
+            },
+        }
+        return httpx.Response(200, json=response_body)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(mock_openai_network)
+    )
+    real_sdk_client = OpenAI(
+        api_key="unit-test-key",
+        http_client=http_client,
+    )
+    monkeypatch.setattr(
+        evaluation_service._LazyOpenAI,
+        "_inst",
+        real_sdk_client,
+    )
+    monkeypatch.setattr(
+        evaluation_service.settings,
+        "openai_evaluation_model",
+        "gpt-4.1-mini",
+    )
+    monkeypatch.setattr(
+        evaluation_service.settings,
+        "openai_guard_model",
+        "gpt-4o-mini",
+    )
+
+    try:
+        quick_decision = background_evaluation.quick_guard(
+            "How would you handle missing values?",
+            "I would impute using the median.",
+            request_id="lazy-client-test",
+        )
+        assert quick_decision is None
+
+        fallback_result = evaluation_service.evaluate_answer(
+            question="How would you handle missing values?",
+            answer="I would impute using the median.",
+            difficulty="medium",
+            knowledge_expectation="intermediate",
+            request_id="lazy-client-test",
+            foreground_timeout=12.0,
+        )
+        assert isinstance(fallback_result, dict)
+        assert fallback_result["overall_score"] == 75
+        assert [
+            payload["text"]["format"]["name"]
+            for payload in request_payloads
+        ] == [
+            "interview_guard",
+            "interview_guard_evaluation",
+        ]
+        assert request_payloads[0]["model"] == "gpt-4o-mini"
+        assert request_payloads[1]["model"] == "gpt-4.1-mini"
+    finally:
+        http_client.close()

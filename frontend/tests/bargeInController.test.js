@@ -4,6 +4,7 @@ import {
   ARMED_PROMPT_TYPES,
   createBargeInController,
   scheduleAnswerAttemptTimeout,
+  shouldPreserveInterruptedSpeechActivity,
 } from "../src/services/bargeInController.js";
 
 const question = {
@@ -112,6 +113,23 @@ test("trace f: failed transcription returns to an armed recovery prompt", async 
   assert.equal(controller.acceptInterruption(recoveryToken), true);
 });
 
+test("barge-in remains armed and interrupts the next question", async () => {
+  const controller = createBargeInController();
+  const firstToken = await arm(controller, {
+    ...question,
+    questionId: "question-1",
+  });
+  assert.equal(controller.acceptInterruption(firstToken), true);
+  assert.equal(controller.transition("listening", firstToken), true);
+
+  const nextToken = await arm(controller, {
+    ...question,
+    questionId: "question-2",
+  });
+  assert.equal(controller.getState().questionId, "question-2");
+  assert.equal(controller.acceptInterruption(nextToken), true);
+});
+
 test("trace g: a Guard non-answer enters recovery without advancing the question", async () => {
   const controller = createBargeInController();
   const token = await arm(controller);
@@ -214,4 +232,47 @@ test("a stale silence timer does nothing after its answer attempt changes", () =
   timerCallback();
 
   assert.equal(finished, 0);
+});
+
+test("interrupted speech is preserved only for the same question", () => {
+  const interruptedState = {
+    phase: "listening",
+    interrupted: true,
+    questionId: "question-1",
+  };
+
+  assert.equal(
+    shouldPreserveInterruptedSpeechActivity(
+      interruptedState,
+      "question-1",
+    ),
+    true,
+  );
+  assert.equal(
+    shouldPreserveInterruptedSpeechActivity(
+      interruptedState,
+      "question-2",
+    ),
+    false,
+  );
+  assert.equal(
+    shouldPreserveInterruptedSpeechActivity(
+      { ...interruptedState, interrupted: false },
+      "question-1",
+    ),
+    false,
+  );
+});
+
+test("barge-in remains active during a natural next-question transition", async () => {
+  const controller = createBargeInController();
+  const token = await arm(controller, {
+    sessionId: "session-1",
+    questionId: "question-transition",
+    promptType: "main-question",
+  });
+
+  assert.equal(controller.acceptInterruption(token), true);
+  assert.equal(controller.getState().interrupted, true);
+  assert.equal(controller.getState().questionId, "question-transition");
 });

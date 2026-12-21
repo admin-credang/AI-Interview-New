@@ -4,12 +4,114 @@ function createAbortError() {
   return error;
 }
 
+export function fadeInAudioElement(
+  audio,
+  durationMs,
+  {
+    targetVolume = 1,
+    now = () => performance.now(),
+    requestFrame = (callback) => requestAnimationFrame(callback),
+    cancelFrame = (frame) => cancelAnimationFrame(frame),
+  } = {},
+) {
+  const duration = Math.max(0, Number(durationMs) || 0);
+  const target = Math.min(1, Math.max(0, Number(targetVolume) || 0));
+  if (!audio || duration === 0) {
+    if (audio) {
+      audio.volume = target;
+    }
+    return () => {};
+  }
+
+  audio.volume = 0;
+  const startedAt = now();
+  let frame = null;
+  let finished = false;
+  const step = () => {
+    if (finished) {
+      return;
+    }
+    const progress = Math.min(1, (now() - startedAt) / duration);
+    audio.volume = target * progress;
+    if (progress >= 1) {
+      finished = true;
+      frame = null;
+      return;
+    }
+    frame = requestFrame(step);
+  };
+  frame = requestFrame(step);
+
+  return () => {
+    if (frame !== null) {
+      cancelFrame(frame);
+      frame = null;
+    }
+    finished = true;
+  };
+}
+
+export function fadeOutAudioElement(
+  audio,
+  durationMs,
+  {
+    now = () => performance.now(),
+    requestFrame = (callback) => requestAnimationFrame(callback),
+    cancelFrame = (frame) => cancelAnimationFrame(frame),
+    onComplete = () => {},
+  } = {},
+) {
+  const duration = Math.max(0, Number(durationMs) || 0);
+  if (!audio || duration === 0 || audio.paused) {
+    audio?.pause();
+    onComplete();
+    return () => {};
+  }
+
+  const initialVolume = audio.volume;
+  const startedAt = now();
+  let frame = null;
+  let finished = false;
+  const finish = () => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    audio.volume = 0;
+    audio.pause();
+    onComplete();
+  };
+  const step = () => {
+    if (audio.paused) {
+      finish();
+      return;
+    }
+    const progress = Math.min(1, (now() - startedAt) / duration);
+    audio.volume = initialVolume * (1 - progress);
+    if (progress >= 1) {
+      finish();
+      return;
+    }
+    frame = requestFrame(step);
+  };
+  frame = requestFrame(step);
+
+  return () => {
+    if (frame !== null) {
+      cancelFrame(frame);
+      frame = null;
+    }
+  };
+}
+
 export async function playPcmStream(
   response,
   {
     signal,
     isCurrent = () => true,
     onPlaybackStart = () => {},
+    fadeOutRef = null,
+    fadeInMs = 0,
     AudioContextConstructor =
       typeof window !== "undefined"
         ? window.AudioContext || window.webkitAudioContext
@@ -32,10 +134,31 @@ export async function playPcmStream(
   const reader = response.body.getReader();
   const audioContext = new AudioContextConstructor();
   const sources = new Set();
+  const gainNode = audioContext.createGain();
+  gainNode.connect(audioContext.destination);
+  if (fadeInMs > 0) {
+    const fadeStart = audioContext.currentTime;
+    gainNode.gain.setValueAtTime(0, fadeStart);
+    gainNode.gain.linearRampToValueAtTime(
+      1,
+      fadeStart + Math.max(0, Number(fadeInMs)) / 1000,
+    );
+  }
   const playbackPromises = [];
   let nextStartTime = 0;
   let playbackStarted = false;
   let cancelled = false;
+  let requestedFadeMs = 0;
+  let fadeCompletion = null;
+  const requestFadeOut = (durationMs) => {
+    requestedFadeMs = Math.max(
+      requestedFadeMs,
+      Math.max(0, Number(durationMs) || 0),
+    );
+  };
+  if (fadeOutRef) {
+    fadeOutRef.current = requestFadeOut;
+  }
 
   const stopSources = () => {
     for (const source of sources) {
@@ -49,10 +172,31 @@ export async function playPcmStream(
   };
 
   const cancel = () => {
+    if (cancelled) {
+      return;
+    }
     cancelled = true;
     void reader.cancel().catch(() => {});
-    stopSources();
-    if (audioContext.state !== "closed") {
+    if (requestedFadeMs > 0 && sources.size) {
+      const startAt = audioContext.currentTime;
+      const endAt = startAt + requestedFadeMs / 1000;
+      gainNode.gain.cancelScheduledValues(startAt);
+      gainNode.gain.setValueAtTime(gainNode.gain.value, startAt);
+      gainNode.gain.linearRampToValueAtTime(0, endAt);
+      for (const source of sources) {
+        try {
+          source.stop(endAt);
+        } catch {
+          // A source can finish between cancellation and the fade request.
+        }
+      }
+      fadeCompletion = new Promise((resolve) =>
+        setTimeout(resolve, requestedFadeMs),
+      );
+    } else {
+      stopSources();
+    }
+    if (!fadeCompletion && audioContext.state !== "closed") {
       void audioContext.close().catch(() => {});
     }
   };
@@ -112,7 +256,7 @@ export async function playPcmStream(
       audioBuffer.copyToChannel(samples, 0);
       const source = audioContext.createBufferSource();
       source.buffer = audioBuffer;
-      source.connect(audioContext.destination);
+      source.connect(gainNode);
 
       let finishSource;
       const playbackPromise = new Promise((resolve) => {
@@ -145,8 +289,14 @@ export async function playPcmStream(
     checkCurrent();
   } finally {
     signal?.removeEventListener("abort", cancel);
+    if (fadeCompletion) {
+      await fadeCompletion;
+    }
     if (audioContext.state !== "closed") {
       await audioContext.close();
+    }
+    if (fadeOutRef?.current === requestFadeOut) {
+      fadeOutRef.current = null;
     }
     try {
       reader.releaseLock();

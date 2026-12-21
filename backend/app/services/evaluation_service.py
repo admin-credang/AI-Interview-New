@@ -45,6 +45,27 @@ class _LazyOpenAI:
 client = _LazyOpenAI()
 
 
+def log_openai_call_usage(
+    *,
+    request_id: str,
+    call_name: str,
+    model: str,
+    started_at: float,
+    response: Any,
+) -> None:
+    usage = getattr(response, "usage", None)
+    logger.info(
+        "[BARGEIN] openai call request_id=%s call=%s model=%s "
+        "input_tokens=%s output_tokens=%s elapsed_ms=%d",
+        request_id,
+        call_name,
+        model,
+        getattr(usage, "input_tokens", None),
+        getattr(usage, "output_tokens", None),
+        round((time.perf_counter() - started_at) * 1000),
+    )
+
+
 # =========================================================
 # CONSTANTS
 # =========================================================
@@ -244,28 +265,37 @@ def is_skip_answer(
         - move to the next main question
     """
 
-    normalized = normalize_answer_for_skip_check(
-        answer
-    )
+    normalized = normalize_answer_for_skip_check(answer)
+    normalized = normalized.replace("\u2019", "'")
+    normalized = re.sub(r"[.!?,;:]+", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
 
     if not normalized:
         return False
+    words = normalized.split()
+    if len(words) > 15:
+        return False
 
-    if normalized in SKIP_ANSWER_PHRASES:
-        return True
-
-    # Short answers that are only "I don't know"-style
-    # ("sorry I don't know sir", "no idea about this", "pass").
-    # Long real answers that merely contain these words are NOT
-    # treated as a skip.
-    normalized = normalized.replace("\u2019", "'")
-
-    if len(normalized.split()) <= 8:
-        return any(
-            phrase in normalized
-            for phrase in SKIP_CONTAINS_PHRASES
+    skip_phrases = (
+        r"\bi\s+do(?:n't| not)\s+know\b",
+        r"\bi\s+don't\s+know\s+(?:this\s+|the\s+)?answer\b",
+        r"\b(?:i\s+have\s+)?no\s+idea\b",
+        r"\b(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?skip\b",
+        r"\b(?:let's|lets)\s+skip\b",
+        r"\bs(?:kip)(?:\s+(?:this|that))?(?:\s+question)?\b",
+        r"\bnext\s+question\b",
+        r"\bpass\b",
+        r"\b(?:i\s+)?(?:can't|cant|cannot)\s+answer\b",
+    )
+    if any(re.search(pattern, normalized) for pattern in skip_phrases):
+        substantive_markers = (
+            r"\b(?:because|therefore|for example|such as|first|second|"
+            r"however|but|however|would use|use caching|algorithm|"
+            r"implementation|number|solution)\b"
         )
-
+        if re.search(substantive_markers, normalized):
+            return False
+        return True
     return False
 
 
@@ -717,6 +747,7 @@ def _evaluate_answer_once(
     category: str | None = None,
     request_id: str | None = None,
     question_id: str | None = None,
+    request_timeout: float | None = None,
 ) -> dict[str, Any] | InterviewGuardDecision:
 
     # =====================================================
@@ -1067,7 +1098,15 @@ unless category is ANSWER:
     request_id = request_id or "untracked"
     started_at = time.perf_counter()
     try:
-        response = client.responses.create(
+        evaluation_client = (
+            client.with_options(
+                max_retries=0,
+                timeout=request_timeout,
+            )
+            if request_timeout is not None
+            else client
+        )
+        response = evaluation_client.responses.create(
             model=settings.openai_evaluation_model,
             input=prompt,
             max_output_tokens=500,
@@ -1079,7 +1118,14 @@ unless category is ANSWER:
                     "schema": INTERVIEW_GUARD_EVALUATION_SCHEMA,
                 }
             },
-            timeout=20.0,
+            timeout=60.0 if request_timeout is None else request_timeout,
+        )
+        log_openai_call_usage(
+            request_id=request_id,
+            call_name="guard_evaluation",
+            model=settings.openai_evaluation_model,
+            started_at=started_at,
+            response=response,
         )
 
         output = normalize_text(
@@ -1375,11 +1421,19 @@ Return ONLY the follow-up question text. No quotes, no JSON.
 
     for attempt in range(2):
 
+        started_at = time.perf_counter()
         try:
 
             response = client.responses.create(
                 model="gpt-4.1",
                 input=prompt,
+            )
+            log_openai_call_usage(
+                request_id=request_id or "untracked",
+                call_name=f"follow_up_generation_attempt_{attempt + 1}",
+                model="gpt-4.1",
+                started_at=started_at,
+                response=response,
             )
 
             candidate = normalize_text(
@@ -1470,6 +1524,7 @@ def evaluate_answer(
     category: str | None = None,
     request_id: str | None = None,
     question_id: str | None = None,
+    foreground_timeout: float | None = None,
 ) -> dict[str, Any] | InterviewGuardDecision:
     # empty question / answer is a caller mistake: keep raising
     if not normalize_text(question):
@@ -1477,7 +1532,52 @@ def evaluate_answer(
     if not normalize_text(answer):
         raise ValueError("Candidate answer cannot be empty.")
 
-    import time
+    if foreground_timeout is not None:
+        if foreground_timeout <= 0:
+            logger.warning(
+                "[BARGEIN] guard fallback request_id=%s elapsed_ms=0 "
+                "outcome=UNCLEAR reason=budget_exhausted",
+                request_id,
+            )
+            return build_interview_guard_decision(
+                "UNCLEAR",
+                UNCLEAR_GUARD_RESPONSE,
+            )
+        fallback_started = time.perf_counter()
+        try:
+            result = _evaluate_answer_once(
+                question=question,
+                answer=answer,
+                difficulty=difficulty,
+                knowledge_expectation=knowledge_expectation,
+                question_type=question_type,
+                category=category,
+                request_id=request_id,
+                question_id=question_id,
+                request_timeout=foreground_timeout,
+            )
+            logger.info(
+                "[BARGEIN] guard fallback request_id=%s elapsed_ms=%d "
+                "outcome=%s",
+                request_id,
+                round((time.perf_counter() - fallback_started) * 1000),
+                result.category
+                if isinstance(result, InterviewGuardDecision)
+                else "ANSWER",
+            )
+            return result
+        except Exception as exc:  # noqa: BLE001 - fallback must fail closed
+            logger.warning(
+                "[BARGEIN] guard fallback request_id=%s elapsed_ms=%d "
+                "error=%s outcome=UNCLEAR",
+                request_id,
+                round((time.perf_counter() - fallback_started) * 1000),
+                f"{type(exc).__name__}: {exc}",
+            )
+            return build_interview_guard_decision(
+                "UNCLEAR",
+                UNCLEAR_GUARD_RESPONSE,
+            )
 
     last_error: Exception | None = None
     for attempt in range(max(1, EVALUATION_ATTEMPTS)):

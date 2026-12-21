@@ -42,6 +42,21 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 
+def _log_slow_db_phase(
+    request_id: str,
+    phase: str,
+    started_at: float,
+) -> None:
+    elapsed_ms = round((perf_counter() - started_at) * 1000)
+    if elapsed_ms >= 100:
+        logger.info(
+            "[BARGEIN] db request_id=%s phase=%s elapsed_ms=%d",
+            request_id,
+            phase,
+            elapsed_ms,
+        )
+
+
 # =========================================================
 # CONFIG
 # =========================================================
@@ -1572,6 +1587,8 @@ def process_candidate_answer(
     current_question: Question,
     candidate_answer: str,
     request_id: str | None = None,
+    transcript_source: str = "live_transcript",
+    speech_ms: int | None = None,
 ):
 
     request_id = answer_request_id(request_id)
@@ -1615,6 +1632,7 @@ def process_candidate_answer(
         question_id=current_question.id,
 
         answer_text=candidate_answer,
+        speech_ms=speech_ms,
     )
 
     # =====================================================
@@ -1627,6 +1645,7 @@ def process_candidate_answer(
             db=db,
             answer_data=answer_payload,
             request_id=request_id,
+            transcript_source=transcript_source,
         )
     except HTTPException as exc:
         existing_answer = None
@@ -1660,10 +1679,16 @@ def process_candidate_answer(
     )
 
     if isinstance(result, InterviewGuardDecision):
+        response_build_started = perf_counter()
         response = build_current_question_response(
             db=db,
             interview_session=interview_session,
             question=current_question,
+        )
+        _log_slow_db_phase(
+            request_id,
+            "guard_current_question_response",
+            response_build_started,
         )
         response["sessionInfo"]["parameters"]["interview_guard"] = {
             "category": result.category,
@@ -1680,7 +1705,8 @@ def process_candidate_answer(
     # BUILD NEXT RESPONSE
     # =====================================================
 
-    return format_answer_result(
+    response_build_started = perf_counter()
+    response = format_answer_result(
         db=db,
 
         interview_session=interview_session,
@@ -1689,6 +1715,12 @@ def process_candidate_answer(
 
         result=result,
     )
+    _log_slow_db_phase(
+        request_id,
+        "answer_response_build",
+        response_build_started,
+    )
+    return response
 
 
 # =========================================================
@@ -2021,9 +2053,21 @@ def format_answer_result(
         is not None
     )
     prepared_next_question = result_data.get("next_question")
+    candidate_skipped = bool(result_data.get("candidate_skipped", False))
+
+    def add_candidate_skipped(response):
+        if (
+            isinstance(response, dict)
+            and isinstance(response.get("sessionInfo"), dict)
+            and isinstance(response["sessionInfo"].get("parameters"), dict)
+        ):
+            response["sessionInfo"]["parameters"]["candidate_skipped"] = candidate_skipped
+        return response
 
     if result_data.get("next_action") == "complete":
-        return build_completion_response(interview_session)
+        return add_candidate_skipped(
+            build_completion_response(interview_session)
+        )
 
     # =====================================================
     # FOLLOW-UP ANSWER
@@ -2033,10 +2077,12 @@ def format_answer_result(
 
     if is_follow_up:
         if prepared_next_question is not None:
-            return build_prepared_main_question_response(
-                db=db,
-                interview_session=interview_session,
-                question_data=prepared_next_question,
+            return add_candidate_skipped(
+                build_prepared_main_question_response(
+                    db=db,
+                    interview_session=interview_session,
+                    question_data=prepared_next_question,
+                )
             )
 
         next_question = get_next_main_question(
@@ -2047,12 +2093,12 @@ def format_answer_result(
             current_question=current_question,
         )
 
-        return build_next_question_response(
-            db=db,
-
-            interview_session=interview_session,
-
-            next_question=next_question,
+        return add_candidate_skipped(
+            build_next_question_response(
+                db=db,
+                interview_session=interview_session,
+                next_question=next_question,
+            )
         )
 
     # =====================================================
@@ -2092,14 +2138,13 @@ def format_answer_result(
             db.commit()
             db.refresh(follow_up_question)
 
-        return build_follow_up_confirmation_response(
-            db=db,
-
-            interview_session=interview_session,
-
-            main_question=current_question,
-
-            follow_up_question=follow_up_question,
+        return add_candidate_skipped(
+            build_follow_up_confirmation_response(
+                db=db,
+                interview_session=interview_session,
+                main_question=current_question,
+                follow_up_question=follow_up_question,
+            )
         )
 
     # =====================================================
@@ -2109,10 +2154,12 @@ def format_answer_result(
     # =====================================================
 
     if prepared_next_question is not None:
-        return build_prepared_main_question_response(
-            db=db,
-            interview_session=interview_session,
-            question_data=prepared_next_question,
+        return add_candidate_skipped(
+            build_prepared_main_question_response(
+                db=db,
+                interview_session=interview_session,
+                question_data=prepared_next_question,
+            )
         )
 
     next_question = get_next_main_question(
@@ -2123,12 +2170,12 @@ def format_answer_result(
         current_question=current_question,
     )
 
-    return build_next_question_response(
-        db=db,
-
-        interview_session=interview_session,
-
-        next_question=next_question,
+    return add_candidate_skipped(
+        build_next_question_response(
+            db=db,
+            interview_session=interview_session,
+            next_question=next_question,
+        )
     )
 
 
@@ -2818,6 +2865,11 @@ def dialogflow_chat(
             perf_counter() - session_lookup_started,
             owned_session is not None,
         )
+        _log_slow_db_phase(
+            request_id,
+            "chat_session_lookup",
+            session_lookup_started,
+        )
         if owned_session is None:
             raise HTTPException(
                 status_code=404,
@@ -2979,6 +3031,11 @@ def dialogflow_chat(
             request_id,
             perf_counter() - question_lookup_started,
             current_question is not None,
+        )
+        _log_slow_db_phase(
+            request_id,
+            "chat_question_lookup",
+            question_lookup_started,
         )
 
         # This legacy action is disconnected from the live barge-in path, which uses the Unified Guard.
@@ -3185,12 +3242,22 @@ def dialogflow_chat(
 
             candidate_answer=candidate_answer,
             request_id=request_id,
+            transcript_source=str(
+                request_parameters.get("transcript_source")
+                or "live_transcript"
+            ),
+            speech_ms=request_parameters.get("speech_ms"),
         )
         logger.info(
             "Dialogflow chat answer request completed request_id=%s "
             "total_seconds=%.3f",
             request_id,
             perf_counter() - request_started,
+        )
+        logger.info(
+            "[BARGEIN] server turn total request_id=%s total_ms=%d",
+            request_id,
+            round((perf_counter() - request_started) * 1000),
         )
         return result
 

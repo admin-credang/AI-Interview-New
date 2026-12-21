@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 
 from app.services.interview_policy import (
+    candidate_can_access,
     invitation_by_code,
     is_recruiter,
     owns_interview,
@@ -24,6 +25,32 @@ class InterviewPolicyTests(unittest.TestCase):
         self.assertTrue(owns_interview(owner, interview))
         self.assertFalse(owns_interview(other_interviewer, interview))
         self.assertTrue(owns_interview(admin, interview))
+
+    def test_invited_candidate_access_does_not_query_for_existing_session(self):
+        user = SimpleNamespace(
+            id="candidate-id",
+            email="candidate@example.com",
+        )
+        configuration = SimpleNamespace(
+            extra_config={
+                "invitations": {
+                    "candidate@example.com": {"role": "Engineer"},
+                }
+            }
+        )
+
+        class Database:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("Invited candidates need no session lookup")
+
+        self.assertTrue(
+            candidate_can_access(
+                Database(),
+                "interview-id",
+                user,
+                configuration,
+            )
+        )
 
     def test_invitation_lookup_finds_current_and_archived_attempts(self):
         configuration = SimpleNamespace(

@@ -20,6 +20,9 @@ class _Query:
     def filter(self, *args, **kwargs):
         return self
 
+    def outerjoin(self, *args, **kwargs):
+        return self
+
     def first(self):
         return self._result
 
@@ -29,10 +32,13 @@ class _FakeDb:
         self._interview = interview
         self._configuration = configuration
 
-    def query(self, model):
-        if model is interview_speech.Interview:
-            return _Query(self._interview)
-        return _Query(self._configuration)
+    def query(self, *models):
+        if models == (
+            interview_speech.Interview,
+            interview_speech.InterviewConfiguration,
+        ):
+            return _Query((self._interview, self._configuration))
+        raise AssertionError(f"Unexpected query: {models}")
 
 
 def _client(user):
@@ -77,6 +83,25 @@ class InterviewSpeechWithoutCredentials(unittest.TestCase):
             res = client.post(f"/interviews/{interview_id}/speech", json={"text": "Hello"})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.content, b"mp3")
+
+    def test_sync_tts_request_applies_explicit_speed_and_pitch(self):
+        fake = mock.Mock()
+        fake.synthesize_speech.return_value = SimpleNamespace(audio_content=b"mp3")
+        with mock.patch.dict(os.environ, {"GOOGLE_SERVICE_ACCOUNT_JSON": "{}"}), \
+             mock.patch.object(interview_speech, "get_google_tts_client", return_value=fake):
+            client, interview_id = _client(self.user)
+            res = client.post(
+                f"/interviews/{interview_id}/speech",
+                json={
+                    "text": "Hello",
+                    "speaking_rate": 1.25,
+                    "pitch": 2.5,
+                },
+            )
+        self.assertEqual(res.status_code, 200)
+        audio_config = fake.synthesize_speech.call_args.kwargs["audio_config"]
+        self.assertEqual(audio_config.speaking_rate, 1.25)
+        self.assertEqual(audio_config.pitch, 2.5)
 
     def test_streaming_endpoint_returns_chirp_pcm(self):
         fake = mock.Mock()

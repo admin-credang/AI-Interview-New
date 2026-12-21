@@ -1,9 +1,12 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as _PoolTimeout
 from app.api.interview_speech import router as interview_speech_router
 from app.api.interview_transcription import router as interview_transcription_router
 from app.database import engine
@@ -103,7 +106,7 @@ def initialize_database_compatibility():
     except Exception as exc:
         print(f"liveness setup skipped: {exc}")
 
-    for column in ("evidence", "voice_answers", "ai_text_check"):
+    for column in ("evidence", "voice_answers", "ai_text_check", "hr_control"):
         try:
             with engine.begin() as connection:
                 connection.execute(
@@ -114,6 +117,38 @@ def initialize_database_compatibility():
                 )
         except Exception as exc:
             print(f"{column} setup skipped: {exc}")
+
+    # v107: full interview video recording (new table)
+    try:
+        from app.models.interview_recording import InterviewRecording
+
+        InterviewRecording.__table__.create(bind=engine, checkfirst=True)
+    except Exception as exc:
+        print(f"InterviewRecording table setup skipped: {exc}")
+
+    # v118: full answers from the interview video (new table)
+    try:
+        from app.services.full_transcript import TABLES as TRANSCRIPT_TABLES
+
+        for table in TRANSCRIPT_TABLES:
+            table.create(bind=engine, checkfirst=True)
+    except Exception as exc:
+        print(f"Full transcript table setup skipped: {exc}")
+
+    # v112: coding assessment (new tables)
+    try:
+        from app.coding.models import TABLES as CODING_TABLES
+
+        for table in CODING_TABLES:
+            table.create(bind=engine, checkfirst=True)
+        if engine.dialect.name == "postgresql":
+            from app.coding.models import ALTERS as CODING_ALTERS
+
+            with engine.begin() as connection:
+                for statement in CODING_ALTERS:
+                    connection.execute(text(statement))
+    except Exception as exc:
+        print(f"Coding tables setup skipped: {exc}")
 
     # ID card verification (new table, nothing existing is altered)
     try:
@@ -181,9 +216,41 @@ def initialize_database_compatibility():
 # APPLICATION LIFESPAN
 # =========================================================
 
+def wait_for_database(tries: int = 5, pause_s: float = 2.0) -> bool:
+    """Allow the local server to start when the database is temporarily unavailable."""
+    import time as _time
+
+    for attempt in range(1, tries + 1):
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"Database not reachable yet (try {attempt}/{tries}): "
+                f"{str(exc).splitlines()[0]}"
+            )
+            engine.dispose()
+            if attempt < tries:
+                _time.sleep(pause_s)
+    print(
+        "Database still not reachable - the server starts anyway "
+        "and reconnects on the first request."
+    )
+    return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    initialize_database_compatibility()
+    if wait_for_database():
+        initialize_database_compatibility()
+    # v117: a wrong OPENAI_EVALUATION_MODEL made every answer check fail (NotFoundError)
+    try:
+        from app.services.model_check import check_models_in_background
+
+        check_models_in_background()
+    except Exception as exc:  # noqa: BLE001
+        print(f"OpenAI model check skipped: {exc}")
     yield
 
 
@@ -239,12 +306,24 @@ allowed_origins = list(dict.fromkeys(allowed_origins))
 
 print("CORS allowed origins:", allowed_origins)
 
+# v108: say where interview videos go, so a missing video is easy to explain
+try:
+    from app.services.recording_storage import get_storage as _rec_storage
+
+    _st = _rec_storage()
+    print("Interview video recording storage:",
+          f"Supabase bucket '{_st.bucket}'" if _st.name == "supabase" else f"local folder {_st.root}")
+except Exception as _exc:  # noqa: BLE001
+    print(f"Interview video recording storage not ready: {_exc}")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # v112: the CodePad reads Retry-After ("wait a moment") and downloads read the file name
+    expose_headers=["Retry-After", "Content-Disposition"],
 )
 
 
@@ -252,6 +331,79 @@ app.add_middleware(
 # API PREFIX MIDDLEWARE
 # Supports /api/health and /api/auth/login
 # =========================================================
+
+# =========================================================
+# v96: DATABASE CONNECTION DROPPED
+# "server closed the connection unexpectedly" -> the broken connection
+# is thrown away by the pool and the browser gets a clean 503 (with
+# CORS headers) that it retries once automatically, instead of a crash.
+# =========================================================
+
+import time as _time
+
+_DB_RESET = {"at": 0.0, "logged": 0.0, "busy_logged": 0.0}
+
+
+@app.exception_handler(_PoolTimeout)
+async def database_pool_full(request: Request, exc: _PoolTimeout):
+    """v114: every database connection of the app is in use - ask the browser to retry."""
+    now = _time.monotonic()
+    if now - _DB_RESET["busy_logged"] > 10:
+        _DB_RESET["busy_logged"] = now
+        print(f"DATABASE BUSY ({request.method} {request.url.path}): all pool connections are in use. "
+              "Use the Supabase transaction pooler (port 6543) or raise DB_POOL_SIZE.")
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The server is busy. Please try again.", "code": "db_busy"},
+        headers={"Retry-After": "2"},
+    )
+
+
+@app.exception_handler(OperationalError)
+async def database_connection_lost(request: Request, exc: OperationalError):
+    from app.database import engine as _engine, is_db_disconnect
+
+    if not is_db_disconnect(exc):
+        raise exc
+    # v114: reset the pool at most once every 20 s. Disposing it on EVERY
+    # error also killed the connections other requests were using, so one
+    # dropped connection turned into a storm of 503s (answers not saved).
+    # pool_pre_ping already throws away a single broken connection.
+    now = _time.monotonic()
+    if now - _DB_RESET["at"] > 20:
+        _DB_RESET["at"] = now
+        try:
+            _engine.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+    reason = " ".join(str(getattr(exc, "orig", exc) or exc).split())[:220]
+    if now - _DB_RESET["logged"] > 10:
+        _DB_RESET["logged"] = now
+        print(f"DATABASE ERROR reason: {reason}")
+    text = str(getattr(exc, "orig", exc) or exc).lower()
+    offline = any(s in text for s in (
+        "could not translate host name", "name or service not known",
+        "temporary failure in name resolution", "no such host is known",
+        "nodename nor servname", "network is unreachable", "no route to host",
+    ))
+    if offline:
+        # v107: one clear line instead of a long traceback
+        print(f"DATABASE UNREACHABLE ({request.method} {request.url.path}): the database host "
+              "cannot be found - check this computer's internet / DNS connection.")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Cannot reach the database server. Check the internet connection and try again.",
+                "code": "db_offline",
+            },
+            headers={"Retry-After": "5"},
+        )
+    print(f"Database connection was reset ({request.method} {request.url.path}) - the request can be retried.")
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database connection was reset. Please try again.", "code": "db_reconnect"},
+        headers={"Retry-After": "1"},
+    )
 
 @app.middleware("http")
 async def strip_api_prefix(request, call_next):
@@ -321,6 +473,14 @@ app.include_router(interview_monitoring_router)
 
 app.include_router(hiring_router)
 app.include_router(candidate_resume_router)
+
+# v107: full interview video recording + HR live controls
+from app.api.interview_recording import router as interview_recording_router
+app.include_router(interview_recording_router)
+
+# v112: coding assessment (CodePad + OnlineCompiler.io)
+from app.coding.api import router as coding_router
+app.include_router(coding_router)
 
 # Live Interview Guard (separate feature: app/live_guard/)
 from app.live_guard import register_live_guard

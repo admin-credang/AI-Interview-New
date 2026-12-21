@@ -21,7 +21,7 @@ INTERVIEW_GUARD_CATEGORIES = frozenset(
 )
 
 UNCLEAR_GUARD_RESPONSE = (
-    "I couldn't classify that safely. Please repeat or clarify your response."
+    "Sorry, I didn't catch that clearly. Could you say it again or clarify what you mean?"
 )
 
 
@@ -44,15 +44,11 @@ def build_interview_guard_decision(
 
     if normalized_category == "TECHNICAL_QUERY":
         safe_response = (
-            "I can clarify the wording of the question, but I can't provide "
-            "technical explanations or answers during the interview. Please "
-            "share your own understanding."
+            "I can clarify the question, but I can't answer it for you. "
+            "Please share your own understanding."
         )
     elif normalized_category == "UNRELATED":
-        safe_response = (
-            "Let's stay focused on the interview. Please respond to the "
-            "current question."
-        )
+        safe_response = "Let's return to the interview question. What would you like to share?"
     elif normalized_category == "REPEAT_REQUEST":
         safe_response = ""
     elif normalized_category == "UNCLEAR":
@@ -218,10 +214,7 @@ def classify_interruption(
     if not utterance or not question:
         return {
             "intent": "unclear",
-            "response": (
-                "I didn't catch that clearly. Please repeat what you need, "
-                "and I'll return to the interview question."
-            ),
+            "response": "Sorry, I didn't catch that. Could you repeat what you need?",
         }
 
     response = client.responses.create(

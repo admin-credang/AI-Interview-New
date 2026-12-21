@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, LargeBinary, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, LargeBinary, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -65,4 +65,46 @@ class LiveGuardGoogleAccount(Base):
     connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
-TABLES = (LiveGuardInterview.__table__, LiveGuardGoogleAccount.__table__)
+class LiveGuardRecording(Base):
+    """v110: full video of a live interview watched by the Live Guard tool
+    (the shared meeting picture + the interviewer's mic + the meeting audio).
+
+    The video is NOT in the database: it is stored as numbered 10-second
+    chunks in private storage (Supabase Storage or the server's recordings
+    folder), exactly like the AI interview recordings."""
+
+    __tablename__ = "live_guard_recordings"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
+        server_default=func.gen_random_uuid(),
+    )
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    interview_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("live_guard_interviews.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    candidate_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    segment: Mapped[str] = mapped_column(String(40), nullable=False, default="lg")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="recording")
+    storage: Mapped[str] = mapped_column(String(20), nullable=False, default="local")
+    mime: Mapped[str] = mapped_column(String(80), nullable=False, default="video/webm")
+    audio: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    chunks: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    last_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    timeline: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def session_id(self) -> str:
+        """Storage folder name (the recording helpers expect a session id)."""
+        return "lg" + self.id.hex
+
+
+TABLES = (LiveGuardInterview.__table__, LiveGuardGoogleAccount.__table__, LiveGuardRecording.__table__)

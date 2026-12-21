@@ -52,16 +52,17 @@ def test_empty_or_unknown_audio_is_rejected_before_transcription(
         def filter(self, *_args):
             return self
 
+        def outerjoin(self, *_args):
+            return self
+
         def first(self):
             return self.value
 
     class Database:
-        def query(self, model):
-            if model is Interview:
-                return Query(interview)
-            if model is InterviewConfiguration:
-                return Query(configuration)
-            raise AssertionError(f"Unexpected query: {model}")
+        def query(self, *models):
+            if models == (Interview, InterviewConfiguration):
+                return Query((interview, configuration))
+            raise AssertionError(f"Unexpected query: {models}")
 
     monkeypatch.setattr(
         interview_transcription,
@@ -122,6 +123,84 @@ def test_stt_upload_uses_in_memory_audio_tuple(monkeypatch):
         "audio/webm",
     )
 
+
+def test_five_kilobyte_hallucination_is_marked_implausible(
+    monkeypatch, caplog
+):
+    interview_id = uuid4()
+    interview = SimpleNamespace(id=interview_id)
+    configuration = SimpleNamespace(interview_id=interview_id)
+
+    class Query:
+        def __init__(self, value):
+            self.value = value
+
+        def filter(self, *_args):
+            return self
+
+        def outerjoin(self, *_args):
+            return self
+
+        def first(self):
+            return self.value
+
+    class Database:
+        def query(self, *models):
+            if models == (Interview, InterviewConfiguration):
+                return Query((interview, configuration))
+            raise AssertionError(f"Unexpected query: {models}")
+
+    monkeypatch.setattr(
+        interview_transcription,
+        "candidate_can_access",
+        lambda *_args: True,
+    )
+    monkeypatch.setattr(
+        interview_transcription,
+        "transcribe_answer_audio",
+        lambda *_args, **_kwargs: " ".join(
+            f"word{index}" for index in range(105)
+        ),
+    )
+
+    result = interview_transcription.transcribe_interview_answer(
+        interview_id=interview_id,
+        audio=SimpleNamespace(
+            file=io.BytesIO(b"\x1a\x45\xdf\xa3" + b"x" * 5034),
+            content_type="audio/webm",
+            filename="answer.webm",
+        ),
+        db=Database(),
+        current_user=SimpleNamespace(role="candidate"),
+        request_id_header="hallucination-test",
+        speech_ms=None,
+    )
+
+    assert result["implausible"] is True
+    assert result["speech_ms"] > 0
+    assert "bytes=5038" in caplog.text
+    assert "words=105" in caplog.text
+
+
+def test_normal_twenty_second_answer_is_plausible():
+    transcript = " ".join(f"word{index}" for index in range(80))
+    assert (
+        transcription_service.transcript_implausibility_reason(
+            transcript,
+            20_000,
+        )
+        is None
+    )
+
+
+def test_short_five_word_reply_at_748ms_is_plausible():
+    assert (
+        transcription_service.transcript_implausibility_reason(
+            "I don't know this answer",
+            748,
+        )
+        is None
+    )
 
 def test_primary_stt_success_makes_exactly_one_call(monkeypatch):
     calls = []

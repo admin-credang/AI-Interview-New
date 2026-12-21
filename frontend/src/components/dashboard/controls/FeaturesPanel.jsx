@@ -317,8 +317,9 @@ function CompulsoryBox({ item, t }) {
  *   OFF -> no resume questions for anyone
  * ------------------------------------------------------------------ */
 /* Features are shown on 2 pages. */
-const PAGE_ONE = ["interview", "monitoring"];
-const PAGE_LABELS = ["Interview & detection", "E-mails & access"];
+// v107: recording & HR controls sit on page 1, under monitoring
+const PAGE_ONE = ["interview", "monitoring", "recording"];
+const PAGE_LABELS = ["Interview, detection & recording", "E-mails & access"];
 
 const TEXT_OVERRIDE = {
   compulsory_questions: "Add up to 5 fixed questions of your own. Every candidate is asked the same questions, word for word, at the end of the interview, so answers are easy to compare. These are not AI-generated - ideal for notice period, expected salary, location or availability.",

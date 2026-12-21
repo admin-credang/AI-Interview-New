@@ -8,9 +8,29 @@ import {
 import { useNavigate, useParams } from "react-router-dom";
 import api, { postStreaming } from "../api";
 import {
+  ADAPTIVE_FILLER,
   ALLOW_VOICE_INTERRUPTION,
-  SILENCE_SECONDS,
-  THINK_TIME_SECONDS,
+  FAST_LISTEN_START,
+  FILLER_STAGE1_PHRASES,
+  FILLER_STAGE2_PHRASES,
+  FILLER_STAGE3_PHRASES,
+  INSTANT_ACK,
+  INSTANT_ACK_PHRASES,
+  LISTEN_TAIL_GUARD_MS,
+  RESTART_RECOGNITION_AFTER_NO_SPEECH,
+  SMART_ENDPOINT,
+  SPECULATIVE_PROCESSING,
+  SPECULATIVE_START_MS,
+  TTS_FADE_IN,
+  TTS_FADE_IN_MS,
+  TTS_FADE_OUT_MS,
+  canAwaitSpeculativeTranscript,
+  canReuseSpeculativeTranscript,
+  createAdaptiveFillerCoordinator,
+  createInstantAckCoordinator,
+  createRecognitionRestartGuard,
+  createSmartEndpointController,
+  getMainSilenceWaitMs,
 } from "../config/interviewTiming";
 import {
   ANSWER_VAD_DEFAULTS,
@@ -22,10 +42,15 @@ import {
   analyseAnswerVoice,
   collapseLoops,
 } from "../services/answerRecorder";
-import { playPcmStream } from "../services/streamingPcm";
+import {
+  fadeInAudioElement,
+  fadeOutAudioElement,
+  playPcmStream,
+} from "../services/streamingPcm";
 import {
   createBargeInController,
   scheduleAnswerAttemptTimeout,
+  shouldPreserveInterruptedSpeechActivity,
 } from "../services/bargeInController";
 import { createQuestionAudioPrefetchCache } from "../services/questionAudioPrefetch";
 import {
@@ -60,6 +85,11 @@ const EYE_ML_DOTS = (() => {
 const eyeSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // arm / elbow / shoulder movement: the same engine as the Live Interview Guard
 import { createHandAnalyzer, HAND_EVENT_TEXT } from "../features/live-guard/handGuard";
+import useScreenShare from "../features/screen-share/useScreenShare";
+import ScreenShareGate from "../features/screen-share/ScreenShareGate";
+import useInterviewRecording, { formatRecTime } from "../features/recording/useInterviewRecording";
+import CodingWorkspace from "./coding/CodingWorkspace";
+import { coding as codingApi } from "../services/codingService";
 
 const POSE_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
@@ -831,6 +861,9 @@ export default function InterviewSession() {
       hand: false,
       objects: false,
       eyeML: false,
+      screen: false,
+      recording: false,
+      recordingAudio: false,
     });
 
   const [phoneStatus, setPhoneStatus] = useState("Phone detection OFF");
@@ -1257,6 +1290,44 @@ export default function InterviewSession() {
 
   const activeAnswerRequestIdRef = useRef(null);
 
+  const speculativeTimerRef = useRef(null);
+
+  const speculativeRef = useRef(null);
+
+  const smartSpeculativeStartRef = useRef(null);
+
+  const resetAnswerSilenceTimerRef = useRef(null);
+
+  const smartEndpointRef = useRef(null);
+
+  const answerSpeechStartedAtRef = useRef(null);
+
+  const speechEndAtRef = useRef(null);
+
+  const finalResultSeenRef = useRef(false);
+
+  const endpointModeRef = useRef("normal");
+
+  const smartReasonRef = useRef("other");
+
+  const lastFinalWordRef = useRef("");
+
+  const recognitionRunningRef = useRef(false);
+
+  const recognitionRestartGuardRef = useRef(null);
+
+  const instantAckCacheRef = useRef(new Map());
+
+  const instantAckCacheSessionRef = useRef(null);
+
+  const instantAckIndexRef = useRef(0);
+
+  const instantAckFinishedAtRef = useRef(null);
+
+  const instantAckCoordinatorRef = useRef(null);
+
+  const adaptiveFillerCoordinatorRef = useRef(null);
+
   if (questionAudioPrefetcherRef.current === null) {
     questionAudioPrefetcherRef.current = createQuestionAudioPrefetchCache(
       async (question) => {
@@ -1297,6 +1368,14 @@ export default function InterviewSession() {
   const speechAudioUrlRef = useRef(null);
 
   const speechCancelRef = useRef(null);
+
+  const speechPathRef = useRef(null);
+
+  const speechFadeCancelRef = useRef(null);
+
+  const speechFadeInCancelRef = useRef(null);
+
+  const speechFadeOutRef = useRef(null);
 
   const bargeInControllerRef = useRef(null);
 
@@ -1387,7 +1466,45 @@ export default function InterviewSession() {
 
   const terminateInterviewRef = useRef(null);
 
-  const cancelSpeech = useCallback(() => {
+  useEffect(() => {
+    smartEndpointRef.current = createSmartEndpointController({
+      onSmartReady: ({ requestId }) => {
+        if (
+          SMART_ENDPOINT &&
+          requestId === activeAnswerRequestIdRef.current &&
+          wantListeningRef.current
+        ) {
+          smartSpeculativeStartRef.current?.(requestId);
+        }
+      },
+      onEndpoint: ({ requestId }) => {
+        if (
+          !SMART_ENDPOINT ||
+          requestId !== activeAnswerRequestIdRef.current ||
+          !wantListeningRef.current ||
+          phaseRef.current !== "question" ||
+          processingRef.current ||
+          completedRef.current ||
+          terminatedRef.current
+        ) {
+          return;
+        }
+        finishAfterSilenceRef.current?.();
+      },
+    });
+    return () => {
+      smartEndpointRef.current?.reset();
+      smartEndpointRef.current = null;
+    };
+  }, []);
+
+  const cancelSpeech = useCallback(({ fadeOut = false } = {}) => {
+    const activePath = speechPathRef.current;
+    speechFadeInCancelRef.current?.();
+    speechFadeInCancelRef.current = null;
+    speechFadeCancelRef.current?.();
+    speechFadeCancelRef.current = null;
+
     if (AUDIO_DEBUG) {
       console.info("[audio-debug] cancelSpeech executed", {
         audioFlowState: bargeInControllerRef.current?.getState().phase,
@@ -1399,11 +1516,55 @@ export default function InterviewSession() {
       });
     }
     speechGenerationRef.current += 1;
+
+    if (
+      fadeOut &&
+      TTS_FADE_OUT_MS > 0 &&
+      activePath === "mp3" &&
+      speechAudioRef.current &&
+      !speechAudioRef.current.paused
+    ) {
+      const audio = speechAudioRef.current;
+      const finishFade = () => {
+        speechFadeCancelRef.current = null;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.onplay = null;
+        if (speechAudioRef.current === audio) {
+          speechAudioRef.current = null;
+        }
+        if (speechAudioUrlRef.current) {
+          URL.revokeObjectURL(speechAudioUrlRef.current);
+          speechAudioUrlRef.current = null;
+        }
+        speechPathRef.current = null;
+        const cancel = speechCancelRef.current;
+        speechCancelRef.current = null;
+        cancel?.();
+        if (mountedRef.current) {
+          setIsSpeaking(false);
+        }
+      };
+      speechFadeCancelRef.current = fadeOutAudioElement(
+        audio,
+        TTS_FADE_OUT_MS,
+        { onComplete: finishFade },
+      );
+      return;
+    }
+
+    if (fadeOut && TTS_FADE_OUT_MS > 0 && activePath === "pcm") {
+      speechFadeOutRef.current?.(TTS_FADE_OUT_MS);
+    }
+    speechFadeCancelRef.current?.();
+    speechFadeCancelRef.current = null;
     speechCancelRef.current?.();
     speechCancelRef.current = null;
     window.speechSynthesis?.cancel();
 
     if (speechAudioRef.current) {
+      speechFadeInCancelRef.current?.();
+      speechFadeInCancelRef.current = null;
       speechAudioRef.current.pause();
       speechAudioRef.current.onended = null;
       speechAudioRef.current.onerror = null;
@@ -1415,6 +1576,7 @@ export default function InterviewSession() {
       URL.revokeObjectURL(speechAudioUrlRef.current);
       speechAudioUrlRef.current = null;
     }
+    speechPathRef.current = null;
 
     if (mountedRef.current) {
       setIsSpeaking(false);
@@ -1475,7 +1637,7 @@ export default function InterviewSession() {
         });
       }
 
-      cancelSpeech();
+      cancelSpeech({ fadeOut: true });
       if (AUDIO_DEBUG) {
         console.info("[audio-debug] TTS cancelled after VAD", {
           detectedAt,
@@ -1539,6 +1701,17 @@ export default function InterviewSession() {
 
   const stopMedia = useCallback(() => {
     questionPromptGenerationRef.current += 1;
+    adaptiveFillerCoordinatorRef.current?.cancel();
+    instantAckCoordinatorRef.current?.cancel();
+    smartEndpointRef.current?.reset();
+    recognitionRestartGuardRef.current?.cancel();
+    recognitionRunningRef.current = false;
+    if (speculativeTimerRef.current) {
+      clearTimeout(speculativeTimerRef.current);
+      speculativeTimerRef.current = null;
+    }
+    speculativeRef.current?.controller?.abort();
+    speculativeRef.current = null;
     bargeInControllerRef.current?.invalidate();
     questionAudioPrefetcherRef.current?.clear();
     mainQuestionsRef.current = [];
@@ -1726,6 +1899,10 @@ export default function InterviewSession() {
       if (completedRef.current || terminatedRef.current) {
         return;
       }
+      // v119: the coding round has its own rules (counted, screen photo, auto-submit)
+      if (phaseRef.current === "coding") {
+        return;
+      }
 
       flagViolationRef.current?.("candidate_left_interview_page");
     };
@@ -1804,12 +1981,31 @@ export default function InterviewSession() {
       text,
       requestId = activeAnswerRequestIdRef.current,
       prefetchedAudioBlob = null,
+      playbackOptions = {},
     ) => {
       if (!text) {
         return;
       }
 
-      const finalizationMarker = answerFinalizedAtRef.current;
+      const isAcknowledgement = Boolean(playbackOptions.isAcknowledgement);
+      const generationBeforeWait = speechGenerationRef.current;
+      const promptGenerationBeforeWait = questionPromptGenerationRef.current;
+      if (!isAcknowledgement && ADAPTIVE_FILLER) {
+        await adaptiveFillerCoordinatorRef.current?.finish();
+      } else if (!isAcknowledgement && INSTANT_ACK) {
+        await instantAckCoordinatorRef.current?.wait();
+      }
+      if (
+        generationBeforeWait !== speechGenerationRef.current ||
+        promptGenerationBeforeWait !== questionPromptGenerationRef.current ||
+        !mountedRef.current
+      ) {
+        return;
+      }
+
+      const finalizationMarker = isAcknowledgement
+        ? null
+        : answerFinalizedAtRef.current;
       let ttsResponseReceivedAt = null;
       const logPlaybackLatency = (source) => {
         if (!AUDIO_DEBUG) {
@@ -1864,6 +2060,7 @@ export default function InterviewSession() {
             return;
           }
 
+          speechPathRef.current = "browser";
           let settled = false;
           let utterance;
           let watchdog = null;
@@ -1964,6 +2161,7 @@ export default function InterviewSession() {
         let streamedPlaybackStarted = false;
         const cancelStream = () => streamController.abort();
         speechCancelRef.current = cancelStream;
+        speechPathRef.current = "pcm";
         try {
           const streamResponse = await postStreaming(
             `/interviews/${interviewId}/speech/stream`,
@@ -2014,6 +2212,8 @@ export default function InterviewSession() {
           await playPcmStream(streamResponse, {
             signal: streamController.signal,
             isCurrent,
+            fadeOutRef: speechFadeOutRef,
+            fadeInMs: TTS_FADE_IN ? TTS_FADE_IN_MS : 0,
             onPlaybackStart: () => {
               streamedPlaybackStarted = true;
               logPlaybackStart();
@@ -2120,8 +2320,14 @@ export default function InterviewSession() {
 
         const audio = new Audio(audioUrl);
         speechAudioRef.current = audio;
+        speechPathRef.current = "mp3";
+        let cancelFadeIn = () => {};
 
         const releaseAudio = () => {
+          cancelFadeIn();
+          if (speechFadeInCancelRef.current === cancelFadeIn) {
+            speechFadeInCancelRef.current = null;
+          }
           audio.onplay = null;
           audio.onended = null;
           audio.onerror = null;
@@ -2165,6 +2371,10 @@ export default function InterviewSession() {
           };
 
           speechCancelRef.current = finish;
+          if (TTS_FADE_IN) {
+            cancelFadeIn = fadeInAudioElement(audio, TTS_FADE_IN_MS);
+            speechFadeInCancelRef.current = cancelFadeIn;
+          }
           audio.onplay = () => {
             logPlaybackStart();
             logPlaybackLatency("google-cloud-tts");
@@ -2215,6 +2425,8 @@ export default function InterviewSession() {
           }
 
           if (speechAudioRef.current) {
+            speechFadeInCancelRef.current?.();
+            speechFadeInCancelRef.current = null;
             speechAudioRef.current.pause();
             speechAudioRef.current.onended = null;
             speechAudioRef.current.onerror = null;
@@ -2226,10 +2438,157 @@ export default function InterviewSession() {
             URL.revokeObjectURL(speechAudioUrlRef.current);
             speechAudioUrlRef.current = null;
           }
+          speechPathRef.current = null;
         }
       }
     },
     [cancelSpeech, interviewId],
+  );
+
+  useEffect(() => {
+    if (!interviewId || (!ADAPTIVE_FILLER && !INSTANT_ACK)) {
+      return undefined;
+    }
+
+    instantAckCacheSessionRef.current = interviewId;
+    instantAckCacheRef.current = new Map();
+    const phrases = ADAPTIVE_FILLER
+      ? [
+          ...FILLER_STAGE1_PHRASES,
+          ...FILLER_STAGE2_PHRASES,
+          ...FILLER_STAGE3_PHRASES,
+        ]
+      : INSTANT_ACK_PHRASES;
+    phrases.forEach((phrase) => {
+      void api
+        .post(
+          `/interviews/${interviewId}/speech`,
+          { text: phrase },
+          { timeout: 6000, responseType: "blob" },
+        )
+        .then((response) => {
+          if (
+            instantAckCacheSessionRef.current === interviewId &&
+            response.status !== 204 &&
+            response.data?.size
+          ) {
+            instantAckCacheRef.current.set(phrase, {
+              phrase,
+              blob: response.data,
+            });
+          }
+        })
+        .catch((error) => {
+          console.warn("Acknowledgement audio prefetch failed.", error);
+        });
+    });
+
+    return () => {
+      if (instantAckCacheSessionRef.current === interviewId) {
+        instantAckCacheSessionRef.current = null;
+        instantAckCacheRef.current.clear();
+      }
+    };
+  }, [interviewId]);
+
+  useEffect(() => {
+    instantAckCoordinatorRef.current = createInstantAckCoordinator({
+      playAck: async (item, requestId) => {
+        await speakText(item.phrase, requestId, item.blob, {
+          isAcknowledgement: true,
+        });
+        return true;
+      },
+      onFinished: () => {
+        instantAckFinishedAtRef.current = performance.now();
+      },
+      cancelPlayback: () => cancelSpeech(),
+    });
+    return () => {
+      instantAckCoordinatorRef.current?.cancel();
+      instantAckCoordinatorRef.current = null;
+    };
+  }, [cancelSpeech, speakText]);
+
+  useEffect(() => {
+    adaptiveFillerCoordinatorRef.current = createAdaptiveFillerCoordinator({
+      playFiller: async (item, requestId, stage) => {
+        await speakText(item.phrase, requestId, item.blob, {
+          isAcknowledgement: true,
+          isFiller: true,
+          fillerStage: stage,
+        });
+        instantAckFinishedAtRef.current = performance.now();
+      },
+      onCancel: () => cancelSpeech(),
+    });
+    return () => {
+      adaptiveFillerCoordinatorRef.current?.cancel();
+      adaptiveFillerCoordinatorRef.current = null;
+    };
+  }, [cancelSpeech, speakText]);
+
+  const startInstantAcknowledgement = useCallback(
+    (requestId) => {
+      if (!INSTANT_ACK && !ADAPTIVE_FILLER) {
+        return null;
+      }
+      const question = currentQuestionRef.current;
+      const acknowledgementSessionId = currentSessionIdRef.current;
+      const questionLimit =
+        Number(question?.total_questions) || Number(totalQuestions) || 0;
+      const isFinalAnswer =
+        Number(question?.question_number) > 0 &&
+        questionLimit > 0 &&
+        Number(question.question_number) >= questionLimit;
+      const isCurrent = () =>
+        mountedRef.current &&
+        currentSessionIdRef.current === acknowledgementSessionId &&
+        currentQuestionRef.current?.id === question?.id &&
+        activeAnswerRequestIdRef.current === requestId &&
+        phaseRef.current === "question" &&
+        !completedRef.current &&
+        !terminatedRef.current;
+
+      if (ADAPTIVE_FILLER) {
+        const getCachedPhrases = (items) =>
+          items
+            .map((phrase) => instantAckCacheRef.current.get(phrase))
+            .filter(Boolean);
+        return adaptiveFillerCoordinatorRef.current?.start({
+          requestId,
+          enabled: ADAPTIVE_FILLER,
+          phase: phaseRef.current,
+          finalAnswer: isFinalAnswer,
+          cachedStages: {
+            1: getCachedPhrases(FILLER_STAGE1_PHRASES),
+            2: getCachedPhrases(FILLER_STAGE2_PHRASES),
+            3: getCachedPhrases(FILLER_STAGE3_PHRASES),
+          },
+          startedAt: answerSubmissionStartedAtRef.current ?? performance.now(),
+          isCurrent,
+        });
+      }
+
+      const cachedPhrases = INSTANT_ACK_PHRASES
+        .map((phrase) => instantAckCacheRef.current.get(phrase))
+        .filter(Boolean);
+      if (!cachedPhrases.length) {
+        return null;
+      }
+      const cached =
+        cachedPhrases[instantAckIndexRef.current % cachedPhrases.length];
+      instantAckIndexRef.current += 1;
+      return instantAckCoordinatorRef.current?.start({
+        requestId,
+        enabled: INSTANT_ACK,
+        cached,
+        phase: phaseRef.current,
+        finalAnswer: isFinalAnswer,
+        isCurrent,
+      });
+    },
+    [totalQuestions],
   );
 
   const armPrompt = useCallback(async (promptType) => {
@@ -2239,17 +2598,27 @@ export default function InterviewSession() {
       sessionId: currentSessionIdRef.current,
       questionId: currentQuestionRef.current?.id,
       promptType,
-      startRecorder: () => {
+      startRecorder: async () => {
         if (!canRecordAudio()) {
           return false;
         }
-        return recorderRef.current.start({
+        const started = await recorderRef.current.start({
           monitorOnly: true,
           vad: ANSWER_VAD_DEFAULTS,
           debugAudio: AUDIO_DEBUG,
           getAudioFlowState: () =>
             bargeInControllerRef.current.getState().phase,
+          getQuestionId: () => currentQuestionRef.current?.id || null,
           onVoiceActivity: () => speechActivityRef.current?.(),
+          onSpeechEnd: () => {
+            if (phaseRef.current === "question" && wantListeningRef.current) {
+              speechEndAtRef.current = performance.now();
+              if (SMART_ENDPOINT) {
+                smartEndpointRef.current?.onVadSilence(speechEndAtRef.current);
+                resetAnswerSilenceTimerRef.current?.();
+              }
+            }
+          },
           onSpeechStart: () => {
             // the question is read completely unless voice
             // interruption is switched on (see interviewTiming.js)
@@ -2272,6 +2641,16 @@ export default function InterviewSession() {
             }
           },
         });
+        if (
+          started &&
+          Number.isFinite(instantAckFinishedAtRef.current) &&
+          performance.now() - instantAckFinishedAtRef.current <=
+            LISTEN_TAIL_GUARD_MS
+        ) {
+          recorderRef.current.beginListenTailGuard?.(LISTEN_TAIL_GUARD_MS);
+          instantAckFinishedAtRef.current = null;
+        }
+        return started;
       },
       isVadAvailable: () => recorderRef.current.isVoiceActivityAvailable(),
       cancelRecorder: () => recorderRef.current.cancel(),
@@ -2311,6 +2690,12 @@ export default function InterviewSession() {
         currentQuestionRef.current?.id === promptQuestionId;
 
       const speakWithBargeInMonitoring = async () => {
+        await adaptiveFillerCoordinatorRef.current?.finish();
+        await instantAckCoordinatorRef.current?.wait();
+        if (!isCurrentPrompt() || completedRef.current || terminatedRef.current) {
+          return;
+        }
+
         const promptType = interruptionReplayRef.current
           ? "replay"
           : currentQuestionRef.current?.is_follow_up
@@ -2374,6 +2759,13 @@ export default function InterviewSession() {
           });
         }
 
+        if (FAST_LISTEN_START && recorderRef.current?.isActive()) {
+          await recorderRef.current.resetForAnswer();
+          if (!isCurrentPrompt() || bargeInControllerRef.current.getState().interrupted) {
+            return;
+          }
+        }
+
         try {
           await speakText(text, speechRequestId, prefetchedAudioBlob);
         } catch (error) {
@@ -2414,6 +2806,9 @@ export default function InterviewSession() {
 
         if (recorderRef.current?.isActive()) {
           await recorderRef.current.resetForAnswer();
+        }
+        if (FAST_LISTEN_START) {
+          recorderRef.current?.beginListenTailGuard?.(LISTEN_TAIL_GUARD_MS);
         }
 
         if (
@@ -2823,8 +3218,10 @@ export default function InterviewSession() {
 
             if (audio) {
               try {
+                // v109: the warm-up "yes / ready" is not time-critical,
+                // so it may wait longer than an answer (3 s)
                 finalTranscript =
-                  (await transcribeAnswer(interviewId, audio)) ||
+                  (await transcribeAnswer(interviewId, audio, null, { timeoutMs: 8000 })) ||
                   finalTranscript;
               } catch (error) {
                 console.error("Warm-up audio transcription failed:", error);
@@ -3017,6 +3414,13 @@ export default function InterviewSession() {
       }
 
       if (currentQuestionRef.current?.id !== question.id) {
+        smartEndpointRef.current?.reset();
+        speculativeRef.current?.controller?.abort();
+        speculativeRef.current = null;
+        if (speculativeTimerRef.current) {
+          clearTimeout(speculativeTimerRef.current);
+          speculativeTimerRef.current = null;
+        }
         interruptionContextRef.current = null;
         interruptionReplayRef.current = null;
       }
@@ -3091,8 +3495,121 @@ export default function InterviewSession() {
    * ============================================================
    */
 
-  const completeInterview = useCallback(() => {
+  /*
+   * v112: CODING ROUND. When the interviewer added coding problems, the
+   * AI questions are followed by the CodePad round in the SAME session
+   * (camera, recording and screen check keep running). The interview is
+   * completed only after the coding round is finished.
+   */
+  const codingPendingRef = useRef(false);
+  const codingActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    let alive = true;
+    codingApi
+      .round(sessionId)
+      .then((data) => {
+        if (!alive) return;
+        codingPendingRef.current = Boolean(data?.enabled && !data?.finished);
+      })
+      .catch(() => {
+        // older backend without /coding, or no coding round
+        codingPendingRef.current = false;
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId]);
+
+  const stopVoiceForCoding = useCallback(() => {
+    adaptiveFillerCoordinatorRef.current?.cancel();
+    instantAckCoordinatorRef.current?.cancel();
+    smartEndpointRef.current?.reset();
+    speculativeRef.current?.controller?.abort();
+    speculativeRef.current = null;
+    if (speculativeTimerRef.current) {
+      clearTimeout(speculativeTimerRef.current);
+      speculativeTimerRef.current = null;
+    }
+    questionPromptGenerationRef.current += 1;
+    bargeInControllerRef.current?.invalidate();
+    questionAudioPrefetcherRef.current?.clear();
+    wantListeningRef.current = false;
+    acceptingSpeechRef.current = false;
+    for (const ref of [
+      mainSilenceTimerRef,
+      recognitionRestartTimerRef,
+      followUpRecognitionRetryTimerRef,
+      candidateSpeakingTimerRef,
+    ]) {
+      if (ref.current) {
+        clearTimeout(ref.current);
+        ref.current = null;
+      }
+    }
+    answerListeningStartedRef.current = false;
+    processingAttemptRef.current = null;
+    processingRef.current = false;
+    setProcessing(false);
+    setTranscribing(false);
+    setIsListening(false);
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+    recorderRef.current?.cancel();
+    setRecordingActive(false);
+    cancelSpeech();
+  }, [cancelSpeech]);
+
+  const codingCheckRef = useRef(false);
+
+  const completeInterview = useCallback((options = {}) => {
     if (completedRef.current || terminatedRef.current) {
+      return;
+    }
+
+    // v116: ask the server AGAIN when the AI questions end. The check made at
+    // the start of the interview can fail (database reconnecting) and must not
+    // skip the coding round. Retries for a few seconds on a server error.
+    if (!options.fromCoding && !options.codingChecked && !codingActiveRef.current) {
+      if (codingCheckRef.current) return;
+      codingCheckRef.current = true;
+      stopVoiceForCoding();
+      (async () => {
+        let pending = codingPendingRef.current;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          try {
+            const data = await codingApi.round(sessionId);
+            pending = Boolean(data?.enabled && !data?.finished);
+            if (!pending && data?.off_reason) console.info(`[coding] ${data.off_reason} (interview ${interviewId})`);
+            break;
+          } catch (err) {
+            const status = err?.response?.status;
+            if (status && status < 500) break; // 404 (old backend) / 403 -> no coding round
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+        codingPendingRef.current = pending;
+        console.info(`[coding] after the AI questions: coding round ${pending ? "ON" : "OFF"}`);
+        codingCheckRef.current = false;
+        completeInterviewRef.current?.({ codingChecked: true });
+      })();
+      return;
+    }
+
+    // v112: go to the coding round first (camera / recording stay on)
+    if (codingPendingRef.current && !codingActiveRef.current && !options.fromCoding) {
+      codingActiveRef.current = true;
+      stopVoiceForCoding();
+      setPhase("coding");
+      void speakText(
+        "Thank you for your answers. The last part is a short coding round. Press Start when you are ready.",
+      ).catch(() => {});
+      return;
+    }
+    // while coding, only the coding round may finish the interview
+    if (codingActiveRef.current && !options.fromCoding) {
       return;
     }
 
@@ -3119,7 +3636,14 @@ export default function InterviewSession() {
     api.post(`/hiring/sessions/${sessionId}/submitted`).catch((err) => {
       console.warn("Submit confirmation failed:", err);
     });
-  }, [interviewId, sessionId, navigate, stopMedia, speakText]);
+  }, [interviewId, sessionId, navigate, stopMedia, speakText, stopVoiceForCoding]);
+
+  const completeInterviewRef = useRef(null);
+  completeInterviewRef.current = completeInterview;
+
+  const finishCodingRef = useRef(null);
+  finishCodingRef.current = () => completeInterview({ fromCoding: true });
+  const onCodingDone = useCallback(() => finishCodingRef.current?.(), []);
 
   /*
    * ============================================================
@@ -3825,6 +4349,141 @@ export default function InterviewSession() {
    * ============================================================
    */
 
+   const startSpeculativeTranscription = useCallback(
+     (requestId) => {
+       if (
+         !SPECULATIVE_PROCESSING ||
+         processingRef.current ||
+         !wantListeningRef.current ||
+         requestId !== activeAnswerRequestIdRef.current ||
+         speculativeRef.current?.started ||
+         speculativeRef.current?.discarded
+       ) {
+         return;
+       }
+
+       const expectedAttempt = {
+         sessionId: currentSessionIdRef.current,
+         questionId: currentQuestionRef.current?.id,
+         generation: answerAttemptGenerationRef.current,
+         requestId,
+       };
+       const snapshotId =
+         speculativeRef.current?.snapshotId ||
+         `${requestId}-spec-${expectedAttempt.generation}`;
+       const snapshot = recorderRef.current?.getSnapshot?.();
+       const blob = snapshot?.blob;
+
+       speculativeRef.current = {
+         ...speculativeRef.current,
+         snapshotId,
+         requestId,
+         sessionId: expectedAttempt.sessionId,
+         questionId: expectedAttempt.questionId,
+         generation: expectedAttempt.generation,
+         captureId: snapshot?.captureId ?? null,
+         snapshotAt: null,
+         started: false,
+         transcript: null,
+         controller: null,
+         discarded: false,
+         status: "not_started",
+       };
+       if (!blob || blob.size < 1200) {
+         speculativeRef.current.status = "failed:snapshot_unavailable";
+         return;
+       }
+
+       const controller = new AbortController();
+       const snapshotSpeechMs =
+         recorderRef.current?.getSpeechDurationMs?.() || null;
+       speculativeRef.current = {
+         ...speculativeRef.current,
+         started: true,
+         captureId: snapshot.captureId,
+         snapshotAt: performance.now(),
+         controller,
+         status: "pending",
+         snapshotSpeechMs,
+       };
+
+       const transcriptionPromise = transcribeAnswer(
+         interviewId,
+         blob,
+         requestId,
+         {
+           questionId: expectedAttempt.questionId,
+           signal: controller.signal,
+           speechMs: snapshotSpeechMs,
+         },
+       )
+         .then((transcript) => {
+           const current = speculativeRef.current;
+           if (
+             !transcript ||
+             current?.snapshotId !== snapshotId ||
+             current.requestId !== requestId ||
+             current.captureId !== snapshot.captureId ||
+             current.questionId !== expectedAttempt.questionId ||
+             current.sessionId !== expectedAttempt.sessionId ||
+             current.generation !== expectedAttempt.generation ||
+             !isCurrentAnswerAttempt(expectedAttempt, {
+               sessionId: currentSessionIdRef.current,
+               questionId: currentQuestionRef.current?.id,
+               generation: answerAttemptGenerationRef.current,
+               requestId: activeAnswerRequestIdRef.current,
+             }) ||
+             current.discarded
+           ) {
+             if (current?.snapshotId === snapshotId && !transcript) {
+               speculativeRef.current = {
+                 ...current,
+                 status: "failed:empty_transcript",
+               };
+             }
+             return { transcript: "", discarded: true };
+           }
+
+           speculativeRef.current = {
+             ...current,
+             transcript: String(transcript).trim(),
+             completedAt: performance.now(),
+             status: "ready",
+           };
+           return { transcript: String(transcript).trim() };
+         })
+         .catch((error) => {
+           if (
+             error?.name === "AbortError" ||
+             controller.signal.aborted ||
+             speculativeRef.current?.discarded
+           ) {
+             return { transcript: "", discarded: true };
+           }
+           if (speculativeRef.current?.snapshotId === snapshotId) {
+             speculativeRef.current = {
+               ...speculativeRef.current,
+               status: `failed:${error?.name || "error"}`,
+             };
+           }
+           return { transcript: "", error };
+         });
+
+       speculativeRef.current = {
+         ...speculativeRef.current,
+         promise: transcriptionPromise,
+       };
+     },
+     [interviewId],
+   );
+
+   useEffect(() => {
+     smartSpeculativeStartRef.current = startSpeculativeTranscription;
+     return () => {
+       smartSpeculativeStartRef.current = null;
+     };
+   }, [startSpeculativeTranscription]);
+
   const resetAnswerSilenceTimer = useCallback(() => {
     if (mainSilenceTimerRef.current) {
       clearTimeout(mainSilenceTimerRef.current);
@@ -3847,13 +4506,52 @@ export default function InterviewSession() {
       generation: answerAttemptGenerationRef.current,
       requestId: activeAnswerRequestIdRef.current,
     };
-    // Before the first word: thinking time (never cut the candidate
-    // off for not having started). After speech started: a pause of
-    // SILENCE_SECONDS means the answer is finished.
     const candidateHasSpoken = lastSpeechActivityAtRef.current !== null;
-    const waitMs = candidateHasSpoken
-      ? SILENCE_SECONDS * 1000
-      : THINK_TIME_SECONDS * 1000;
+    if (SMART_ENDPOINT && smartEndpointRef.current?.isArmed()) {
+      if (speculativeTimerRef.current) {
+        clearTimeout(speculativeTimerRef.current);
+        speculativeTimerRef.current = null;
+      }
+      return;
+    }
+
+    const waitMs = getMainSilenceWaitMs({
+      speechStartedAt: answerSpeechStartedAtRef.current,
+      liveTranscript: latestSpeechRef.current || answerValueRef.current,
+      hasFinalResult: finalResultSeenRef.current,
+      vadOnlyFallback:
+        SMART_ENDPOINT &&
+        Boolean(recorderRef.current?.isVoiceActivityAvailable()),
+    });
+
+    if (speculativeTimerRef.current) {
+      clearTimeout(speculativeTimerRef.current);
+      speculativeTimerRef.current = null;
+    }
+    if (
+      SPECULATIVE_PROCESSING &&
+      candidateHasSpoken &&
+      !speculativeRef.current?.started &&
+      !speculativeRef.current?.discarded
+    ) {
+      speculativeRef.current = {
+        ...speculativeRef.current,
+        snapshotId:
+          speculativeRef.current?.snapshotId ||
+          `${expectedAttempt.requestId}-spec-${expectedAttempt.generation}`,
+        requestId: expectedAttempt.requestId,
+        sessionId: expectedAttempt.sessionId,
+        questionId: expectedAttempt.questionId,
+        generation: expectedAttempt.generation,
+        started: false,
+        discarded: false,
+      };
+      speculativeTimerRef.current = setTimeout(() => {
+        speculativeTimerRef.current = null;
+        startSpeculativeTranscription(expectedAttempt.requestId);
+      }, SPECULATIVE_START_MS);
+    }
+
     mainSilenceTimerRef.current = scheduleAnswerAttemptTimeout(() => {
       mainSilenceTimerRef.current = null;
       finishAfterSilenceRef.current?.();
@@ -3863,8 +4561,7 @@ export default function InterviewSession() {
       generation: answerAttemptGenerationRef.current,
       requestId: activeAnswerRequestIdRef.current,
     }), isCurrentAnswerAttempt);
-
-  }, []);
+  }, [startSpeculativeTranscription]);
 
   const prefetchNextMainQuestionAudio = useCallback(() => {
     const currentQuestion = currentQuestionRef.current;
@@ -3912,7 +4609,7 @@ export default function InterviewSession() {
   prefetchNextMainQuestionAudioRef.current =
     prefetchNextMainQuestionAudio;
 
-  const noteCandidateSpeechActivity = useCallback(() => {
+  const noteCandidateSpeechActivity = useCallback((activity = {}) => {
     if (
       !wantListeningRef.current ||
       phaseRef.current !== "question" ||
@@ -3923,7 +4620,32 @@ export default function InterviewSession() {
       return;
     }
 
-    lastSpeechActivityAtRef.current = performance.now();
+    const speechAt = performance.now();
+    finalResultSeenRef.current = false;
+    if (activity.updateSmart !== false) {
+      smartEndpointRef.current?.onSpeechActivity();
+    }
+    if (activity.preserveSpeechEnd !== true) {
+      speechEndAtRef.current = null;
+    }
+    lastSpeechActivityAtRef.current = speechAt;
+    if (answerSpeechStartedAtRef.current === null) {
+      answerSpeechStartedAtRef.current = speechAt;
+    }
+    const speculative = speculativeRef.current;
+    if (
+      speculative?.started &&
+      Number.isFinite(speculative.snapshotAt) &&
+      speechAt > speculative.snapshotAt
+    ) {
+      speculative.controller?.abort();
+      speculativeRef.current = {
+        ...speculative,
+        discarded: true,
+        transcript: null,
+        status: "discarded:candidate_resumed",
+      };
+    }
     prefetchNextMainQuestionAudioRef.current?.();
     setCandidateSpeaking(true);
     if (candidateSpeakingTimerRef.current) {
@@ -3954,6 +4676,12 @@ export default function InterviewSession() {
   }, [resetAnswerSilenceTimer]);
 
   speechActivityRef.current = noteCandidateSpeechActivity;
+  useEffect(() => {
+    resetAnswerSilenceTimerRef.current = resetAnswerSilenceTimer;
+    return () => {
+      resetAnswerSilenceTimerRef.current = null;
+    };
+  }, [resetAnswerSilenceTimer]);
 
   const submitAnswerWithText = useCallback(
     async (answerText) => {
@@ -3973,6 +4701,49 @@ export default function InterviewSession() {
       const submittedAttemptGeneration = answerAttemptGenerationRef.current;
       const userEditedAtStart = userEditedRef.current;
       const hasRecordingAtStart = Boolean(recorderRef.current?.hasRecording());
+      const submittedCaptureId =
+        recorderRef.current?.getActiveCaptureId?.() ?? null;
+      const submittedSpeechMs =
+        recorderRef.current?.getSpeechDurationMs?.() || null;
+      const speculative = speculativeRef.current;
+      const speculativeAttempt = {
+        sessionId: submittedSessionId,
+        questionId: submittedQuestionId,
+        generation: submittedAttemptGeneration,
+        requestId,
+        captureId: submittedCaptureId,
+      };
+      const reusableSpeculativeTranscript =
+        SPECULATIVE_PROCESSING &&
+        !userEditedAtStart &&
+        canReuseSpeculativeTranscript(
+          speculative,
+          lastSpeechActivityAtRef.current,
+          speculativeAttempt,
+        );
+      const awaitSpeculativeTranscript =
+        SPECULATIVE_PROCESSING &&
+        !userEditedAtStart &&
+        !reusableSpeculativeTranscript &&
+        canAwaitSpeculativeTranscript(
+          speculative,
+          lastSpeechActivityAtRef.current,
+          speculativeAttempt,
+        );
+      if (
+        SPECULATIVE_PROCESSING &&
+        speculative?.started &&
+        speculative.requestId === requestId &&
+        !awaitSpeculativeTranscript
+      ) {
+        speculative.controller?.abort();
+        speculativeRef.current = {
+          ...speculative,
+          discarded: true,
+          transcript: null,
+          status: "discarded:answer_changed",
+        };
+      }
       answerSubmissionStartedAtRef.current = performance.now();
       const answerProcessingStartedAt = performance.now();
       const silenceWaitMs =
@@ -4028,9 +4799,11 @@ export default function InterviewSession() {
         { armed: false },
       );
       setProcessing(true);
+      cancelSpeech();
 
       try {
       let finalText = String(answerText || "");
+      let acknowledgementStarted = false;
       const interruptionContext = interruptionContextRef.current;
       const interruptionIsCurrent = () =>
         Boolean(
@@ -4087,15 +4860,43 @@ export default function InterviewSession() {
           });
         }
         setRecordingActive(false);
+        if (blob) {
+          startInstantAcknowledgement(requestId);
+          acknowledgementStarted = true;
+        }
 
         if (blob && !userEditedAtStart) {
           try {
             const transcriptionStartedAt = performance.now();
-            const serverText = await transcribeAnswer(
-              interviewId,
-              blob,
-              requestId,
-            );
+            let serverText;
+            if (reusableSpeculativeTranscript) {
+              serverText = reusableSpeculativeTranscript;
+              speculativeRef.current = {
+                ...speculative,
+                status: "reused",
+              };
+            } else if (awaitSpeculativeTranscript) {
+              const speculativeResult = await speculative.promise;
+              serverText = speculativeResult?.transcript || "";
+              if (!serverText) {
+                throw speculativeResult?.error ||
+                  new Error("The speculative transcript was unavailable.");
+              }
+              speculativeRef.current = {
+                ...speculativeRef.current,
+                status: "awaited",
+              };
+            } else {
+              serverText = await transcribeAnswer(
+                interviewId,
+                blob,
+                requestId,
+                {
+                  questionId: submittedQuestionId,
+                  speechMs: submittedSpeechMs,
+                },
+              );
+            }
             if (!isCurrentAttempt()) {
               return;
             }
@@ -4113,6 +4914,11 @@ export default function InterviewSession() {
                   performance.now() - transcriptionStartedAt,
                 ),
                 transcriptCharacters: String(serverText || "").length,
+                source: reusableSpeculativeTranscript
+                  ? "speculative_reused"
+                  : awaitSpeculativeTranscript
+                    ? "speculative_awaited"
+                    : "server",
               });
             }
             analyseAnswerVoice(
@@ -4313,8 +5119,6 @@ export default function InterviewSession() {
         } catch {}
       }
 
-      cancelSpeech();
-
       try {
         const interruptionGeneration = interruptionContext?.generation ?? null;
         const payload = {
@@ -4347,7 +5151,13 @@ export default function InterviewSession() {
           });
         }
 
+        if (!acknowledgementStarted) {
+          startInstantAcknowledgement(requestId);
+        }
         let response;
+        // v114: keep trying for up to a minute when the server / database is
+        // reconnecting (the same request id is sent, so it is saved only once)
+        const submitStartedAt = Date.now();
         for (let attempt = 0; ; attempt += 1) {
           try {
             response = await api.post(
@@ -4368,17 +5178,17 @@ export default function InterviewSession() {
             const retryable = !status || status >= 500;
             if (
               !retryable ||
-              attempt >= 2 ||
+              Date.now() - submitStartedAt > 60000 ||
               !mountedRef.current ||
               terminatedRef.current
             ) {
               throw submitError;
             }
             console.warn(
-              `Answer submit failed (${status || "network"}), retrying...`,
+              `Answer submit failed (${status || "network"}), retrying (${attempt + 1})...`,
             );
             await new Promise((resolve) =>
-              setTimeout(resolve, 2000 * (attempt + 1)),
+              setTimeout(resolve, Math.min(2000 * (attempt + 1), 6000)),
             );
           }
         }
@@ -4450,6 +5260,7 @@ export default function InterviewSession() {
       cancelSpeech,
       interviewId,
       sessionId,
+      startInstantAcknowledgement,
       handleDialogflowResponse,
       speakInterruptionRecovery,
     ],
@@ -4764,8 +5575,29 @@ export default function InterviewSession() {
     recognition.interimResults = true;
     recognition.lang = "en-US";
 
+    const restartGuard = createRecognitionRestartGuard({
+      start: () => recognition.start(),
+      isRunning: () => recognitionRunningRef.current,
+      isEligible: () =>
+        mountedRef.current &&
+        wantListeningRef.current &&
+        phaseRef.current === "question" &&
+        !processingRef.current &&
+        !completedRef.current &&
+        !terminatedRef.current,
+      onStarting: () => {
+        recognitionAttemptStartedAtRef.current = performance.now();
+      },
+      onError: (error) => {
+        console.error("Speech recognition restart failed:", error);
+      },
+    });
+    recognitionRestartGuardRef.current = restartGuard;
+
     recognition.onstart = (event) => {
       if (mountedRef.current && isCurrentRecognitionEvent(event)) {
+        restartGuard.onStarted();
+        recognitionRunningRef.current = true;
         setIsListening(true);
         setCandidateSpeaking(false);
         setError("");
@@ -4828,6 +5660,8 @@ export default function InterviewSession() {
         return;
       }
 
+      const hasFinalResult =
+        event.results[event.results.length - 1]?.isFinal === true;
       let spoken = "";
 
       for (let i = 0; i < event.results.length; i++) {
@@ -4837,7 +5671,13 @@ export default function InterviewSession() {
       spoken = spoken.trim();
 
       if (spoken && mountedRef.current) {
-        noteCandidateSpeechActivity();
+        if (
+          !hasFinalResult ||
+          !SMART_ENDPOINT ||
+          lastSpeechActivityAtRef.current === null
+        ) {
+          noteCandidateSpeechActivity();
+        }
 
         const base = speechBaseRef.current;
 
@@ -4847,6 +5687,21 @@ export default function InterviewSession() {
         answerValueRef.current = full;
 
         setAnswer(full);
+        if (hasFinalResult && SMART_ENDPOINT) {
+          const finalState = smartEndpointRef.current?.onFinalResult(
+            full,
+            activeAnswerRequestIdRef.current,
+            performance.now(),
+            recorderRef.current?.getSpeechDurationMs?.() || null,
+          );
+          if (finalState) {
+            finalResultSeenRef.current = true;
+            endpointModeRef.current = finalState.mode;
+            smartReasonRef.current = finalState.smartReason;
+            lastFinalWordRef.current = finalState.lastFinalWord;
+          }
+        }
+        resetAnswerSilenceTimer();
       }
     };
 
@@ -4854,9 +5709,18 @@ export default function InterviewSession() {
       if (!isCurrentRecognitionEvent(event)) {
         return;
       }
+      restartGuard.onEnded();
+      recognitionRunningRef.current = false;
 
       if (event?.error === "aborted") {
         return;
+      }
+
+      if (event?.error === "no-speech") {
+        smartReasonRef.current = "recognition_not_running";
+        if (RESTART_RECOGNITION_AFTER_NO_SPEECH) {
+          restartGuard.schedule();
+        }
       }
 
       console.error("Speech recognition error:", event);
@@ -4913,6 +5777,8 @@ export default function InterviewSession() {
         return;
       }
 
+      restartGuard.onEnded();
+      recognitionRunningRef.current = false;
       recognitionStopResolverRef.current?.();
 
       if (mountedRef.current) {
@@ -4936,25 +5802,7 @@ export default function InterviewSession() {
       ) {
         speechBaseRef.current =
           answerValueRef.current || latestSpeechRef.current || "";
-
-        if (recognitionRestartTimerRef.current) {
-          clearTimeout(recognitionRestartTimerRef.current);
-        }
-        recognitionRestartTimerRef.current = setTimeout(() => {
-          recognitionRestartTimerRef.current = null;
-          if (
-            isCurrentRecognition() &&
-            mountedRef.current &&
-            wantListeningRef.current &&
-            phaseRef.current === "question" &&
-            !processingRef.current &&
-            !terminatedRef.current
-          ) {
-            try {
-              recognition.start();
-            } catch {}
-          }
-        }, 250);
+        restartGuard.schedule();
       }
 
       // Candidate stayed silent during the follow-up offer:
@@ -4993,6 +5841,11 @@ export default function InterviewSession() {
       if (recognitionRef.current === recognition) {
         recognitionRef.current = null;
       }
+      restartGuard.cancel();
+      if (recognitionRestartGuardRef.current === restartGuard) {
+        recognitionRestartGuardRef.current = null;
+      }
+      recognitionRunningRef.current = false;
       try {
         recognition.stop();
       } catch {}
@@ -5000,10 +5853,6 @@ export default function InterviewSession() {
       if (candidateSpeakingTimerRef.current) {
         clearTimeout(candidateSpeakingTimerRef.current);
         candidateSpeakingTimerRef.current = null;
-      }
-      if (recognitionRestartTimerRef.current) {
-        clearTimeout(recognitionRestartTimerRef.current);
-        recognitionRestartTimerRef.current = null;
       }
       if (followUpRecognitionRetryTimerRef.current) {
         clearTimeout(followUpRecognitionRetryTimerRef.current);
@@ -5037,6 +5886,7 @@ export default function InterviewSession() {
       return;
     }
 
+    recognitionRestartGuardRef.current?.reset();
     if (recognitionRestartTimerRef.current) {
       clearTimeout(recognitionRestartTimerRef.current);
       recognitionRestartTimerRef.current = null;
@@ -5050,10 +5900,30 @@ export default function InterviewSession() {
     if (phaseRef.current === "question") {
       prefetchNextMainQuestionAudioRef.current?.();
       answerListeningStartedRef.current = false;
+      const preserveInterruptedActivity =
+        shouldPreserveInterruptedSpeechActivity(
+          promptState,
+          currentQuestionRef.current?.id,
+        );
+      if (!preserveInterruptedActivity) {
+        answerSpeechStartedAtRef.current = null;
+        lastSpeechActivityAtRef.current = null;
+        speechEndAtRef.current = null;
+        finalResultSeenRef.current = false;
+        smartEndpointRef.current?.reset();
+        endpointModeRef.current = "normal";
+        smartReasonRef.current = "other";
+        lastFinalWordRef.current = "";
+      }
+      if (speculativeTimerRef.current) {
+        clearTimeout(speculativeTimerRef.current);
+        speculativeTimerRef.current = null;
+      }
+      speculativeRef.current?.controller?.abort();
+      speculativeRef.current = null;
       answerValueRef.current = "";
       latestSpeechRef.current = "";
       speechBaseRef.current = "";
-      lastSpeechActivityAtRef.current = null;
       setAnswer("");
       if (!activeAnswerRequestIdRef.current) {
         activeAnswerRequestIdRef.current = createAnswerRequestId();
@@ -5075,8 +5945,23 @@ export default function InterviewSession() {
       userEditedRef.current = false;
 
       if (canRecordAudio()) {
-        const recordingStarted = await recorderRef.current.start({
+        const recorderOptions = {
+          monitorOnly: false,
+          vad: ANSWER_VAD_DEFAULTS,
+          debugAudio: AUDIO_DEBUG,
+          getAudioFlowState: () =>
+            bargeInControllerRef.current.getState().phase,
+          getQuestionId: () => currentQuestionRef.current?.id || null,
           onVoiceActivity: () => speechActivityRef.current?.(),
+          onSpeechEnd: () => {
+            if (phaseRef.current === "question" && wantListeningRef.current) {
+              speechEndAtRef.current = performance.now();
+              if (SMART_ENDPOINT) {
+                smartEndpointRef.current?.onVadSilence(speechEndAtRef.current);
+                resetAnswerSilenceTimerRef.current?.();
+              }
+            }
+          },
           onStateChange: (active) => {
             if (mountedRef.current) {
               setRecordingActive(active);
@@ -5090,8 +5975,27 @@ export default function InterviewSession() {
               );
             }
           },
-        });
+        };
+        const recordingStarted =
+          await recorderRef.current.start(recorderOptions);
         setRecordingActive(recordingStarted);
+
+        if (FAST_LISTEN_START && recordingStarted) {
+          setError("");
+          setTextFallback(false);
+          setIsListening(true);
+          answerListeningStartedRef.current = true;
+          acceptingSpeechRef.current = true;
+          speechBaseRef.current = answerValueRef.current || "";
+          latestSpeechRef.current = "";
+          resetAnswerSilenceTimer();
+          if (recognitionRef.current && !recognitionRunningRef.current) {
+            recognitionRef.current.continuous =
+              phaseRef.current !== "followup-confirmation";
+            recognitionRestartGuardRef.current?.startNow();
+          }
+          return;
+        }
 
         if (!recordingStarted && !recognitionRef.current) {
           setTextFallback(true);
@@ -5134,8 +6038,21 @@ export default function InterviewSession() {
       phaseRef.current !== "followup-confirmation";
 
     try {
-      recognitionRef.current.start();
+      if (phaseRef.current === "question" && recognitionRestartGuardRef.current) {
+        recognitionRestartGuardRef.current.startNow();
+      } else {
+        recognitionRef.current.start();
+      }
     } catch (error) {
+      // v116: "recognition has already started" = it is ALREADY listening.
+      // That is fine - keep going, no error for the candidate.
+      if (error?.name === "InvalidStateError") {
+        setTextFallback(false);
+        setIsListening(true);
+        answerListeningStartedRef.current = true;
+        resetAnswerSilenceTimer();
+        return;
+      }
       console.warn("Speech recognition could not start:", error);
       if (recorderRef.current?.isActive()) {
         setTextFallback(false);
@@ -5706,6 +6623,14 @@ export default function InterviewSession() {
           enabled &&
           raw.eye_ml !== false;
 
+        // v104: screen sharing check - own switch, works without the camera
+        // (ON unless the server says OFF - same rule as the lobby)
+        const screen = raw.screen !== false;
+
+        // v107: full interview video recording (own switches)
+        const recording = raw.recording === true;
+        const recordingAudio = recording && raw.recording_audio !== false;
+
         gazeTrackerRef.current?.setLevel(
           raw.gaze_level
         );
@@ -5719,6 +6644,9 @@ export default function InterviewSession() {
           hand,
           objects,
           eyeML,
+          screen,
+          recording,
+          recordingAudio,
         });
       } catch (err) {
         console.warn(
@@ -6831,6 +7759,47 @@ export default function InterviewSession() {
     setObjectStatus,
   ] = useState("Object check OFF");
 
+  /*
+   * v104: SCREEN SHARING CHECK. The interviewer's switch makes the candidate
+   * share the ENTIRE screen; an overlay waits until they do (and again if
+   * they stop). Every ~12 s a screenshot is checked by the AI on the server.
+   */
+  const screenShare = useScreenShare({
+    required: policy.loaded && policy.screen,
+    sessionId,
+    stopped:
+      phase === "completed" ||
+      phase === "terminated" ||
+      phase === "error",
+    getQuestion: () => gazeTrackerRef.current?.currentQuestion || null,
+  });
+
+  /*
+   * v107: FULL INTERVIEW VIDEO RECORDING. Starts when the interview
+   * starts, uses the monitoring camera, follows the interviewer's
+   * pause / resume / end controls, and is finalised at the end.
+   */
+  const [endedByInterviewer, setEndedByInterviewer] = useState(false);
+  const terminateRef = useRef(null);
+  const recording = useInterviewRecording({
+    enabled: policy.loaded && policy.recording,
+    audio: policy.recordingAudio,
+    sessionId,
+    active:
+      ready &&
+      !["warmup", "error", "completed", "terminated"].includes(phase),
+    ended:
+      phase === "completed" ||
+      phase === "terminated" ||
+      phase === "error",
+    getCameraStream: () => streamRef.current,
+    onEndedByInterviewer: () => {
+      setEndedByInterviewer(true);
+      terminateRef.current?.("ended_by_interviewer");
+    },
+  });
+  terminateRef.current = terminateInterview;
+
   useEffect(() => {
     if (!policy.objects || !sessionId) {
       setObjectStatus("Object check OFF");
@@ -7114,6 +8083,7 @@ export default function InterviewSession() {
 
     return (
       <div className="min-h-screen bg-[#f5f7fa] text-navy-900 flex items-center justify-center p-6 relative overflow-hidden font-sans">
+        <ScreenShareGate share={screenShare} show />
         <div className="max-w-lg w-full bg-white border border-slate-200/80 p-8 rounded-2xl text-center space-y-5 shadow-[var(--shadow-card-hover)] relative z-10">
           <h1 className="text-2xl font-bold text-slate-900">
             Welcome to your interview
@@ -7347,8 +8317,9 @@ export default function InterviewSession() {
           <h1 className="text-2xl font-bold text-slate-900">Interview Ended</h1>
 
           <p className="text-slate-500 text-sm leading-relaxed">
-            The interview was ended because the interview monitoring condition
-            was violated.
+            {endedByInterviewer
+              ? "The interviewer has ended this interview. Thank you for your time."
+              : "The interview was ended because the interview monitoring condition was violated."}
           </p>
 
           <p className="text-xs text-slate-500">
@@ -7365,6 +8336,46 @@ export default function InterviewSession() {
    * COMPLETED
    * ============================================================
    */
+
+  /*
+   * v112: CODING ROUND (CodePad)
+   */
+  if (phase === "coding") {
+    return (
+      <>
+        <CodingWorkspace
+          sessionId={sessionId}
+          onDone={onCodingDone}
+          onScreenEvidence={(reason, stillAway) => screenShare.captureNow?.(reason, stillAway)}
+          topRight={
+            policy.recording && recording.state !== "off" ? (
+              <span
+                className={`rounded-md px-2 py-1 text-[10px] font-bold ${
+                  recording.state === "paused" ? "bg-amber-500 text-white" : "bg-slate-900 text-white"
+                }`}
+              >
+                {recording.state === "paused"
+                  ? "⏸ REC paused by interviewer"
+                  : recording.state === "error"
+                    ? "REC unavailable"
+                    : `⏺ REC ${formatRecTime(recording.seconds)}`}
+              </span>
+            ) : null
+          }
+        />
+        {/* the camera stays on (monitoring + recording) */}
+        <div className="fixed bottom-4 right-4 z-40 w-44 overflow-hidden rounded-xl border-2 border-white bg-black shadow-2xl">
+          <video ref={attachVideo} autoPlay playsInline muted className="h-28 w-full object-cover -scale-x-100" />
+        </div>
+        {violationNotice && (
+          <div className="fixed top-14 left-1/2 z-50 max-w-[92%] -translate-x-1/2 rounded-xl border-2 border-amber-500 bg-amber-100 px-6 py-3 text-center text-lg font-extrabold text-amber-900 shadow-2xl">
+            ⚠ {violationNotice}
+          </div>
+        )}
+        <ScreenShareGate share={screenShare} show />
+      </>
+    );
+  }
 
   if (phase === "completed") {
     return (
@@ -7502,6 +8513,7 @@ export default function InterviewSession() {
 
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-navy-900 font-sans lg:h-screen lg:overflow-hidden">
+      <ScreenShareGate share={screenShare} show={!eyeCal} />
       {/* ML EYE MOVEMENT CALIBRATION: look at each dot (about 35 s) */}
       {eyeCal && (
         <div className="fixed inset-0 z-[60] bg-slate-950">
@@ -7630,6 +8642,26 @@ export default function InterviewSession() {
             {cameraEnabled && (
               <span className="absolute top-3 left-3 px-2 py-1 rounded-md bg-rose-600 text-white text-[10px] font-bold shadow">
                 ● LIVE
+              </span>
+            )}
+
+            {/* v107: interview video recording status */}
+            {policy.recording && recording.state !== "off" && (
+              <span
+                className={`absolute top-3 left-20 px-2 py-1 rounded-md text-[10px] font-bold shadow ${
+                  recording.state === "paused"
+                    ? "bg-amber-500 text-white"
+                    : recording.state === "error"
+                      ? "bg-slate-700 text-white"
+                      : "bg-slate-900/80 text-white"
+                }`}
+                title={recording.error || "This interview is being recorded"}
+              >
+                {recording.state === "paused"
+                  ? "⏸ REC paused by interviewer"
+                  : recording.state === "error"
+                    ? "REC unavailable"
+                    : `⏺ REC ${formatRecTime(recording.seconds)}`}
               </span>
             )}
 

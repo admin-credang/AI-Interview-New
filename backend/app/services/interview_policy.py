@@ -220,6 +220,9 @@ def candidate_can_access(
          (so started / finished interviews never disappear).
     """
 
+    if configuration is not None and is_invited(configuration, user):
+        return True
+
     has_session = (
         db.query(InterviewSession.id)
         .filter(

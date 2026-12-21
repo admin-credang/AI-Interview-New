@@ -14,6 +14,7 @@ class NextQuestionResponse(BaseModel):
 
 class EvaluationResponse(BaseModel):
     answer_id: UUID
+    candidate_skipped: bool = False
 
     relevance: float = Field(..., ge=0, le=100)
     accuracy: float = Field(..., ge=0, le=100)

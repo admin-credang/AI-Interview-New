@@ -52,3 +52,21 @@ class InterviewVoiceTests(unittest.TestCase):
                     get_voice_language_code(voice_name),
                     expected_language,
                 )
+
+    def test_optional_speed_and_pitch_are_preserved(self):
+        result = normalize_voice_config(
+            {
+                "voice_name": DEFAULT_VOICE,
+                "speaking_rate": 1.25,
+                "pitch": 2.5,
+            }
+        )
+        self.assertEqual(result["speaking_rate"], 1.25)
+        self.assertEqual(result["pitch"], 2.5)
+
+    def test_speed_and_pitch_defaults_are_not_added_to_existing_config(self):
+        result = normalize_voice_config({"voice_name": DEFAULT_VOICE})
+        self.assertEqual(
+            result,
+            {"voice_name": DEFAULT_VOICE},
+        )

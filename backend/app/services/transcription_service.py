@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import time
+import wave
+from io import BytesIO
 from pathlib import Path
 
 from app.config import settings
@@ -25,7 +27,8 @@ FALLBACK_MODEL = "whisper-1"
 # live transcript, so the interview never hangs on "Transcribing...".
 # Override with STT_TOTAL_BUDGET_SECONDS in .env (e.g. 3 or 5).
 # ---------------------------------------------------------------------------
-STT_TOTAL_BUDGET_S = float(os.getenv("STT_TOTAL_BUDGET_SECONDS", "4.5"))
+# v105: 4.5 -> 2.8 s (the browser waits 3 s, then uses its live transcript)
+STT_TOTAL_BUDGET_S = float(os.getenv("STT_TOTAL_BUDGET_SECONDS", "2.8"))
 # a fallback model is only tried when at least this much time is left
 STT_MIN_ATTEMPT_S = float(os.getenv("STT_MIN_ATTEMPT_SECONDS", "1.5"))
 
@@ -196,6 +199,44 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
+def estimate_audio_duration_ms(
+    audio_bytes: bytes,
+    content_type: str | None = None,
+) -> int:
+    if audio_container(audio_bytes) == "wav":
+        try:
+            with wave.open(BytesIO(audio_bytes), "rb") as audio:
+                frame_rate = audio.getframerate()
+                if frame_rate > 0:
+                    return round(audio.getnframes() * 1000 / frame_rate)
+        except (wave.Error, EOFError):
+            pass
+
+    # MediaRecorder is configured for 32 kbps; this is a conservative
+    # duration estimate for compressed uploads when client VAD timing is absent.
+    return max(1, round(len(audio_bytes) * 8 * 1000 / 32_000))
+
+
+def transcript_implausibility_reason(
+    transcript: str,
+    speech_ms: int,
+) -> str | None:
+    words = _word_count(transcript)
+    if (
+        speech_ms < settings.min_speech_ms_for_long_text
+        and words > 8
+    ):
+        return "too_many_words_for_short_speech"
+    if (
+        words >= settings.min_words_for_rate_check
+        and speech_ms > 0
+        and words / (speech_ms / 1000)
+        > settings.max_words_per_speech_second
+    ):
+        return "words_per_speech_second_exceeded"
+    return None
+
+
 def is_degenerate_transcript(text: str) -> bool:
     """Detect an obvious repeated phrase loop in a transcript."""
     words = re.findall(r"[\w']+", (text or "").lower())
@@ -233,6 +274,8 @@ def _best_transcript(
     filename: str | None = None,
     content_type: str | None = None,
     request_id: str = "untracked",
+    question: str | None = None,
+    budget_s: float | None = None,
 ) -> str:
     global _ACCOUNT_DOWN_UNTIL
 
@@ -267,7 +310,8 @@ def _best_transcript(
     ]
 
     attempts = [primary] + fallbacks
-    deadline = time.perf_counter() + STT_TOTAL_BUDGET_S
+    # v111: Live Guard is not time-critical and may give a longer budget
+    deadline = time.perf_counter() + (budget_s or STT_TOTAL_BUDGET_S)
 
     for attempt_number, (model, opts) in enumerate(
         attempts,
@@ -388,6 +432,8 @@ def transcribe_answer_audio(
     content_type: str | None,
     filename: str | None,
     request_id: str | None = None,
+    question: str | None = None,
+    budget_s: float | None = None,
 ) -> str:
     """Return the full, cleaned transcript of one recorded answer."""
     if len(audio_bytes) < MIN_AUDIO_BYTES:
@@ -415,6 +461,8 @@ def transcribe_answer_audio(
             audio_filename,
             content_type,
             request_id=request_id,
+            question=question,
+            budget_s=budget_s,
         )
 
     except Exception as error:

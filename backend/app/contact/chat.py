@@ -199,7 +199,46 @@ def ai_reply(messages: list[ChatMessage]) -> str:
     text = str(response.output_text or "").strip()
     if not text:
         raise RuntimeError("empty reply")
-    return text[:2500]
+    return text[:4000]
+
+
+TECH_OFFLINE = ("Thank you for your question. I answer general technical questions with the help of our AI service, "
+                "which is unavailable at the moment - please try again in a little while. Meanwhile, I would be glad "
+                "to help with how AI Interview works, our plans, or demos, or you may reach our team at /contact.")
+
+GREETING_RE = re.compile(r"^(hi|hello|hey|vanakkam|namaste|hai|good (morning|afternoon|evening))\b[\s!.,]*$", re.I)
+
+
+def kb_answer(retrieval: "rag.Retrieval") -> str:
+    """Offline answer: the best matching knowledge-base section, as written."""
+    chunk = retrieval.hits[0].chunk
+    text = chunk.text
+    if len(text) > 1200:
+        text = text[:1200].rsplit("\n", 1)[0] + "\n..."
+    return f"**{chunk.heading}**\n{text}"
+
+
+def offline_answer(question: str, retrieval: "rag.Retrieval | None") -> tuple[str, str]:
+    """No key / AI error: greeting -> matching knowledge section -> built-in FAQ -> polite fallback."""
+    if GREETING_RE.search(question.strip().lower()):
+        return faq_answer(question), "faq"
+    platform_question = re.search(
+        r"\b(?:zoom|google meet|microsoft teams|teams)\b", question, re.I
+    )
+    capability_question = re.search(
+        r"\b(?:work|works|working|support|supported|compatible|compatibility|integrat\w*|use|connect)\b",
+        question, re.I
+    )
+    demo_question = re.search(
+        r"\b(?:demo|trial|walkthrough|book|schedule)\b", question, re.I
+    )
+    if platform_question and capability_question and not demo_question:
+        return faq_answer(question), "faq"
+    if retrieval and retrieval.found and (retrieval.app_question or retrieval.hits[0].bm25 >= 4):
+        return kb_answer(retrieval), "kb"
+    if TECH_RE.search(question) and not (retrieval and retrieval.app_question):
+        return TECH_OFFLINE, "faq"
+    return faq_answer(question), "faq"
 
 
 router = APIRouter(prefix="/contact", tags=["Contact Us"])

@@ -3,9 +3,10 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Avatar, Card, EmptyState, Field, LineTabs, PageHeader, Table } from "../../components/ui";
 import { IconBriefcase, IconLayers, IconPlus, IconSettings, IconUsers } from "../../components/dashboard/icons";
-import { ErrorBox, JobStatusPill, Loading, fmtDate, inputCls } from "../../components/recruitment/common";
+import { ErrorBox, JobStatusPill, Loading, SkillChips, fmtDate, inputCls } from "../../components/recruitment/common";
 import companyService, { errorText } from "../../services/companyService";
 import jobService from "../../services/jobService";
+import { RoundsEditor } from "../pipeline/PipelineSettings";
 import RecruitSettingsPanel from "../../components/recruitment/RecruitSettingsPanel";
 
 export default function CompanyDetails() {
@@ -14,7 +15,7 @@ export default function CompanyDetails() {
   const [company, setCompany] = useState(null);
   const [jobs, setJobs] = useState([]);
   const [members, setMembers] = useState([]);
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState("jobs");
   const [error, setError] = useState("");
   const [invite, setInvite] = useState({ email: "", role: "recruiter" });
   const [busy, setBusy] = useState(false);
@@ -54,7 +55,7 @@ export default function CompanyDetails() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Recruitment · Companies"
+        eyebrow="Client Settings"
         title={company.name}
         icon={IconLayers}
         description={[company.industry, company.location].filter(Boolean).join(" · ") || undefined}
@@ -66,14 +67,19 @@ export default function CompanyDetails() {
           </>
         }
       />
-      {company.archived_at && <ErrorBox>This company is archived. Restore it from Companies → Archived.</ErrorBox>}
+      {company.archived_at && <ErrorBox>This company is archived. Restore it from Client Settings → Archived.</ErrorBox>}
       <LineTabs
-        tabs={[{ id: "overview", label: "Overview", icon: IconLayers }, { id: "jobs", label: `Jobs (${jobs.length})`, icon: IconBriefcase }, { id: "team", label: `Team (${members.length})`, icon: IconUsers }, { id: "settings", label: "Hiring settings", icon: IconSettings }]}
+        tabs={[
+          { id: "jobs", label: `Jobs & skills (${jobs.length})`, icon: IconBriefcase }, { id: "rounds", label: "Interview rounds", icon: IconLayers },
+          { id: "settings", label: "Autopilot & messages", icon: IconSettings }, { id: "team", label: `Team (${members.length})`, icon: IconUsers },
+          { id: "overview", label: "About", icon: IconLayers },
+        ]}
         value={tab}
         onChange={setTab}
       />
       <ErrorBox>{error}</ErrorBox>
 
+      {tab === "rounds" && <RoundsEditor embeddedCompany={company.id} jobs={jobs} readOnly={!canEdit} />}
       {tab === "settings" && <RecruitSettingsPanel companyId={company.id} jobs={jobs} />}
 
       {tab === "overview" && (
@@ -114,15 +120,15 @@ export default function CompanyDetails() {
           {jobs.length === 0 ? (
             <div className="p-6"><EmptyState icon={<IconBriefcase />} title="No jobs yet" action={canEdit ? <Link to={`/dashboard/jobs/new?company=${company.id}`} className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700"><IconPlus /> Create a job</Link> : null} /></div>
           ) : (
-            <Table head={["Job", "Location", "Positions", "Applications", "Status", "Deadline"]}>
+            <Table head={["Job", "Required skills", "Experience", "Candidates", "Status", ""]}>
               {jobs.map((j) => (
                 <tr key={j.id} className="hover:bg-slate-50/70">
                   <td className="px-5 py-3"><Link to={`/dashboard/jobs/${j.id}`} className="font-semibold text-navy-900 hover:text-brand-700">{j.title}</Link><div className="text-xs text-slate-500">{j.department || "—"}</div></td>
-                  <td className="px-5 py-3 text-slate-600">{j.location || "—"}</td>
-                  <td className="px-5 py-3 text-slate-600">{j.open_positions}</td>
+                  <td className="px-5 py-3">{j.required_skills?.length ? <SkillChips skills={j.required_skills} /> : <span className="text-xs text-amber-700">Add skills to get an ATS score</span>}</td>
+                  <td className="px-5 py-3 text-slate-600">{j.experience_required || "—"}</td>
                   <td className="px-5 py-3 text-slate-600">{j.applications_count}</td>
                   <td className="px-5 py-3"><JobStatusPill status={j.status} /></td>
-                  <td className="px-5 py-3 text-slate-600">{fmtDate(j.deadline)}</td>
+                  <td className="whitespace-nowrap px-5 py-3 text-right"><Link to={`/dashboard/pipeline?job=${j.id}`} className="font-semibold text-brand-700">Pipeline</Link>{canEdit && <> · <Link to={`/dashboard/jobs/${j.id}/edit`} className="font-semibold text-brand-700">Edit</Link></>}</td>
                 </tr>
               ))}
             </Table>

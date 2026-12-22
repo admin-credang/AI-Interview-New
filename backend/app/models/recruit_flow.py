@@ -32,7 +32,7 @@ def _fk(table, nullable=False, ondelete="CASCADE"):
     return mapped_column(UUID(as_uuid=True), ForeignKey(f"{table}.id", ondelete=ondelete), nullable=nullable, index=True)
 
 
-STAGE_KINDS = ("applied", "screening", "ai_interview", "interview", "assignment", "offer", "hired", "rejected", "other")
+STAGE_KINDS = ("applied", "screening", "ai_interview", "interview", "assignment", "offer", "onboarding", "hired", "rejected", "other")
 STAGE_ACTIONS = ("none", "send_ai_interview", "schedule_interview", "send_assignment", "send_email", "create_offer")
 
 

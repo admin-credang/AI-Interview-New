@@ -7,11 +7,8 @@ import {
   IconAlert,
   IconBarChart,
   IconBell,
-  IconBriefcase,
   IconBuilding,
   IconCalendar,
-  IconCheckCircle,
-  IconClock,
   IconFileText,
   IconMic,
   IconChevronDown,
@@ -20,7 +17,6 @@ import {
   IconHelp,
   IconLayers,
   IconLogOut,
-  IconMail,
   IconMenu,
   IconPlus,
   IconSearch,
@@ -28,10 +24,10 @@ import {
   IconShield,
   IconSparkles,
   IconUserCircle,
-  IconUsers,
   IconX,
 } from "./icons";
 import BrandMark from "../BrandMark";
+import { notificationService } from "../../services/recruitFlowService";
 
 // ============================================================
 // SIDEBAR ITEMS  ->  each one points to an EXISTING route
@@ -61,16 +57,7 @@ const INTERVIEWER_NAV = [
     section: "Hiring",
     items: [
       { to: "/dashboard/pipeline", label: "Hiring Pipeline", icon: IconLayers, badge: "New" },
-      { to: "/dashboard/companies", label: "Companies", icon: IconBuilding },
-      { to: "/dashboard/jobs", label: "Jobs", icon: IconBriefcase },
-      { to: "/dashboard/ats/candidates", label: "Candidates", icon: IconUsers },
-      { to: "/dashboard/ai-inbox", label: "AI Inbox", icon: IconSparkles },
-      { to: "/dashboard/schedule", label: "Interview Rounds", icon: IconCalendar },
-      { to: "/dashboard/offers", label: "Offers", icon: IconMail },
-      { to: "/dashboard/onboarding", label: "Onboarding", icon: IconCheckCircle },
-      { to: "/dashboard/reminders", label: "Reminders", icon: IconClock },
-      { to: "/dashboard/recruit-notifications", label: "Hiring Updates", icon: IconBell },
-      { to: "/dashboard/recruit-reports", label: "Hiring Reports", icon: IconBarChart },
+      { to: "/dashboard/companies", label: "Client Settings", icon: IconBuilding },
     ],
   },
   {
@@ -110,13 +97,13 @@ const CANDIDATE_NAV = [
 ];
 
 const PAGE_TITLES = [
-  ["/dashboard/pipeline/settings", "Pipeline Settings"],
+  ["/dashboard/pipeline/settings", "Interview Rounds"],
   ["/dashboard/pipeline", "Hiring Pipeline"],
-  ["/dashboard/companies", "Companies"],
+  ["/dashboard/companies", "Client Settings"],
   ["/dashboard/jobs", "Jobs"],
   ["/dashboard/ats/candidates", "Candidates"],
   ["/dashboard/ai-inbox", "AI Inbox"],
-  ["/dashboard/schedule", "Interview Rounds"],
+  ["/dashboard/schedule", "Interview Schedule"],
   ["/dashboard/offers", "Offers"],
   ["/dashboard/onboarding", "Onboarding"],
   ["/dashboard/reminders", "Reminders"],
@@ -253,6 +240,22 @@ export default function DashboardLayout() {
   } = useDashboard();
 
   const NAV = isInterviewer ? INTERVIEWER_NAV : CANDIDATE_NAV;
+
+  const [hiringNews, setHiringNews] = useState([]); // unread pipeline updates, shown in the bell
+  useEffect(() => {
+    if (!isInterviewer) return undefined;
+    let alive = true;
+    notificationService.list({ unread: true }).then((r) => alive && setHiringNews(r)).catch(() => {});
+    return () => { alive = false; };
+  }, [isInterviewer, location.pathname]);
+  const bell = [
+    ...hiringNews.slice(0, 30).map((n) => ({ id: n.id, to: n.link || "/dashboard/recruit-notifications", text: n.title, hiring: true })),
+    ...notifications,
+  ];
+  const openNews = (n) => {
+    if (n.hiring) { notificationService.read(n.id).catch(() => {}); setHiringNews((r) => r.filter((x) => x.id !== n.id)); }
+    navigate(n.to);
+  };
 
   const [showNotifications, setShowNotifications] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
@@ -455,9 +458,9 @@ export default function DashboardLayout() {
                   className="relative rounded-xl border border-white/15 bg-white/10 p-2 text-white shadow-[0_3px_0_rgba(0,0,0,0.25)] transition hover:bg-white/20"
                 >
                   <IconBell />
-                  {notifications.length > 0 && (
+                  {bell.length > 0 && (
                     <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-fuchsia-500 px-1 text-[10px] font-bold text-white ring-2 ring-white">
-                      {notifications.length}
+                      {bell.length}
                     </span>
                   )}
                 </button>
@@ -466,18 +469,18 @@ export default function DashboardLayout() {
                   <div className="ui-card ui-fade-up absolute right-0 z-50 mt-2 w-80 overflow-hidden p-0 text-navy-900">
                     <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
                       <h4 className="text-sm font-bold">Notifications</h4>
-                      <span className="ui-pill bg-brand-50 text-brand-700">{notifications.length} new</span>
+                      <span className="ui-pill bg-brand-50 text-brand-700">{bell.length} new</span>
                     </div>
 
-                    {notifications.length === 0 ? (
+                    {bell.length === 0 ? (
                       <p className="px-4 py-8 text-center text-xs text-slate-500">You're all caught up.</p>
                     ) : (
                       <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
-                        {notifications.map((n) => (
+                        {bell.map((n) => (
                           <button
                             data-plain
                             key={n.id}
-                            onClick={() => navigate(n.to)}
+                            onClick={() => openNews(n)}
                             className="flex w-full gap-3 px-4 py-3 text-left text-xs leading-relaxed text-slate-600 transition hover:bg-brand-50/60"
                           >
                             <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-brand-500" />

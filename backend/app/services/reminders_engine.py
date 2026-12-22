@@ -68,7 +68,7 @@ def compute(db: Session, company_ids) -> list[dict]:
                             "stage": st.name, "due_at": due, "first_at": due - c.get("lead", 0) * HOUR, "cfg": c, **info})
 
             after = lambda kind, t: t + (T.get(kind, {}).get("due_after", 24)) * HOUR  # noqa: E731
-            if a.status == "hired" or st.kind == "hired":
+            if a.status == "hired" or st.kind in ("onboarding", "hired"):
                 if db.query(OnboardingTask.id).filter(OnboardingTask.application_id == a.id,
                                                       OnboardingTask.status.in_(("pending", "rejected"))).first():
                     add("documents", after("documents", start))

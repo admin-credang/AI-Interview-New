@@ -38,11 +38,11 @@ export default function CompanyList() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Recruitment"
-        title="Companies"
+        eyebrow="Hiring"
+        title="Client Settings"
         icon={IconLayers}
-        description="The companies you hire for. Each company has its own jobs, candidates and team, and nobody outside the team can see them."
-        actions={<><Link to="/dashboard/hiring/pipeline" className="ui-btn-ghost">Previous pipeline</Link><ImportExisting onDone={() => setReload((n) => n + 1)} /><Link to="/dashboard/companies/new" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700"><IconPlus /> New company</Link></>}
+        description="The companies you hire for. Open one to set its jobs, skills, interview rounds, pass marks and AI Autopilot."
+        actions={<><Link to="/dashboard/hiring/pipeline" className="ui-btn-ghost">Previous pipeline</Link><ImportExisting onDone={() => setReload((n) => n + 1)} /><Link to="/dashboard/companies/new" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700"><IconPlus /> New client</Link></>}
       />
       <div className="flex flex-wrap items-center gap-3">
         <SegTabs tabs={[{ id: "active", label: "Active" }, { id: "archived", label: "Archived" }]} value={tab} onChange={setTab} />

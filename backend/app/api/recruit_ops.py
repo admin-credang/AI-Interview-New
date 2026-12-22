@@ -690,6 +690,7 @@ def review_task(tid: UUID, body: ReviewIn, db: Session = Depends(get_db), user: 
                     candidate=cand, email=True, sender=user, email_body=msg)
     else:
         flow.notify(db, company_id=a.company_id, kind="onboarding", title=f"Approved: {t.title}", body="", candidate=cand)
+        flow.finish_onboarding(db, user, a)
     db.commit()
     return task_out(t)
 

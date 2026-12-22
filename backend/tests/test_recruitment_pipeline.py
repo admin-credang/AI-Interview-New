@@ -178,7 +178,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept", "signature": "Someone"}).status_code, 400)
         self.ok(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept", "signature": "arun"}))
         ov = self.ok(c.get("/api/portal/overview"))
-        self.assertEqual(ov["applications"][0]["stage"], "Hired")
+        self.assertEqual(ov["applications"][0]["stage"], "Onboarding")  # hired only after the documents
         tasks = ov["tasks"]
         self.assertEqual(len(tasks), 7)
         up = next(t for t in tasks if t["kind"] == "upload")
@@ -195,11 +195,22 @@ class Pipeline(unittest.TestCase):
         self.ok(c.post(f"/api/onboarding/tasks/{form['id']}/review", json={"status": "rejected", "note": "IFSC missing"}))
         row = self.ok(c.get("/api/onboarding"))[0]
         self.assertEqual((row["approved"], row["total"]), (2, 7))  # ID proof + offer acknowledged on accept
+        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["status"], "active")
+        self.as_(self.cu)
+        for t in self.ok(c.get("/api/portal/overview"))["tasks"]:
+            if t["status"] != "approved":
+                body = {"response": "ok"} if t["kind"] != "upload" else {"filename": "d.pdf", "content_base64": base64.b64encode(b"%PDF-1.4").decode()}
+                self.ok(c.post(f"/api/portal/tasks/{t['id']}/submit", json=body))
+        self.as_(self.hr)
+        for t in self.ok(c.get(f"/api/onboarding/applications/{app_id}/tasks")):
+            if t["status"] == "submitted":
+                self.ok(c.post(f"/api/onboarding/tasks/{t['id']}/review", json={"status": "approved"}))
+        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["status"], "hired")  # last approval hires
 
         # history + reports + notifications
         h = self.ok(c.get(f"/api/pipeline/applications/{app_id}/history"))
         self.assertEqual([m["to"] for m in h["moves"]],
-                         ["applied", "screening", "ai_interview", "technical", "hr", "offer", "hired"])
+                         ["applied", "screening", "ai_interview", "technical", "hr", "offer", "onboarding", "hired"])
         rep = self.ok(c.get("/api/recruit-reports", params={"company_id": co["id"]}))
         self.assertEqual(rep["totals"]["hired"], 1)
         self.assertEqual(rep["totals"]["offer_acceptance"], 100)
@@ -226,7 +237,7 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(r["job_own"])
         self.assertIn("coding_round", [x["key"] for x in r["stages"]])
         b = self.ok(c.get("/api/pipeline/board", params={"job_id": job["id"]}))
-        self.assertEqual(len(b["columns"]), 8)
+        self.assertEqual(len(b["columns"]), 9)
         self.assertEqual(len(b["columns"][0]["applications"]), 1)
         # company default is unchanged
         self.assertIn("hr", [x["key"] for x in self.ok(c.get("/api/pipeline/stages", params={"company_id": co["id"]}))["stages"]])

@@ -5,7 +5,7 @@ const d = (p) => p.then((r) => r.data);
 
 export const STAGE_KINDS = [
   ["applied", "Applied (first stage)"], ["screening", "Screening"], ["ai_interview", "AI interview"],
-  ["interview", "Interview round (human)"], ["assignment", "Take-home assignment"], ["offer", "Offer"], ["hired", "Hired"], ["rejected", "Rejected"], ["other", "Other"],
+  ["interview", "Interview (human)"], ["assignment", "Take-home assignment"], ["offer", "Offer"], ["onboarding", "Onboarding"], ["hired", "Hired"], ["rejected", "Closed (rejected)"], ["other", "Other"],
 ];
 export const STAGE_ACTIONS = [
   ["none", "Nothing automatic"], ["send_ai_interview", "Send AI interview"], ["schedule_interview", "Ask to schedule an interview"], ["send_assignment", "Send take-home assignment"],
@@ -25,6 +25,10 @@ export const pipelineService = {
   resetJob: (job_id) => d(api.delete("/api/pipeline/stages", { params: { job_id } })),
   board: (job_id) => d(api.get("/api/pipeline/board", { params: { job_id } })),
   move: (appId, body) => d(api.post(`/api/pipeline/applications/${appId}/move`, body)),
+  addResume: async (jobId, file, extra = {}) => {
+    if (file.size > 5 * 1024 * 1024) throw new Error("The file is too large (maximum 5 MB).");
+    return d(api.post(`/api/pipeline/jobs/${jobId}/resumes`, { filename: file.name, content_base64: await fileToBase64(file), ...extra }, { timeout: 90000 }));
+  },
   history: (appId) => d(api.get(`/api/pipeline/applications/${appId}/history`)),
 };
 

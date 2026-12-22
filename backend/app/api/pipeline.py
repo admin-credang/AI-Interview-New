@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from datetime import timezone
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.applications import application_for
@@ -144,6 +147,8 @@ def save_stages(body: StagesIn, db: Session = Depends(get_db), user: User = Depe
         raise HTTPException(400, "The first stage must be the only 'Applied' stage.")
     if kinds.count("hired") != 1 or kinds.count("rejected") != 1:
         raise HTTPException(400, "Keep exactly one 'Hired' stage and one 'Rejected' stage.")
+    if kinds.count("onboarding") > 1:
+        raise HTTPException(400, "Keep only one 'Onboarding' stage.")
     names = [s.name.strip().lower() for s in body.stages]
     if len(set(names)) != len(names):
         raise HTTPException(400, "Two stages have the same name.")
@@ -248,6 +253,7 @@ def board(job_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_
         card = {
             "id": str(a.id), "candidate_id": str(a.candidate_id), "name": c.name if c else "?",
             "email": c.email if c else "", "title": c.current_title if c else None,
+            "experience_years": c.experience_years if c else None,
             "match_score": a.match_score, "status": a.status, "stage": a.current_stage,
             "days_in_stage": max(0, (now - since).days) if since else 0,
             "next_interview": flow.aware(upcoming[0].start_at).isoformat() if upcoming else None,
@@ -259,7 +265,8 @@ def board(job_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_
     for v in cols.values():
         v.sort(key=lambda x: -(x["match_score"] or -1))
     return {
-        "job": {"id": str(job.id), "title": job.title, "company_id": str(job.company_id), "status": job.status},
+        "job": {"id": str(job.id), "title": job.title, "company_id": str(job.company_id),
+                "company_name": flow.company_name(db, job.company_id), "status": job.status},
         "job_own": flow.job_has_own(db, job.id),
         "columns": _with_extra_cols([{**flow.stage_dict(s), "applications": cols[s.key]} for s in stages], extra_cols, cols),
         "unknown": unknown,
@@ -423,6 +430,62 @@ def sync(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     n = flow.sync_ai(db, access.my_company_ids(db, user))
     db.commit()
     return {"ok": True, "updated": n}
+
+
+# ================================================================ resumes straight into a job's pipeline
+
+class ResumeIntakeIn(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_base64: str = Field(..., min_length=10)
+    # only needed when they can't be read from the resume
+    name: str | None = Field(None, max_length=160)
+    email: str | None = Field(None, max_length=254)
+
+
+@router.post("/jobs/{job_id}/resumes", status_code=201)
+def add_resume(job_id: UUID, body: ResumeIntakeIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """One resume -> candidate + application + ATS score. Never overwrites somebody already in this job."""
+    from app.api.candidates import MAX_RESUME, apply_to_job, store_resume
+    from app.services import resume_parsing
+    from app.services.email_ownership import owns_email
+    from app.services.resume_service import ResumeError, extract_resume_text
+
+    job = _job(db, user, job_id, "recruiter")
+    if job.status in ("closed", "archived"):
+        raise HTTPException(400, f"This job is {job.status}.")
+    try:
+        data = base64.b64decode(body.content_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(422, "The file could not be read.") from None
+    if len(data) > MAX_RESUME:
+        raise HTTPException(413, "The file is too large (maximum 5 MB).")
+    try:
+        text = extract_resume_text(data)
+    except ResumeError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    found = resume_parsing.parse_rules(text)
+    email = (body.email or found.get("email") or "").strip().lower()
+    if not flow.EMAIL_RE.match(email):
+        raise HTTPException(422, "No e-mail address found in this resume. Type it in and try again.")
+    name = (body.name or found.get("name") or email.split("@")[0]).strip()[:160]
+
+    cand = db.query(Candidate).filter(Candidate.company_id == job.company_id, func.lower(Candidate.email) == email).first()
+    if cand and db.query(Application.id).filter(Application.candidate_id == cand.id, Application.job_id == job.id).first():
+        raise HTTPException(409, f"{cand.name} ({email}) is already in this pipeline.")
+    if cand is None:
+        login = db.query(User).filter(func.lower(User.email) == email).first()
+        cand = Candidate(company_id=job.company_id, name=name, email=email, source="Resume upload", created_by=user.id,
+                         user_id=login.id if login and login.role == "candidate" and owns_email(db, login) else None)
+        db.add(cand)
+        db.flush()
+        access.log(db, company_id=job.company_id, candidate_id=cand.id, actor=user, action="created",
+                   message=f"Candidate added from a resume by {user.name}")
+    store_resume(db, cand, body.filename, data, actor=user)
+    a = apply_to_job(db, user, cand, job, source="Resume upload")
+    db.commit()
+    return {"application_id": str(a.id), "candidate_id": str(cand.id), "name": cand.name, "email": cand.email,
+            "match_score": a.match_score, "match_details": a.match_details or {}, "stage": a.current_stage}
 
 
 _ = timezone  # (kept for type hints in callers)

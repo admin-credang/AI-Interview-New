@@ -39,19 +39,21 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 DEFAULT_STAGES = [
     {"key": "applied", "name": "Applied", "kind": "applied", "color": "slate",
      "automation": {"action": "none", "auto_advance_score": 70, "reject_below": 30, "notify_candidate": False}},
-    {"key": "screening", "name": "Screening", "kind": "screening", "color": "sky",
+    {"key": "screening", "name": "Resume Screening", "kind": "screening", "color": "sky",
      "automation": {"action": "none", "notify_candidate": True}},
-    {"key": "ai_interview", "name": "AI Interview", "kind": "ai_interview", "color": "violet",
+    {"key": "ai_interview", "name": "AI Video Interview", "kind": "ai_interview", "color": "violet",
      "automation": {"action": "send_ai_interview", "require_approval": True, "pass_score": 60, "notify_candidate": False}},
-    {"key": "technical", "name": "Technical Interview", "kind": "interview", "color": "indigo",
+    {"key": "technical", "name": "Technical Round", "kind": "interview", "color": "indigo",
      "automation": {"action": "schedule_interview", "interview_kind": "technical", "notify_candidate": True}},
-    {"key": "hr", "name": "HR Interview", "kind": "interview", "color": "amber",
+    {"key": "hr", "name": "HR Round", "kind": "interview", "color": "amber",
      "automation": {"action": "schedule_interview", "interview_kind": "hr", "notify_candidate": True}},
     {"key": "offer", "name": "Offer", "kind": "offer", "color": "emerald",
      "automation": {"action": "create_offer", "notify_candidate": False}},
+    {"key": "onboarding", "name": "Onboarding", "kind": "onboarding", "color": "brand",
+     "automation": {"action": "none", "notify_candidate": False}},
     {"key": "hired", "name": "Hired", "kind": "hired", "color": "green",
      "automation": {"action": "none", "notify_candidate": True}},
-    {"key": "rejected", "name": "Rejected", "kind": "rejected", "color": "rose",
+    {"key": "rejected", "name": "Closed", "kind": "rejected", "color": "rose",
      "automation": {"action": "none", "notify_candidate": False}},
 ]
 
@@ -263,7 +265,8 @@ def move(db: Session, user: User | None, a: Application, to_key: str, *, note: s
                 "We wish you the very best.\n")
     elif target.kind == "hired":
         subject = f"Welcome to {ctx['company']}!"
-        body = f"Hi {cand.name},\n\nCongratulations - you've been hired as {job.title}. Your onboarding checklist is in the candidate portal.\n"
+        body = (f"Hi {cand.name},\n\nCongratulations - you've been hired as {job.title}."
+                + ("" if old is not None and old.kind == "onboarding" else " Your onboarding checklist is in the candidate portal.") + "\n")
     else:
         subject = render(auto.get("email_subject") or "Your application moved to {stage}", ctx)
         body = render(auto.get("email_body") or "Hi {name},\n\nGood news - your application for {job} at {company} has moved to the {stage} stage.\n", ctx)
@@ -274,7 +277,7 @@ def move(db: Session, user: User | None, a: Application, to_key: str, *, note: s
         notify(db, company_id=a.company_id, kind="stage", title=subject, body=body, candidate=cand,
                email=True, sender=user, email_subject=subject, email_body=body)
 
-    if target.kind == "hired":
+    if target.kind in ("onboarding", "hired"):
         ensure_onboarding(db, a, cand)
     if run_automation:
         on_enter(db, user, a, target, cand, job, background_tasks)
@@ -543,7 +546,7 @@ def autopilot_advance(db: Session, a: Application, nxt, note: str) -> bool:
     Never into Rejected / Hired, and never sends an offer (the Offer stage only asks a person)."""
     from app.services.recruit_extra import settings_for
 
-    if nxt is None or nxt.kind in ("rejected", "hired") or a.status != "active":
+    if nxt is None or nxt.kind in ("rejected", "onboarding", "hired") or a.status != "active":
         return False
     if not settings_for(db, a.company_id).get("autopilot", False):
         return False
@@ -586,3 +589,22 @@ def ensure_onboarding(db: Session, a: Application, cand: Candidate) -> int:
                               kind=kind, description=desc, position=i, due_date=now() + timedelta(days=7)))
     db.flush()
     return len(DEFAULT_ONBOARDING)
+
+
+def after_offer_stage(stages) -> PipelineStage | None:
+    """Where an accepted offer goes: Onboarding, or straight to Hired when the company has no such stage."""
+    return next((s for s in stages if s.kind == "onboarding"), None) or next((s for s in stages if s.kind == "hired"), None)
+
+
+def finish_onboarding(db: Session, user: User, a: Application, background_tasks: BackgroundTasks | None = None) -> bool:
+    """Every required document approved -> Hired."""
+    stages = stages_for_app(db, a)
+    cur, hired = stage_of(stages, a.current_stage), next((s for s in stages if s.kind == "hired"), None)
+    if cur is None or cur.kind != "onboarding" or hired is None:
+        return False
+    db.flush()
+    tasks = db.query(OnboardingTask).filter(OnboardingTask.application_id == a.id, OnboardingTask.required.is_(True)).all()
+    if not tasks or any(t.status != "approved" for t in tasks):
+        return False
+    move(db, user, a, hired.key, note="All onboarding documents approved", background_tasks=background_tasks)
+    return True

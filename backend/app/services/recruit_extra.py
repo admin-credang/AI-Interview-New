@@ -151,7 +151,7 @@ def stages_with_extras(db: Session, base: list, application_id) -> list:
                              automation=x.automation or {}, job_id=None, extra=True)
         idx = next((i for i, s in enumerate(out) if s.key == x.after_key), None)
         if idx is None:
-            idx = next((i - 1 for i, s in enumerate(out) if s.kind in ("offer", "hired")), len(out) - 2)
+            idx = next((i - 1 for i, s in enumerate(out) if s.kind in ("offer", "onboarding", "hired")), len(out) - 2)
         out.insert(idx + 1, st)
     return out
 

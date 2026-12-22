@@ -178,10 +178,10 @@ def test_import_keeps_everything_and_never_duplicates(db, old):
     assert [(c.id, c.stage_id, c.status, dict(c.data)) for c in db.query(LcCandidate).all()] == before
 
     stages = [s.name for s in db.query(PipelineStage).order_by(PipelineStage.position).all()]
-    assert stages == ["Applied", "Aptitude test", "AI video", "Tech panel", "Offer", "Hired", "Rejected"]
+    assert stages == ["Applied", "Aptitude test", "AI video", "Tech panel", "Offer", "Onboarding", "Hired", "Closed"]
     apps = {c.name: a for a, c in db.query(Application, Candidate).join(Candidate, Candidate.id == Application.candidate_id).all()}
     assert {n: (a.current_stage, a.status) for n, a in apps.items()} == {
-        "Asha": ("ai_video", "active"), "Bala": ("offer", "active"), "Chitra": ("hired", "hired"),
+        "Asha": ("ai_video", "active"), "Bala": ("offer", "active"), "Chitra": ("onboarding", "active"),
         "Dev": ("rejected", "rejected"), "Farah": ("x_culture_chat", "active")}
     assert db.query(Job).filter(Job.title == "Frontend Engineer").one().required_skills == ["React", "CSS"]
     assert db.query(ApplicationRound).one().after_key == "tech_panel"
@@ -239,3 +239,37 @@ def test_apply_cannot_overwrite_a_profile_owned_by_someone_else(db):
         portal.apply(body, db, person(db, "priya@mail.com", password_hash="x"))
     assert exc.value.status_code == 403
     assert db.get(Candidate, cand.id).resume_filename is None
+
+
+# ---------------------------------------------------------------- resumes straight into the pipeline
+
+def test_resume_becomes_a_scored_candidate_once(db):
+    from app.api import pipeline
+    from app.services import resume_parsing, resume_service
+
+    cand = recruiter_added(db, "someone@mail.com")
+    hr = db.get(User, cand.created_by)
+    job = Job(id=uuid.uuid4(), company_id=cand.company_id, title="Dev", status="open", required_skills=["Python", "Go"], created_by=hr.id)
+    db.add(job)
+    db.commit()
+    text = {"value": "Asha Rao\nasha@mail.com\nPython developer, 3 years"}
+    body = pipeline.ResumeIntakeIn(filename="asha.pdf", content_base64=base64.b64encode(PDF).decode())
+    with mock.patch.object(resume_service, "extract_resume_text", lambda _d: text["value"]), \
+         mock.patch("app.api.candidates.extract_resume_text", lambda _d: text["value"]), \
+         mock.patch.object(resume_parsing, "parse_ai", return_value=None):
+        out = pipeline.add_resume(job.id, body, db, hr)
+        assert (out["name"], out["email"], out["match_score"]) == ("Asha Rao", "asha@mail.com", 50)
+        assert out["match_details"]["missing"] == ["Go"]
+        with pytest.raises(HTTPException) as exc:
+            pipeline.add_resume(job.id, body, db, hr)
+        assert exc.value.status_code == 409
+
+        text["value"] = "Resume without contact details, Python"
+        with pytest.raises(HTTPException) as exc:
+            pipeline.add_resume(job.id, body, db, hr)
+        assert exc.value.status_code == 422 and "e-mail" in exc.value.detail
+        assert pipeline.add_resume(job.id, body.model_copy(update={"email": "typed@mail.com"}), db, hr)["email"] == "typed@mail.com"
+
+        with pytest.raises(HTTPException) as exc:  # another recruiter's job
+            pipeline.add_resume(job.id, body, db, person(db, "rival@x.com", "interviewer"))
+        assert exc.value.status_code == 404

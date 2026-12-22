@@ -10,12 +10,18 @@ import jobService from "../../services/jobService";
 import { STAGE_ACTIONS, STAGE_KINDS, aiInboxService, pipelineService } from "../../services/recruitFlowService";
 
 const COLORS = Object.keys(STAGE_TONE);
+const FIXED = ["applied", "offer", "onboarding", "hired", "rejected"];
+// where the pass mark of a scored round is kept
+const PASS_FIELD = { applied: "auto_advance_score", ai_interview: "pass_score", assignment: "pass_score" };
 
-export default function PipelineSettings() {
+// embedded: shown inside Client Settings for one company, with its own job picker
+export function RoundsEditor({ embeddedCompany = "", jobs = [], readOnly = false }) {
+  const embedded = Boolean(embeddedCompany);
   const [params, setParams] = useSearchParams();
-  const jobId = params.get("job") || "";
+  const [pickedJob, setPickedJob] = useState("");
+  const jobId = embedded ? pickedJob : params.get("job") || "";
   const { companies } = useCompanies();
-  const [companyId, setCompanyId] = useState(params.get("company") || "");
+  const [companyId, setCompanyId] = useState(embeddedCompany || params.get("company") || "");
   const [job, setJob] = useState(null);
   const [data, setData] = useState(null);
   const [rows, setRows] = useState([]);
@@ -68,10 +74,21 @@ export default function PipelineSettings() {
   if (!data) return err ? <ErrorBox>{err}</ErrorBox> : <Loading />;
   return (
     <div className="space-y-6">
-      <PageHeader eyebrow={jobId ? `Pipeline · ${job?.title || ""}` : "Pipeline"} title="Stages & automation" icon={IconSettings}
+      {embedded ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor="ps-scope" className="text-sm font-semibold text-slate-600">Rounds for</label>
+          <select id="ps-scope" className={`${inputCls} max-w-xs`} value={pickedJob} onChange={(e) => { setSaved(""); setOpen(null); setPickedJob(e.target.value); }}>
+            <option value="">Every job in this company</option>
+            {jobs.map((j) => <option key={j.id} value={j.id}>Only {j.title}</option>)}
+          </select>
+          {jobId && <span className="text-sm text-slate-500">{data.job_own ? "This job has its own rounds." : "This job uses the company rounds until you save."}</span>}
+        </div>
+      ) : (
+        <PageHeader eyebrow={jobId ? `Pipeline · ${job?.title || ""}` : "Pipeline"} title="Stages & automation" icon={IconSettings}
         description={jobId ? (data.job_own ? "This job has its own stages." : "This job uses the company pipeline. Save for this job to customise it.") : "The default pipeline for every job in the company."}
         actions={jobId ? <Link to={`/dashboard/pipeline?job=${jobId}`} className="ui-btn-ghost">Back to board</Link> : null} />
-      {!jobId && companies?.length > 1 && (
+      )}
+      {!embedded && !jobId && companies?.length > 1 && (
         <div><label htmlFor="ps-co" className="mr-2 text-sm font-semibold text-slate-600">Company</label>
           <select id="ps-co" className={`${inputCls} inline-block max-w-xs`} value={companyId} onChange={(e) => { setCompanyId(e.target.value); setParams({ company: e.target.value }); }}>
             {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -79,7 +96,8 @@ export default function PipelineSettings() {
       )}
       <ErrorBox>{err}</ErrorBox>
       {saved && <div className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700" role="status">{saved}</div>}
-      <Card title="Stages" description="First stage must be Applied. Keep one Hired and one Rejected stage. AI never rejects or sends offers on its own - those always wait for a person.">
+      <Card title="Stages" description="Applied, Offer, Onboarding, Hired and Closed are fixed. Add, remove or reorder the rounds in between. Closing a candidate and sending an offer always wait for a person.">
+        <fieldset disabled={readOnly} className="contents">
         <ol className="space-y-2">
           {rows.map((r, i) => (
             <li key={r.key || `new-${i}`} className="rounded-xl border border-slate-200">
@@ -88,15 +106,24 @@ export default function PipelineSettings() {
                 <label className="sr-only" htmlFor={`st-name-${i}`}>Stage name</label>
                 <input id={`st-name-${i}`} className={`${inputCls} max-w-[220px]`} value={r.name} onChange={(e) => upd(i, { name: e.target.value })} />
                 <label className="sr-only" htmlFor={`st-kind-${i}`}>Stage type</label>
-                <select id={`st-kind-${i}`} className={`${inputCls} max-w-[180px]`} value={r.kind} disabled={i === 0} onChange={(e) => upd(i, { kind: e.target.value })}>
-                  {STAGE_KINDS.filter(([k]) => i === 0 || k !== "applied").map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                {FIXED.includes(r.kind) ? <span id={`st-kind-${i}`} className="ui-pill bg-slate-100 text-slate-600">Fixed stage</span> : (
+                <select id={`st-kind-${i}`} className={`${inputCls} max-w-[180px]`} value={r.kind} disabled={FIXED.includes(r.kind)} onChange={(e) => upd(i, { kind: e.target.value })}>
+                  {STAGE_KINDS.filter(([k]) => k === r.kind || !FIXED.includes(k)).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
                 </select>
-                <span className="text-xs text-slate-500">{(STAGE_ACTIONS.find(([k]) => k === (r.automation?.action || "none")) || [])[1]}</span>
+                )}
+                {PASS_FIELD[r.kind] && (
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">Pass mark
+                    <input type="number" min="0" max="100" aria-label={`${r.name} pass mark`} className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-sm" value={r.automation?.[PASS_FIELD[r.kind]] ?? (r.kind === "applied" ? 70 : 60)} onChange={(e) => auto(i, { [PASS_FIELD[r.kind]]: e.target.value })} />
+                  </label>
+                )}
+                {!FIXED.includes(r.kind) && <span className="text-xs text-slate-500">{(STAGE_ACTIONS.find(([k]) => k === (r.automation?.action || "none")) || [])[1]}</span>}
                 <span className="ml-auto flex gap-1">
-                  <button data-plain type="button" aria-label="Move up" className="ui-btn-ghost px-2" disabled={i <= 1} onClick={() => moveRow(i, -1)}>↑</button>
-                  <button data-plain type="button" aria-label="Move down" className="ui-btn-ghost px-2" disabled={i === 0 || i === rows.length - 1} onClick={() => moveRow(i, 1)}>↓</button>
+                  {!FIXED.includes(r.kind) && <>
+                  <button data-plain type="button" aria-label="Move up" className="ui-btn-ghost px-2" disabled={i <= 1 || FIXED.includes(r.kind) || FIXED.includes(rows[i - 1].kind)} onClick={() => moveRow(i, -1)}>↑</button>
+                  <button data-plain type="button" aria-label="Move down" className="ui-btn-ghost px-2" disabled={FIXED.includes(r.kind) || FIXED.includes(rows[i + 1]?.kind)} onClick={() => moveRow(i, 1)}>↓</button>
+                  </>}
                   <button data-plain type="button" className="ui-btn-ghost" onClick={() => setOpen(open === i ? null : i)}>{open === i ? "Done" : "Automation"}</button>
-                  {i > 0 && !["hired", "rejected"].includes(r.kind) && <button data-plain type="button" className="ui-btn-ghost text-rose-600" onClick={() => setRows(rows.filter((_, j) => j !== i))}>Remove</button>}
+                  {!FIXED.includes(r.kind) && <button data-plain type="button" className="ui-btn-ghost text-rose-600" onClick={() => setRows(rows.filter((_, j) => j !== i))}>Remove</button>}
                 </span>
               </div>
               {open === i && (
@@ -158,7 +185,12 @@ export default function PipelineSettings() {
               : <button type="button" className="ui-btn" disabled={busy} onClick={() => save(false)}>Save company pipeline</button>}
           </span>
         </div>
+        </fieldset>
       </Card>
     </div>
   );
+}
+
+export default function PipelineSettings() {
+  return <RoundsEditor />;
 }

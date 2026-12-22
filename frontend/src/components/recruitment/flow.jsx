@@ -1,5 +1,6 @@
 // v125: shared pipeline pieces - dialogs (move, schedule, feedback, AI interview, offer) and the
 // per-application panel used on the candidate profile.
+import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { IconX } from "../dashboard/icons";
@@ -16,7 +17,8 @@ export function Modal({ title, onClose, children, wide = false }) {
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
-  return (
+  // on <body>: a page animation (transform) would otherwise clip a fixed layer
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-navy-950/40 p-4 sm:p-8" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div role="dialog" aria-modal="true" aria-label={title} className={`ui-card w-full ${wide ? "max-w-3xl" : "max-w-lg"} p-6`}>
         <div className="mb-4 flex items-center gap-3">
@@ -25,7 +27,8 @@ export function Modal({ title, onClose, children, wide = false }) {
         </div>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

@@ -94,7 +94,7 @@ def overview(db: Session = Depends(get_db), user: User = Depends(get_current_use
         prep = []
         if a.status in ("active", "on_hold", "needs_review"):
             for j, st in enumerate(visible):
-                if st.kind in ("offer", "hired") or (idx is not None and j < idx):
+                if st.kind in ("offer", "onboarding", "hired") or (idx is not None and j < idx):
                     continue
                 stat = "current" if j == idx else "upcoming"
                 prep.append(extra.build_prep_kit(
@@ -111,7 +111,7 @@ def overview(db: Session = Depends(get_db), user: User = Depends(get_current_use
         feedback = [{"id": str(f.id), "round_name": f.round_name, "feedback": {k: v for k, v in (f.feedback or {}).items() if k != "basis"},
                      "shared_at": _iso(f.shared_at)}
                     for f in db.query(RoundFeedback).filter(RoundFeedback.application_id == a.id, RoundFeedback.shared_at.isnot(None)).all()]
-        welcome = {"welcome_kit": cfg.get("welcome_kit"), "day1_plan": cfg.get("day1_plan")} if a.status == "hired" else None
+        welcome = {"welcome_kit": cfg.get("welcome_kit"), "day1_plan": cfg.get("day1_plan")} if a.status == "hired" or (cur and cur.kind == "onboarding") else None
         out_apps.append({
             "prep": prep, "assignments": assignments, "feedback": feedback, "welcome": welcome,
             "id": str(a.id), "job_title": job.title, "company": company.name if company else "",
@@ -216,9 +216,9 @@ def respond(oid: UUID, body: RespondIn, background_tasks: BackgroundTasks,
                 body=o.response_note or "", link="/dashboard/offers", user_ids=flow.recruiter_ids(db, a.company_id))
     if o.status == "accepted":
         job = db.query(Job).filter(Job.id == a.job_id).first()
-        hired = next((s for s in flow.stages_for_app(db, a, job) if s.kind == "hired"), None)
-        if hired and a.current_stage != hired.key:
-            flow.move(db, None, a, hired.key, note="Offer accepted by the candidate", actor_kind="candidate",
+        target = flow.after_offer_stage(flow.stages_for_app(db, a, job))
+        if target and a.current_stage != target.key:
+            flow.move(db, None, a, target.key, note="Offer accepted by the candidate", actor_kind="candidate",
                       notify_candidate=False, background_tasks=background_tasks)
         flow.ensure_onboarding(db, a, cand)
         for t in db.query(OnboardingTask).filter(OnboardingTask.application_id == a.id, OnboardingTask.kind == "acknowledge",

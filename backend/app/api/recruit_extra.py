@@ -139,11 +139,11 @@ class RoundIn(BaseModel):
 @router.post("/api/pipeline/applications/{app_id}/rounds", status_code=201)
 def add_round(app_id: UUID, body: RoundIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     a = application_for(db, user, app_id, "recruiter")
-    if body.kind not in STAGE_KINDS or body.kind in ("applied", "offer", "hired", "rejected"):
+    if body.kind not in STAGE_KINDS or body.kind in ("applied", "offer", "onboarding", "hired", "rejected"):
         raise HTTPException(400, "Choose how this round is run.")
     stages = flow.stages_for_app(db, a)
     cur = flow.stage_of(stages, a.current_stage)
-    if cur is None or cur.kind in ("offer", "hired", "rejected") or a.status in ("rejected", "hired", "withdrawn"):
+    if cur is None or cur.kind in ("offer", "onboarding", "hired", "rejected") or a.status in ("rejected", "hired", "withdrawn"):
         raise HTTPException(400, "Can't add rounds after the offer stage.")
     name = body.name.strip()
     if any(s.name.strip().lower() == name.lower() for s in stages):

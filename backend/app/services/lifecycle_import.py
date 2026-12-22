@@ -95,7 +95,7 @@ def _stages(db: Session, co: Company, rounds: list[LcRound]) -> tuple[list[Pipel
     if not have:
         base = {s["kind"]: s for s in flow.DEFAULT_STAGES}
         plan = [dict(base["applied"])]
-        used = {"applied", "offer", "hired", "rejected"}
+        used = {"applied", "offer", "onboarding", "hired", "rejected"}
         for r in rounds:
             kind, auto = ROUND_KIND[r.kind]
             key = root = flow.slug(r.label)
@@ -109,7 +109,7 @@ def _stages(db: Session, co: Company, rounds: list[LcRound]) -> tuple[list[Pipel
             if r.interview_id:
                 auto["interview_id"] = str(r.interview_id)
             plan.append({"key": key, "name": r.label, "kind": kind, "color": "indigo", "automation": auto})
-        plan += [dict(base["offer"]), dict(base["hired"]), dict(base["rejected"])]
+        plan += [dict(base["offer"]), dict(base["onboarding"]), dict(base["hired"]), dict(base["rejected"])]
         for i, s in enumerate(plan):
             row = PipelineStage(company_id=co.id, job_id=None, key=s["key"], name=s["name"], kind=s["kind"],
                                 color=s["color"], position=i, automation=dict(s["automation"]))
@@ -122,7 +122,7 @@ def _stages(db: Session, co: Company, rounds: list[LcRound]) -> tuple[list[Pipel
         by_kind.setdefault(s.kind, s.key)
     first = flow.first_stage(have).key
     keys = {r.id: by_name.get(r.label.strip().lower()) or by_kind.get(ROUND_KIND[r.kind][0]) or first for r in rounds}
-    keys |= {"applied": first, "offer": by_kind.get("offer", first), "onboarding": by_kind.get("hired", first)}
+    keys |= {"applied": first, "offer": by_kind.get("offer", first), "onboarding": by_kind.get("onboarding") or by_kind.get("hired", first)}
     return have, keys
 
 
@@ -255,7 +255,9 @@ def run(db: Session, user: User, find_company) -> dict:
             if db.query(Application.id).filter(Application.candidate_id == cand.id, Application.job_id == job.id).first():
                 continue
             ob = db.get(LcOnboarding, row.id)
-            finished = row.status == "hired" or row.stage_id == "onboarding"
+            joining = row.status == "active" and row.stage_id == "onboarding"
+            finished = row.status == "hired" or (joining and "onboarding" not in {s.kind for s in stages})
+            hired_key = next((s.key for s in stages if s.kind == "hired"), keys["onboarding"])
             a = Application(candidate_id=cand.id, job_id=job.id, company_id=co.id, current_stage=keys["applied"], source=SOURCE,
                             status="rejected" if row.status == "rejected" else "hired" if finished else "active",
                             applied_at=row.created_at)
@@ -263,7 +265,7 @@ def run(db: Session, user: User, find_company) -> dict:
             db.add(a)
             db.flush()
             where = _extra_rounds(db, a, data, keys, user)
-            a.current_stage = rejected if row.status == "rejected" else keys["onboarding"] if finished else where.get(row.stage_id, keys["applied"])
+            a.current_stage = rejected if row.status == "rejected" else hired_key if finished else where.get(row.stage_id, keys["applied"])
             db.add(StageMove(application_id=a.id, company_id=co.id, from_stage=None, to_stage=a.current_stage,
                              actor_id=user.id, actor_kind="system", note="Imported from the previous pipeline"))
             for evt in reversed(data.get("history") or []):

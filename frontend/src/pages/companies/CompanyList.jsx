@@ -42,7 +42,7 @@ export default function CompanyList() {
         title="Companies"
         icon={IconLayers}
         description="The companies you hire for. Each company has its own jobs, candidates and team, and nobody outside the team can see them."
-        actions={<><ImportExisting onDone={() => setReload((n) => n + 1)} /><Link to="/dashboard/companies/new" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700"><IconPlus /> New company</Link></>}
+        actions={<><Link to="/dashboard/hiring/pipeline" className="ui-btn-ghost">Previous pipeline</Link><ImportExisting onDone={() => setReload((n) => n + 1)} /><Link to="/dashboard/companies/new" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700"><IconPlus /> New company</Link></>}
       />
       <div className="flex flex-wrap items-center gap-3">
         <SegTabs tabs={[{ id: "active", label: "Active" }, { id: "archived", label: "Archived" }]} value={tab} onChange={setTab} />

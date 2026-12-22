@@ -102,3 +102,23 @@ can differ from the email used to sign in to the interview app. The encrypted
 refresh token is stored on that interviewer's `users` record. Candidate mail
 uses the connected Gmail identity; a Gmail send failure is reported instead
 of silently sending from a different system account.
+
+# TalentFlow recruitment
+
+The recruitment backend is `/api/companies`, `/api/jobs`, `/api/candidates`,
+`/api/pipeline` and the other prefixes in `backend/app/recruitment.py`. The
+screens are under **Dashboard → Hiring**; candidates use **My Applications**.
+
+- **Tables:** missing recruitment tables are created when the backend starts.
+  To review or run the change yourself, use
+  `database/migrations/001_recruitment_tables.sql` (additive, repeatable).
+- **New local database:** `database/schema.sql` is older than the code. Create an
+  empty local database, point `DATABASE_URL` at it and run
+  `python scripts/init_local_database.py` from `backend`. It refuses to run
+  against a remote database.
+- **Data from the previous pipeline (`lc_*` tables):** **Companies → Import
+  existing data**. It copies; the old records are not changed or deleted.
+- **Admin accounts:** cannot be created by signing up. Run
+  `python scripts/set_user_role.py someone@company.com admin` from `backend`.
+- **Google Meet links:** each recruiter connects Google once under
+  **Live Interview Guard → Connect Google**. Zoom and Teams links are pasted.

@@ -13,6 +13,8 @@ Sources (read only - the original records are never changed or deleted):
   * TalentFlow AI clients / candidates (real ones, not the sample data) -> Company /
     Job / Candidate in the matching stage.
 
+  * The previous pipeline (/lifecycle, lc_* tables) -> see app/services/lifecycle_import.py
+
 Live Guard coding-only tests are skipped. No e-mails are sent during import.
 """
 
@@ -33,6 +35,7 @@ from app.models.user import User
 from app.services import company_access as access
 from app.services.email_ownership import owns_email
 from app.services import recruit_flow as flow
+from app.services import lifecycle_import
 from app.services import resume_parsing
 
 router = APIRouter(prefix="/api/recruit-import", tags=["Recruitment import"])
@@ -169,7 +172,22 @@ def preview(db: Session = Depends(get_db), user: User = Depends(get_current_user
         totals["new_companies"] += 0 if exists else 1
         totals["jobs"] += len(jobs)
         totals["candidates"] += len({p["email"] for j in c["jobs"].values() for p in j["people"]})
-    return {"totals": totals, "companies": out}
+    emails = {p["email"] for c in data.values() for j in c["jobs"].values() for p in j["people"]}
+    no_email = []
+    for old in lifecycle_import.preview(db, user, lambda name: _existing_company(db, user, name) is not None):
+        no_email += old.pop("no_email")
+        new = old.pop("emails") - emails
+        emails |= new
+        same = next((c for c in out if c["name"].lower() == old["name"].lower()), None)
+        if same:
+            same["jobs"] += old["jobs"]
+        else:
+            out.append(old)
+            totals["companies"] += 1
+            totals["new_companies"] += 0 if old["exists"] else 1
+        totals["jobs"] += len(old["jobs"])
+        totals["candidates"] += len(new)
+    return {"totals": totals, "companies": out, "no_email": no_email}
 
 
 @router.post("")
@@ -244,6 +262,10 @@ def run_import(db: Session = Depends(get_db), user: User = Depends(get_current_u
                 elif kind == "applied":
                     flow.screen(db, a)
                 made["applications"] += 1
+    old = lifecycle_import.run(db, user, lambda name: _existing_company(db, user, name))
+    for k in ("companies", "jobs", "candidates", "applications", "skipped"):
+        made[k] += old[k]
+    made.update(resumes=old["resumes"], no_email=old["no_email"])
     db.flush()
     try:
         flow.sync_ai(db, access.my_company_ids(db, user))

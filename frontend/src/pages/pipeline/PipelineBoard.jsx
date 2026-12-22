@@ -68,8 +68,6 @@ export default function PipelineBoard() {
         description="Drag candidates between stages. Every move is saved in the history; stage automations run on entry."
         actions={jobId ? <>
           <button type="button" className="ui-btn" disabled={cycling} onClick={cycle}><IconSparkles className="h-4 w-4" /> {cycling ? "Running…" : "Run AI cycle"}</button>
-          <Link to="/dashboard/schedule" className="ui-btn-ghost">Interview schedule</Link>
-          <Link to="/dashboard/reminders" className="ui-btn-ghost">Reminders</Link>
           <button data-plain type="button" className="ui-btn-ghost" onClick={screen}><IconSparkles className="h-4 w-4" /> AI screen applicants</button>
           <Link to={`/dashboard/pipeline/settings?job=${jobId}`} className="ui-btn-ghost"><IconSettings /> Stages & automation</Link>
         </> : null} />

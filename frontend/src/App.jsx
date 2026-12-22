@@ -44,8 +44,53 @@ const InviteAccept = lazy(() => import("./pages/InviteAccept"));
 const InterviewSession = lazy(() => import("./pages/InterviewSession"));
 const CodingRoundPage = lazy(() => import("./pages/coding/CodingRoundPage"));
 const MonitoringSetup = lazy(() => import("./pages/MonitoringSetup"));
-const HiringPipeline = lazy(() => import("./pages/lifecycle/CandidateLifecycleAI")); // Candidate lifecycle (recruiter)
-const MyApplications = lazy(() => import("./pages/lifecycle/MyApplications")); // Candidate lifecycle (candidate portal)
+// Recruitment (TalentFlow): companies -> jobs -> candidates -> pipeline -> offer -> onboarding
+const CompanyList = lazy(() => import("./pages/companies/CompanyList"));
+const CreateCompany = lazy(() => import("./pages/companies/CreateCompany"));
+const CompanyDetails = lazy(() => import("./pages/companies/CompanyDetails"));
+const JobList = lazy(() => import("./pages/jobs/JobList"));
+const CreateJob = lazy(() => import("./pages/jobs/CreateJob"));
+const EditJob = lazy(() => import("./pages/jobs/EditJob"));
+const JobDetails = lazy(() => import("./pages/jobs/JobDetails"));
+const CandidateList = lazy(() => import("./pages/candidates/CandidateList"));
+const AddCandidate = lazy(() => import("./pages/candidates/CandidateList").then((m) => ({ default: m.AddCandidate })));
+const CandidateProfile = lazy(() => import("./pages/candidates/CandidateProfile"));
+const PipelineBoard = lazy(() => import("./pages/pipeline/PipelineBoard"));
+const PipelineSettings = lazy(() => import("./pages/pipeline/PipelineSettings"));
+const AIInbox = lazy(() => import("./pages/recruit/AIInbox"));
+const RecruitSchedule = lazy(() => import("./pages/recruit/Schedule"));
+const RecruitReminders = lazy(() => import("./pages/recruit/Reminders"));
+const RecruitNotifications = lazy(() => import("./pages/recruit/Notifications"));
+const Offers = lazy(() => import("./pages/recruit/Offers"));
+const Onboarding = lazy(() => import("./pages/recruit/Onboarding"));
+const RecruitReports = lazy(() => import("./pages/recruit/RecruitReports"));
+const CandidatePortal = lazy(() => import("./pages/portal/CandidatePortal"));
+// The previous pipeline: only for records that were not imported yet
+const PreviousPipeline = lazy(() => import("./pages/lifecycle/CandidateLifecycleAI"));
+const PreviousApplications = lazy(() => import("./pages/lifecycle/MyApplications"));
+
+const RECRUITMENT_ROUTES = [
+  ["companies", CompanyList],
+  ["companies/new", CreateCompany],
+  ["companies/:companyId", CompanyDetails],
+  ["companies/:companyId/edit", CreateCompany],
+  ["jobs", JobList],
+  ["jobs/new", CreateJob],
+  ["jobs/:jobId", JobDetails],
+  ["jobs/:jobId/edit", EditJob],
+  ["ats/candidates", CandidateList],
+  ["ats/candidates/new", AddCandidate],
+  ["ats/candidates/:candidateId", CandidateProfile],
+  ["pipeline", PipelineBoard],
+  ["pipeline/settings", PipelineSettings],
+  ["ai-inbox", AIInbox],
+  ["schedule", RecruitSchedule],
+  ["reminders", RecruitReminders],
+  ["recruit-notifications", RecruitNotifications],
+  ["offers", Offers],
+  ["onboarding", Onboarding],
+  ["recruit-reports", RecruitReports],
+];
 
 function PageLoader() {
   return (
@@ -106,6 +151,13 @@ function RecruiterRoute({ children }) {
   }
 
   return children;
+}
+
+// Candidate portal pages (the hiring team is sent to its own dashboard)
+function CandidateRoute({ children }) {
+  const { user } = useAuth();
+  if (!user) return <LoginFirst />;
+  return user.role === "candidate" ? children : <Navigate to="/dashboard" replace />;
 }
 
 // ============================================================
@@ -220,7 +272,8 @@ function AppRoutes() {
         <Route path="assessments" element={<Assessments />} />
         <Route path="analytics" element={<Analytics />} />
         <Route path="configuration" element={<Configuration />} />
-        <Route path="applications" element={<MyApplications />} />
+        <Route path="my-applications" element={<CandidateRoute><CandidatePortal /></CandidateRoute>} />
+        <Route path="applications" element={<CandidateRoute><PreviousApplications /></CandidateRoute>} />
         <Route path="profile" element={<Profile />} />
         <Route path="help" element={<Help />} />
         {/* Removed pages (Candidates, Interview Sessions, Live Monitoring) -> old links open Reports */}
@@ -277,7 +330,10 @@ function AppRoutes() {
             </RecruiterRoute>
           }
         />
-        <Route path="hiring/:view?" element={<RecruiterRoute><HiringPipeline /></RecruiterRoute>} />
+        {RECRUITMENT_ROUTES.map(([path, Page]) => (
+          <Route key={path} path={path} element={<RecruiterRoute><Page /></RecruiterRoute>} />
+        ))}
+        <Route path="hiring/:view?" element={<RecruiterRoute><PreviousPipeline /></RecruiterRoute>} />
         {/* Client Settings was merged into Interview Controls */}
         <Route path="client-settings" element={<Navigate to="/dashboard/controls" replace />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -289,7 +345,7 @@ function AppRoutes() {
 
       <Route
         path="/hiring-pipeline"
-        element={<Navigate to="/dashboard/hiring/pipeline" replace />}
+        element={<Navigate to="/dashboard/pipeline" replace />}
       />
 
       <Route

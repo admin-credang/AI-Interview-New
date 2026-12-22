@@ -33,16 +33,17 @@ export default function ImportExisting({ onDone, className = "ui-btn-ghost" }) {
                 Done: {res.companies} new compan{res.companies === 1 ? "y" : "ies"}, {res.jobs} job{res.jobs === 1 ? "" : "s"}, {res.candidates} candidate{res.candidates === 1 ? "" : "s"}, {res.applications} added to pipelines.
                 {res.companies + res.jobs + res.applications === 0 && " Everything was already imported."}
               </div>
+              {res.no_email?.length > 0 && <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-800">Not imported because they have no e-mail address: {res.no_email.join(", ")}. Add an address in the previous pipeline and import again.</p>}
               <p className="text-sm text-slate-600">Candidates who finished an AI interview show their score on the Pipeline, and AI Inbox suggests the next step.</p>
               <div className="flex justify-end gap-2">
                 <a href="/dashboard/ai-inbox" className="ui-btn-ghost">Open AI Inbox</a>
                 <a href="/dashboard/pipeline" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700">Open Pipeline</a>
               </div>
             </div>
-          ) : !pv && !err ? <Loading text="Looking at your AI interviews and TalentFlow data…" /> : pv && (
+          ) : !pv && !err ? <Loading text="Looking at your AI interviews and previous pipeline…" /> : pv && (
             <div className="space-y-4">
               <p className="text-sm text-slate-600">
-                From your <b>AI interviews</b> (job details + invited candidates + results) and <b>TalentFlow AI</b> (real clients and candidates, not the sample data).
+                From your <b>AI interviews</b> (job details + invited candidates + results) and your <b>previous hiring pipeline</b> (clients with their rounds, candidates, resumes, offers and onboarding).
                 Nothing is deleted or changed there, nobody gets an e-mail, and running it again won't create duplicates.
               </p>
               {pv.companies.length === 0 ? <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-600">Nothing to import yet - create an AI interview or add candidates first.</p> : (

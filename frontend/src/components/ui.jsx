@@ -1,4 +1,5 @@
 // Small shared UI kit for the redesigned pages (presentation only)
+import { createElement } from "react";
 
 export function TitleIcon({ icon: Icon, size = "md" }) {
   if (!Icon) return null;
@@ -53,7 +54,7 @@ export function EmptyState({ icon, title, children, action }) {
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-6 py-12 text-center">
       {icon && (
         <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-white text-brand-600 shadow-sm ring-1 ring-slate-200">
-          {icon}
+          {typeof icon === "function" ? createElement(icon) : icon}
         </div>
       )}
       {title && <p className="text-sm font-semibold text-navy-900">{title}</p>}

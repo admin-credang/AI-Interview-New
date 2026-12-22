@@ -31,6 +31,7 @@ export const IconPhone = () => <svg className="w-5 h-5" fill="none" stroke="curr
 const S = ({ children, className = "w-5 h-5" }) => (
   <svg className={className} fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">{children}</svg>
 );
+export const IconBuilding = (p) => <S {...p}><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 7h2M13 7h2M9 11h2M13 11h2M10 21v-5h4v5" /></S>;
 export const IconCalendar = (p) => <S {...p}><rect x="3" y="4.5" width="18" height="16" rx="2.5" /><path d="M8 3v3M16 3v3M3 10h18" /></S>;
 export const IconVideo = (p) => <S {...p}><rect x="2.5" y="6" width="13" height="12" rx="2.5" /><path d="M15.5 10.5 21 7.5v9l-5.5-3" /></S>;
 export const IconMic = (p) => <S {...p}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></S>;

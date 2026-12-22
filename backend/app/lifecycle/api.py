@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -524,13 +524,26 @@ def add_round(cid: str, round_: dict[str, Any], user: User = Depends(recruiter_u
 # Meetings, messages, communications
 # --------------------------------------------------------------------------
 
-PLATFORMS = {"gmeet": ("Google Meet", "https://meet.google.com/"), "teams": ("Microsoft Teams", "https://teams.microsoft.com/l/meetup-join/")}
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def _meeting_link(platform: str) -> str:
-    code = uuid.uuid4().hex
-    base = PLATFORMS[platform][1]
-    return f"{base}{code[:3]}-{code[3:7]}-{code[7:10]}" if platform == "gmeet" else f"{base}{code}"
+def _real_meeting_link(db: Session, user: User, d: dict, m: dict) -> str:
+    """A link somebody can really join: a pasted one, or a Google Calendar event. Never an invented URL."""
+    link = str(m.get("link") or "").strip()
+    if link:
+        if not link.startswith("https://"):
+            _bad("The meeting link must start with https://")
+        return link
+    if m["platform"] != "gmeet":
+        _bad("Paste the Microsoft Teams link. Use Hiring > Interview Schedule for this.")
+    if not d.get("email"):
+        _bad("Add the candidate's email address first.")
+    from app.services.recruit_flow import create_meet
+
+    start = datetime.strptime(f"{m['date']} {m['time']}", "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+    url, _ = create_meet(db, user, title=f"Interview: {d['name']} ({d['role']})", description="", start=start,
+                         minutes=m["duration"], attendees=[d["email"], *(m.get("interviewers") or [])])
+    return url
 
 
 @router.post("/candidates/{cid}/meeting")
@@ -543,7 +556,7 @@ def schedule_meeting(cid: str, m: dict[str, Any], user: User = Depends(recruiter
     client = _clients(db, user.id).get(row.client_id)
     if lc.round_info(d["stageId"], client, d).get("kind") != "human":
         _bad("Interviews can only be scheduled for human rounds.", 409)
-    meeting = {**m, "link": _meeting_link(m["platform"])}
+    meeting = {**m, "link": _real_meeting_link(db, user, d, m)}
     return meeting  # the screen then saves it on the candidate (PUT) and sends the notification
 
 

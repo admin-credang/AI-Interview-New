@@ -1,6 +1,7 @@
 // v125 + v127: candidate portal - my applications, interviews, assignments, offers (e-sign), onboarding,
 // interview preparation kit, careers page (apply) and a small assistant. Own data only.
 import { useCallback, useEffect, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { Card, EmptyState, PageHeader, SegTabs } from "../../components/ui";
 import { IconBriefcase } from "../../components/dashboard/icons";
 import { ErrorBox, Loading, fmtDate, fmtDateTime, inputCls, money } from "../../components/recruitment/common";
@@ -217,7 +218,20 @@ export default function CandidatePortal() {
   const [sig, setSig] = useState("");
   const [prepApp, setPrepApp] = useState(0);
   const load = useCallback(() => portalService.overview().then((x) => { setD(x); setErr(""); }).catch((x) => setErr(errorText(x))), []);
-  useEffect(() => { load(); }, [load]);
+  const [params, setParams] = useSearchParams();
+  const token = params.get("verify");
+  const [earlier, setEarlier] = useState(0);
+  useEffect(() => {
+    if (!token) { load(); return; }
+    portalService.confirmVerification(token)
+      .then(() => setOk("Your e-mail address is confirmed."))
+      .catch((x) => setErr(errorText(x)))
+      .finally(() => setParams({}, { replace: true })); // clears the token, then this effect loads the page
+  }, [load, token, setParams]);
+  useEffect(() => { portalService.earlier().then((r) => setEarlier(r.length)).catch(() => {}); }, []);
+  const verify = async () => {
+    try { await portalService.requestVerification(); setErr(""); setOk(`We sent a confirmation link to ${d.email}. Open it in this browser.`); } catch (x) { setErr(errorText(x)); }
+  };
   const respond = async (decision) => {
     if (decision === "decline" && !window.confirm("Decline this offer?")) return;
     try { await portalService.respond(offer.id, { decision, note: note.trim() || null, signature: sig }); setOffer(null); setNote(""); setSig(""); load(); }
@@ -244,6 +258,13 @@ export default function CandidatePortal() {
       <SegTabs tabs={tabs} value={tab} onChange={setTab} />
       <ErrorBox>{err}</ErrorBox>
       {ok && <div className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700" role="status">{ok}</div>}
+      {!d.email_verified && (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <span className="flex-1">Confirm {d.email} to see applications a company created for you.</span>
+          <button type="button" className="ui-btn" onClick={verify}>Send confirmation link</button>
+        </div>
+      )}
+      {earlier > 0 && <Link to="/dashboard/applications" className="block rounded-xl bg-slate-50 px-4 py-3 text-sm font-semibold text-brand-700">You have {earlier} earlier application{earlier === 1 ? "" : "s"} →</Link>}
 
       {tab === "apply" && <ApplyTab onApplied={(t) => { setOk(`Application sent for ${t}.`); setTab("apps"); load(); }} />}
 

@@ -47,6 +47,26 @@ def _job(db, user, job_id, need="viewer") -> Job:
     return job
 
 
+# ================================================================ AI interviews to choose from
+
+@router.get("/ai-interviews")
+def my_ai_interviews(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The recruiter's own AI interviews, for "Send AI interview" and stage automation."""
+    from app.models.interview import Interview
+    from app.models.interview_configuration import InterviewConfiguration
+
+    access.require_recruiter(user)
+    q = (db.query(Interview, InterviewConfiguration.extra_config)
+         .outerjoin(InterviewConfiguration, InterviewConfiguration.interview_id == Interview.id))
+    if user.role != "admin":
+        q = q.filter(Interview.created_by == user.id)
+    return {"interviews": [
+        {"id": str(iv.id), "title": iv.title, "status": iv.status}
+        for iv, extra in q.order_by(Interview.created_at.desc()).limit(200).all()
+        if not (extra or {}).get("coding_only")  # hidden coding tests from Live Guard
+    ]}
+
+
 # ================================================================ stages
 
 @router.get("/stages")

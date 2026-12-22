@@ -118,7 +118,7 @@ export default function MyApplications() {
   const inputCls = "border border-slate-200 rounded-lg px-3 py-2 text-sm w-full";
   return (
     <div className="max-w-3xl mx-auto p-6">
-      <h1 className="text-2xl font-semibold mb-1">My applications</h1>
+      <h1 className="text-2xl font-semibold mb-1">Earlier applications</h1>
       <p className="text-sm text-slate-500 mb-5">Track every step from Applied to Onboarding.</p>
       {apps === null && !err && <p className="text-sm text-slate-500">Loading…</p>}
       {apps?.length === 0 && <p className="text-sm text-slate-500 mb-5">You haven't applied for anything yet.</p>}

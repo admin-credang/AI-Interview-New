@@ -34,7 +34,7 @@ export const aiInboxService = {
   dismiss: (id) => d(api.post(`/api/ai-inbox/${id}/dismiss`)),
   screenJob: (jobId) => d(api.post(`/api/ai-inbox/jobs/${jobId}/screen`)),
   sync: () => d(api.post("/api/ai-inbox/sync")),
-  aiInterviews: () => d(api.get("/talentflow/ai/interviews")).then((x) => x.interviews || []),
+  aiInterviews: () => d(api.get("/api/pipeline/ai-interviews")).then((x) => x.interviews || []),
 };
 
 export const scheduleService = {
@@ -94,6 +94,10 @@ export const portalService = {
   respond: (offerId, body) => d(api.post(`/api/portal/offers/${offerId}/respond`, body)),
   submit: (taskId, body) => d(api.post(`/api/portal/tasks/${taskId}/submit`, body)),
   readAll: () => d(api.post("/api/portal/notifications/read-all")),
+  requestVerification: () => d(api.post("/api/portal/verify-email/request")),
+  confirmVerification: (token) => d(api.post("/api/portal/verify-email/confirm", { token })),
+  // applications that still live in the previous pipeline
+  earlier: () => d(api.get("/lifecycle/portal/me")),
 };
 
 export const fileToBase64 = (file) => new Promise((res, rej) => {

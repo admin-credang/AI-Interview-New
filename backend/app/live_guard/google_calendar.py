@@ -152,7 +152,8 @@ def _access_token(refresh_token: str) -> str:
     return tok["access_token"]
 
 
-def create_meet_event(refresh_token: str, *, summary: str, description: str, start: datetime, end: datetime, attendee_email: str) -> dict:
+def create_meet_event(refresh_token: str, *, summary: str, description: str, start: datetime, end: datetime, attendee_email: str,
+                      extra_attendees: list[str] | None = None) -> dict:
     """Calendar event + Google Meet link; Google e-mails the invite to the candidate."""
     token = _access_token(refresh_token)
     query = urllib.parse.urlencode({"conferenceDataVersion": 1, "sendUpdates": "all"})
@@ -161,7 +162,7 @@ def create_meet_event(refresh_token: str, *, summary: str, description: str, sta
         "description": description,
         "start": {"dateTime": start.isoformat()},
         "end": {"dateTime": end.isoformat()},
-        "attendees": [{"email": attendee_email}],
+        "attendees": [{"email": e} for e in dict.fromkeys([attendee_email, *(extra_attendees or [])])],
         "conferenceData": {"createRequest": {"requestId": uuid.uuid4().hex, "conferenceSolutionKey": {"type": "hangoutsMeet"}}},
         "reminders": {"useDefault": True},
     })
@@ -174,6 +175,16 @@ def create_meet_event(refresh_token: str, *, summary: str, description: str, sta
     if not meet:
         raise CalendarError("Google created the event but no Meet link. Make sure this Google account can use Google Meet.")
     return {"event_id": result.get("id"), "meet_url": meet, "html_link": result.get("htmlLink")}
+
+
+def update_event(refresh_token: str, event_id: str, *, start: datetime, end: datetime, attendees: list[str]) -> None:
+    """Moves an existing event; Google e-mails the new time. Raises CalendarError."""
+    token = _access_token(refresh_token)
+    _http_json(f"{EVENTS_URL}/{urllib.parse.quote(event_id)}?sendUpdates=all", method="PATCH", token=token, body={
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": end.isoformat()},
+        "attendees": [{"email": e} for e in dict.fromkeys(attendees)],
+    })
 
 
 def delete_event(refresh_token: str, event_id: str) -> None:

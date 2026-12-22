@@ -480,23 +480,55 @@ def sync_ai(db: Session, company_ids) -> int:
 
 # ---------------------------------------------------------------- scheduling helpers
 
+def _calendar_token(db: Session, user_id) -> str | None:
+    from app.live_guard.models import LiveGuardGoogleAccount
+    from app.services import mailbox as mailbox_service
+
+    acc = db.query(LiveGuardGoogleAccount).filter(LiveGuardGoogleAccount.user_id == user_id).first()
+    return mailbox_service.decrypt(acc.refresh_token_enc) if acc else None
+
+
 def create_meet(db: Session, user: User, *, title: str, description: str, start: datetime, minutes: int,
                 attendees: list[str]) -> tuple[str, str]:
     from app.live_guard import google_calendar
     from app.live_guard.google_calendar import CalendarError
-    from app.live_guard.models import LiveGuardGoogleAccount
-    from app.services import mailbox as mailbox_service
 
-    acc = db.query(LiveGuardGoogleAccount).filter(LiveGuardGoogleAccount.user_id == user.id).first()
-    refresh = mailbox_service.decrypt(acc.refresh_token_enc) if acc else None
+    refresh = _calendar_token(db, user.id)
     if not refresh:
         raise HTTPException(400, "Connect Google (Live Interview Guard → Connect Google) to create Meet links automatically, or paste a meeting link.")
     try:
         event = google_calendar.create_meet_event(refresh, summary=title, description=description, start=start,
-                                                  end=start + timedelta(minutes=minutes), attendee_email=attendees[0])
+                                                  end=start + timedelta(minutes=minutes), attendee_email=attendees[0],
+                                                  extra_attendees=attendees[1:])
     except CalendarError as exc:
         raise HTTPException(502, str(exc)) from None
     return event["meet_url"], event["event_id"]
+
+
+def move_meet(db: Session, row: InterviewSchedule, attendees: list[str]) -> None:
+    """Keep the Google Calendar event in step. It lives in the calendar of whoever scheduled it."""
+    from app.live_guard import google_calendar
+    from app.live_guard.google_calendar import CalendarError
+
+    if not row.calendar_event_id:
+        return
+    refresh = _calendar_token(db, row.created_by)
+    if not refresh:
+        raise HTTPException(400, "The Google Calendar that holds this meeting is no longer connected. Cancel it and schedule a new one.")
+    start = aware(row.start_at)
+    try:
+        google_calendar.update_event(refresh, row.calendar_event_id, start=start,
+                                     end=start + timedelta(minutes=row.duration_min), attendees=attendees)
+    except CalendarError as exc:
+        raise HTTPException(502, f"Google Calendar wasn't updated, so nothing was changed: {exc}") from None
+
+
+def cancel_meet(db: Session, row: InterviewSchedule) -> None:
+    from app.live_guard import google_calendar
+
+    refresh = _calendar_token(db, row.created_by) if row.calendar_event_id else None
+    if refresh:
+        google_calendar.delete_event(refresh, row.calendar_event_id)
 
 
 def reminders(db: Session, company_ids, sender: User | None = None) -> int:

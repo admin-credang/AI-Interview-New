@@ -280,6 +280,8 @@ def reschedule(sid: UUID, body: RescheduleIn, db: Session = Depends(get_db), use
             r.interviewers = clean_emails(body.interviewers)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+    if r.calendar_event_id and (moved or body.duration_min or body.interviewers is not None):
+        flow.move_meet(db, r, [cand.email, *(r.interviewers or [])])  # raises before anything is saved
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="interview_rescheduled", message=f"{r.title} → {_ist(r.start_at)}")
     if body.send_email:
@@ -300,18 +302,10 @@ def cancel(sid: UUID, body: CancelIn, db: Session = Depends(get_db), user: User 
         raise HTTPException(400, f"This interview is already {r.status}.")
     r.status = "cancelled"
     cand, job = _names(db, a)
-    if r.calendar_event_id:
-        try:
-            from app.live_guard import google_calendar
-            from app.live_guard.models import LiveGuardGoogleAccount
-            from app.services import mailbox as mailbox_service
-
-            acc = db.query(LiveGuardGoogleAccount).filter(LiveGuardGoogleAccount.user_id == user.id).first()
-            refresh = mailbox_service.decrypt(acc.refresh_token_enc) if acc else None
-            if refresh:
-                google_calendar.delete_event(refresh, r.calendar_event_id)
-        except Exception as exc:  # noqa: BLE001
-            print("schedule: calendar event not removed:", exc)
+    try:
+        flow.cancel_meet(db, r)
+    except Exception as exc:  # noqa: BLE001
+        print("schedule: calendar event not removed:", exc)
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="interview_cancelled", message=f"{r.title} cancelled" + (f" · {body.reason}" if body.reason else ""))
     if body.notify_candidate:

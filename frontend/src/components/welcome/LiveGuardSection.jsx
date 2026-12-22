@@ -5,9 +5,9 @@ import { IconArrowRight, IconCheck, IconEye, IconFileText, IconMic, IconPhone, I
 import "./liveGuardWelcome.css";
 
 const PLATFORMS = [
-  { name: "Google Meet", logo: "/brand/google-meet.svg", how: "Runs in Chrome — share the Meet tab.", tint: "from-brand-400 to-brand-700" },
-  { name: "Zoom", logo: "/brand/zoom.svg", how: "Join from your browser, or share the Zoom app window.", tint: "from-fuchsia-400 to-brand-600" },
-  { name: "Microsoft Teams", logo: "/brand/microsoft-teams.svg", how: "“Continue on this browser”, or share the Teams window.", tint: "from-brand-500 to-fuchsia-600" },
+  { name: "Google Meet", logo: "/brand/google-meet.png", how: "Runs in Chrome — share the Meet tab.", tint: "from-brand-400 to-brand-700" },
+  { name: "Zoom", how: "Join from your browser, or share the Zoom app window.", tint: "from-fuchsia-400 to-brand-600" },
+  { name: "Microsoft Teams", logo: "/brand/microsoft-teams.png", how: "“Continue on this browser”, or share the Teams window.", tint: "from-brand-500 to-fuchsia-600" },
 ];
 
 const CHECKS = [
@@ -137,14 +137,17 @@ export default function LiveGuardSection({ onOpen }) {
                   <span data-depth="1" className={`ui-icon-3d relative flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl bg-gradient-to-br ${p.tint} text-white`}>
                     <IconVideo className="h-5 w-5" />
                     {/* official logo from frontend/public/brand/ covers the icon when the file is there */}
-                    <img
+                    {p.logo && <img
                       src={p.logo}
                       alt=""
                       className="absolute inset-0 h-full w-full bg-white object-contain p-1.5"
                       onError={(e) => {
-                        e.currentTarget.style.display = "none";
+                        // v121: .png first, then .svg, then the plain icon
+                        const img = e.currentTarget;
+                        if (img.src.endsWith(".png")) img.src = img.src.replace(/\.png$/, ".svg");
+                        else img.style.display = "none";
                       }}
-                    />
+                    />}
                   </span>
                   <p className="mt-3 text-sm font-bold text-navy-900">{p.name}</p>
                   <p className="mt-1 text-xs leading-relaxed text-slate-500">{p.how}</p>

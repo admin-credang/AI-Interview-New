@@ -159,6 +159,13 @@ def audio_signature_matches_suffix(
     )
 
 
+# v121: Live Interview Guard "Tamil + English" mode. None = let the model detect
+# the language (Tamil stays Tamil instead of a made-up English translation).
+import contextvars as _cv
+
+STT_LANGUAGE: "_cv.ContextVar[str | None]" = _cv.ContextVar("stt_language", default="en")
+
+
 def _transcribe_with(
     model: str,
     audio_bytes: bytes,
@@ -171,9 +178,11 @@ def _transcribe_with(
 ) -> str:
     kwargs = {
         "model": model,
-        "language": "en",
         "temperature": temperature,
     }
+    language = STT_LANGUAGE.get()
+    if language:
+        kwargs["language"] = language
 
     if use_prompt:
         kwargs["prompt"] = TRANSCRIBE_PROMPT

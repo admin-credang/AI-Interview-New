@@ -276,6 +276,9 @@ def send_coding_test(
     languages = [l for l in body.languages if cs.known_language(l)] or list(cs.DEFAULT_LANGUAGES)
     extra = dict(configuration.extra_config or {})
     extra["coding_only"] = True
+    # v121: the interviewer already sees the candidate in the live meeting (Live Guard has its own ID
+    # check), so the lobby ID card step is OFF for this coding test unless the interviewer switches it on
+    extra["features"] = {"id_verification": False, **(extra.get("features") or {})}
     extra["live_guard_id"] = str(lg.id)
     extra["job"] = {**(extra.get("job") or {}), "role": role}
     if body.transcript:

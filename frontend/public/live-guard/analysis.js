@@ -514,7 +514,7 @@
       if (it.uncaptured || qTopicIds(it.question).length) return;
       const qs = topicScores(it.question); let b = null; for (const id in qs) if (qs[id].hits >= 2 && (!b || qs[id].hits > b.hits)) b = { id, hits: qs[id].hits };
       if (!b && /\btraining data\b/i.test(it.question) && /\b(testing|test|live|unseen|new) data\b/i.test(it.question) && topicById("overfitting")) b = { id: "overfitting", hits: 2 }; // "performs well on training data but poorly on testing data"
-      if (!b) return; const was = it.question; it.question = inferQuestion(topicById(b.id)); it.heard = (it.heard || []).concat(was); note(it, "inferred from the garbled question: heard as \"" + was.replace(/[?\s]+$/, "") + "\"");
+      if (!b) return; const was = it.question; it.asked = it.asked || was; it.question = inferQuestion(topicById(b.id)); it.heard = (it.heard || []).concat(was); note(it, "AI understood it as: \"" + it.question.replace(/[?\s]+$/, "") + "?\""); // v121: the question as ASKED stays in the report
     });
     // 4. answer without echo; a question that does not fit its own answer is corrected from what was really heard
     list.forEach((it) => {
@@ -526,15 +526,15 @@
       if (!it.uncaptured && !it.follow && !qTopicIds(it.question).length && isVagueQ(it.question)) {
         const sc = topicScores(it.answer), arr = Object.keys(sc).map((id) => ({ id, name: sc[id].name, hits: sc[id].hits })).sort((x, y) => y.hits - x.hits);
         const was = String(it.question).replace(/[?.!\s]+$/, "");
-        if (arr.length && (arr.length === 1 || arr[0].hits >= 2 * arr[1].hits)) { it.heard = (it.heard || []).concat(it.question); it.question = inferQuestion(topicById(arr[0].id)); note(it, "inferred from the answer: the question was heard unclearly (heard as \"" + was + "\")"); }
+        if (arr.length && (arr.length === 1 || arr[0].hits >= 2 * arr[1].hits)) { it.heard = (it.heard || []).concat(it.question); it.asked = it.asked || it.question; it.question = inferQuestion(topicById(arr[0].id)); note(it, "AI understood it as: \"" + it.question.replace(/[?\s]+$/, "") + "?\""); }
         else { it.heard = (it.heard || []).concat(it.question); it.question = `(Question not captured clearly - audio / network problem? heard as "${was}"` + (arr.length ? ` - the answer mentions: ${arr.slice(0, 2).map((x) => x.name).join(", ")}` : "") + ")"; note(it, "the interviewer's question was not recognised clearly"); }
         return;
       }
       const at = bestTopic(it.answer, 2, true); if (!at) return; // v53: infer the question from the topic the answer names
-      if (it.uncaptured) { it.question = inferQuestion(topicById(at.id)); note(it, "inferred from the answer: the interviewer's voice was not captured"); return; }
+      if (it.uncaptured) { it.question = inferQuestion(topicById(at.id)); note(it, "the interviewer's voice was NOT captured - this question is an AI guess from the answer"); return; }
       const ids = qTopicIds(it.question);
-      if (!ids.length && at.hits >= 3 && (isFragment(it.question) || !askShaped(it.question))) { it.question = inferQuestion(topicById(at.id)); note(it, "inferred from the answer: the question was heard unclearly"); return; }
-      if (ids.length && !ids.includes(at.id) && at.hits >= 2 && specializes(topicById(at.id), ids)) { const was = it.question; it.question = inferQuestion(topicById(at.id)); it.heard = (it.heard || []).concat(was); note(it, "corrected from the answer: heard as \"" + was.replace(/[?\s]+$/, "") + "\""); }
+      if (!ids.length && at.hits >= 3 && (isFragment(it.question) || !askShaped(it.question))) { it.asked = it.asked || it.question; it.question = inferQuestion(topicById(at.id)); note(it, "AI understood it as: \"" + it.question.replace(/[?\s]+$/, "") + "?\""); return; }
+      if (ids.length && !ids.includes(at.id) && at.hits >= 2 && specializes(topicById(at.id), ids)) { const was = it.question; it.asked = it.asked || was; it.question = inferQuestion(topicById(at.id)); it.heard = (it.heard || []).concat(was); note(it, "AI understood it as: \"" + it.question.replace(/[?\s]+$/, "") + "?\""); }
     });
     // 5. a "follow-up" that asks about a NEW subject is a main question
     list.forEach((it, k) => {

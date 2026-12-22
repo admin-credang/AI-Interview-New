@@ -3205,17 +3205,20 @@ def verify_my_identity(
 
     row = identity_service.pending_for(db, interview.id, current_user.id)
 
-    if row is not None and row.status == "verified":
+    if row is not None and identity_service.row_passed(row):
         return {
             "success": True,
             "verification": identity_service.public_for_candidate(row),
         }
 
     if row is not None and row.attempts >= identity_service.MAX_ATTEMPTS:
-        return {
-            "success": True,
-            "verification": identity_service.public_for_candidate(row),
-        }
+        # v121: locked for a few minutes after MAX_ATTEMPTS failed tries, then a new round of tries
+        if identity_service.retry_after_s(row) > 0:
+            return {
+                "success": True,
+                "verification": identity_service.public_for_candidate(row),
+            }
+        row.attempts = 0
 
     try:
         id_bytes = identity_service.decode_image(body.id_image, "ID card photo")

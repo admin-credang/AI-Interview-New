@@ -80,9 +80,9 @@ function InterviewLobby() {
 
   const completedCount = Object.values(checks).filter(Boolean).length;
   const allChecksPassed = completedCount === 4;
-  // the ID check (when switched on) runs by itself and never blocks the start
+  // v121: the ID check (when switched on) must PASS before the start (see idOk below)
   // v105: the screen must be shared first when the interviewer requires it
-  const canStart = allChecksPassed && (!screenRequired || screenOk) && recordingOk;
+  const baseCanStart = allChecksPassed && (!screenRequired || screenOk) && recordingOk;
 
   // ID card check (when switched on): passed or failed, the interview
   // starts by itself as soon as the check is over and the ready checks
@@ -375,6 +375,10 @@ function InterviewLobby() {
       setError("Camera monitoring is required. Enable the camera before continuing.");
       return;
     }
+    if (idInfo?.required && !idInfo?.passed) {
+      setError("Finish the ID card verification first: your live face and your photo ID must match.");
+      return;
+    }
     if (!recordingOk) {
       setError("Please agree to the interview recording first.");
       return;
@@ -420,6 +424,11 @@ function InterviewLobby() {
   // done -> start the interview automatically after a short countdown
   const idFinished = Boolean(idInfo?.required && idInfo?.finished);
   const cameraOk = !monitoringRequired || (camStatus === "success" && !isVideoMuted);
+  // v121: ID card verification ON = start ONLY after the ID + live face check PASSED;
+  // face monitoring ON = the camera must be on
+  const idRequired = Boolean(idInfo?.required);
+  const idOk = Boolean(idInfo) && !idInfo.loading && (!idRequired || Boolean(idInfo.passed));
+  const canStart = baseCanStart && cameraOk && idOk;
   const autoReady =
     idFinished && allChecksPassed && cameraOk && (!screenRequired || screenOk) && recordingOk && !starting;
 
@@ -875,7 +884,11 @@ function InterviewLobby() {
                         ? "Agree to the recording to start"
                         : screenRequired && !screenOk
                           ? "Share your screen to start"
-                          : "Start Interview Session →"}
+                          : !cameraOk
+                            ? "Turn on your camera to start"
+                            : !idOk
+                              ? "Pass the ID check to start"
+                              : "Start Interview Session →"}
                   </span>
                 )}
               </button>

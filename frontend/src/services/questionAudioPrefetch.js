@@ -15,15 +15,15 @@ async function hashQuestionText(text) {
 export function createQuestionAudioPrefetchCache(fetchAudio) {
   const entries = new Map();
 
-  const keyFor = async (question, speechText = question.question) =>
-    `${question.id}:${await hashQuestionText(speechText)}`;
+  const keyFor = async (question) =>
+    `${question.id}:${await hashQuestionText(question.question)}`;
 
-  const prefetch = async (question, speechText = question?.question) => {
+  const prefetch = async (question) => {
     if (!question?.id || !question?.question) {
       return null;
     }
 
-    const key = await keyFor(question, speechText);
+    const key = await keyFor(question);
     const existing = entries.get(key);
     if (existing) {
       return existing.promise;
@@ -33,9 +33,7 @@ export function createQuestionAudioPrefetchCache(fetchAudio) {
       questionId: question.id,
       promise: null,
     };
-    entry.promise = Promise.resolve(
-      fetchAudio({ ...question, question: speechText }),
-    )
+    entry.promise = Promise.resolve(fetchAudio(question))
       .then((audio) => {
         entry.audio = audio;
         return audio;
@@ -48,11 +46,7 @@ export function createQuestionAudioPrefetchCache(fetchAudio) {
     return entry.promise;
   };
 
-  const getAudio = async (
-    question,
-    isCurrentQuestion,
-    { waitForPending = true, speechText = question?.question } = {},
-  ) => {
+  const getAudio = async (question, isCurrentQuestion) => {
     if (
       !question?.id ||
       !question?.question ||
@@ -61,14 +55,13 @@ export function createQuestionAudioPrefetchCache(fetchAudio) {
       return null;
     }
 
-    const key = await keyFor(question, speechText);
+    const key = await keyFor(question);
     const entry = entries.get(key);
     if (!entry || entry.questionId !== question.id) {
       return null;
     }
 
-    const audio =
-      entry.audio || (waitForPending ? await entry.promise : null);
+    const audio = entry.audio || (await entry.promise);
     if (
       !audio ||
       entries.get(key) !== entry ||
@@ -79,19 +72,8 @@ export function createQuestionAudioPrefetchCache(fetchAudio) {
     return audio;
   };
 
-  const getCachedAudio = async (question, speechText = question?.question) => {
-    if (!question?.id || !question?.question) {
-      return null;
-    }
-
-    const key = await keyFor(question, speechText);
-    const entry = entries.get(key);
-    return entry?.questionId === question.id ? entry.audio || null : null;
-  };
-
   return {
     clear: () => entries.clear(),
-    getCachedAudio,
     getAudio,
     prefetch,
   };

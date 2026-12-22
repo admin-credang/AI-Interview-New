@@ -588,19 +588,20 @@ class IdentityFlowTests(unittest.TestCase):
         status = my_identity_status(self.interview.id, self.db, self.candidate)
         self.assertTrue(status["required"])       # lobby runs the ID step
 
-        # ... but the interview is never blocked by it
-        session = self.start()
-        self.assertIsNotNone(session.id)
+        # v121: ON = the interview does NOT start without a passed check
+        with self.assertRaises(HTTPException) as ctx:
+            self.start()
+        self.assertEqual(ctx.exception.status_code, 403)
+        self.verify(GOOD_CHECK)
+        self.assertIsNotNone(self.start().id)
 
-    def test_interview_starts_even_without_id_check(self):
+    def test_interview_blocked_without_id_check(self):
         status = my_identity_status(self.interview.id, self.db, self.candidate)
         self.assertTrue(status["required"])
         self.assertIsNone(status["verification"])
-
-        # never blocked: the report shows "ID not verified" instead
-        session = self.start()
-        self.assertIsNotNone(session.id)
-        self.assertIsNone(identity_service.for_session(self.db, session))
+        with self.assertRaises(HTTPException) as ctx:
+            self.start()
+        self.assertEqual(ctx.exception.status_code, 403)
         summary = identity_service.summary_for_interviewer(None, True)
         self.assertEqual(summary["status"], "missing")
 
@@ -617,21 +618,58 @@ class IdentityFlowTests(unittest.TestCase):
         self.assertEqual(identity_service.for_session(self.db, session).id,
                          row.id)
 
-    def test_mismatch_never_blocks_the_interview(self):
+    def test_mismatch_blocks_until_a_good_check(self):
         bad = {**GOOD_CHECK, "face_match": "no_match",
                "face_match_confidence": 90}
 
         first = self.verify(bad)
         self.assertEqual(first["status"], "mismatch")
         self.assertTrue(first["can_retry"])
-        self.assertTrue(first["can_continue"])
+        self.assertFalse(first["can_continue"])
+        self.assertFalse(first["passed"])
+        with self.assertRaises(HTTPException):
+            self.start()
 
-        # automatic retry, still a mismatch -> interview starts anyway
-        self.verify(bad)
+        # a retry with the right person -> passed -> the interview starts
+        ok = self.verify(GOOD_CHECK)
+        self.assertTrue(ok["passed"])
         session = self.start()
         row = identity_service.for_session(self.db, session)
-        self.assertEqual(row.status, "mismatch")
+        self.assertEqual(row.status, "verified")
         self.assertEqual(row.attempts, 2)
+
+    def test_locked_after_max_attempts_then_cooldown(self):
+        from datetime import datetime, timedelta, timezone
+        bad = {**GOOD_CHECK, "face_match": "no_match", "face_match_confidence": 90}
+        for _ in range(identity_service.MAX_ATTEMPTS):
+            last = self.verify(bad)
+        self.assertFalse(last["can_retry"])
+        self.assertGreater(last["retry_after_s"], 0)
+        # still locked: a new photo is not even checked
+        self.assertEqual(self.verify(GOOD_CHECK)["attempts"], identity_service.MAX_ATTEMPTS)
+        row = self.db.query(IdentityVerification).one()
+        row.updated_at = datetime.now(timezone.utc) - timedelta(minutes=identity_service.RETRY_COOLDOWN_MIN + 1)
+        self.db.commit()
+        again = self.verify(GOOD_CHECK)
+        self.assertTrue(again["passed"])
+        self.assertEqual(again["attempts"], 1)
+
+    def test_review_with_matching_face_passes_but_unclear_face_does_not(self):
+        unread_name = {**GOOD_CHECK, "name_on_card": None}
+        r = self.verify(unread_name)
+        self.assertEqual(r["status"], "review")
+        self.assertTrue(r["passed"])
+
+    def test_unclear_face_does_not_pass(self):
+        r = self.verify({**GOOD_CHECK, "face_match": "unsure", "face_match_confidence": 40})
+        self.assertFalse(r["passed"])
+        with self.assertRaises(HTTPException):
+            self.start()
+
+    def test_check_service_down_lets_the_candidate_in(self):
+        r = self.verify(None)
+        self.assertTrue(r["passed"])
+        self.assertIsNotNone(self.start().id)
 
     def test_other_users_cannot_verify(self):
         other = User(id=uuid.uuid4(), name="Not Invited",

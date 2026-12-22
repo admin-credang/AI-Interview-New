@@ -39,6 +39,7 @@ const INTERVIEWER_NAV = [
     items: [
       { to: "/dashboard", label: "Dashboard", icon: IconDashboard, end: true },
       { to: "/dashboard/scheduling", label: "Interview Scheduling", icon: IconCalendar },
+      { to: "/dashboard/hiring/pipeline", label: "Hiring Pipeline", icon: IconLayers, badge: "New" },
     ],
   },
   {
@@ -51,6 +52,16 @@ const INTERVIEWER_NAV = [
   {
     section: "Live Interviews",
     items: [{ to: "/dashboard/live-guard", label: "Live Interview Guard", icon: IconEye, badge: "New" }],
+  },
+  {
+    section: "Hiring",
+    items: [
+      { to: "/dashboard/hiring/clients", label: "Client Settings", icon: IconUsers },
+      { to: "/dashboard/hiring/notifications", label: "Notifications", icon: IconBell },
+      { to: "/dashboard/hiring/reminders", label: "Reminders", icon: IconCalendar },
+      { to: "/dashboard/hiring/automation", label: "AI Automation", icon: IconSparkles },
+      { to: "/dashboard/hiring/portal", label: "Candidate Portal", icon: IconUserCircle },
+    ],
   },
   {
     section: "Insights",
@@ -74,7 +85,10 @@ const INTERVIEWER_NAV = [
 const CANDIDATE_NAV = [
   {
     section: "Interviews",
-    items: [{ to: "/dashboard", label: "My Interviews", icon: IconDashboard, end: true }],
+    items: [
+      { to: "/dashboard", label: "My Interviews", icon: IconDashboard, end: true },
+      { to: "/dashboard/applications", label: "My Applications", icon: IconLayers },
+    ],
   },
   {
     section: "Account",
@@ -86,6 +100,12 @@ const CANDIDATE_NAV = [
 ];
 
 const PAGE_TITLES = [
+  ["/dashboard/hiring/clients", "Client Settings"],
+  ["/dashboard/hiring/notifications", "Notifications"],
+  ["/dashboard/hiring/reminders", "Reminders"],
+  ["/dashboard/hiring/automation", "AI Automation"],
+  ["/dashboard/hiring/portal", "Candidate Portal"],
+  ["/dashboard/hiring", "Hiring Pipeline"],
   ["/dashboard/candidates/", "Candidate Profile"],
   ["/dashboard/live-guard", "Live Interview Guard"],
   ["/dashboard/controls", "Interview Controls"],

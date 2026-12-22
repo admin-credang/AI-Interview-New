@@ -587,3 +587,6 @@ button[data-plain]:not(:disabled):active {
 .reduce-motion .lm-sweep,.reduce-motion .lm-blip,.reduce-motion .lm-live-dot,.reduce-motion .lm-scan,.reduce-motion .lm-event,.reduce-motion .hx-wave path,.reduce-motion .hx-spark,.reduce-motion .hx-ring,.reduce-motion .hx-bar{animation:none}
 @media (prefers-reduced-motion:reduce){.lm-sweep,.lm-blip,.lm-live-dot,.lm-scan,.lm-event,.hx-wave path,.hx-spark,.hx-ring,.hx-bar{animation:none}}
 .g3-google-btn{box-shadow:0 3px 0 #e9e2fb,0 8px 18px -12px rgba(76,29,149,.45)}.g3-google-btn:active:not(:disabled){transform:translateY(2px);filter:brightness(.92);box-shadow:0 1px 0 #e9e2fb}
+
+/* soft 3D depth for cards on every page */
+.ui-card { box-shadow: inset 0 1px 0 rgba(255,255,255,.7), inset 0 -3px 0 rgba(124,58,237,.14), 0 2px 4px rgba(30,22,80,.06), 0 18px 32px -22px rgba(76,29,149,.5); }

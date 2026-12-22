@@ -265,12 +265,11 @@ def generate_interview_report(
 
     # Serialize report writers for a session. The unique constraint on
     # reports.session_id otherwise races with completion/background jobs.
-    (
-        db.query(InterviewSession)
-        .filter(InterviewSession.id == session_id)
-        .with_for_update()
-        .first()
-    )
+    lock_query = db.query(InterviewSession).filter(InterviewSession.id == session_id)
+    bind = getattr(db, "bind", None)
+    if bind is not None and bind.dialect.name != "sqlite":
+        lock_query = lock_query.with_for_update()
+    lock_query.first()
 
     report = (
         db.query(Report)

@@ -44,6 +44,8 @@ const InviteAccept = lazy(() => import("./pages/InviteAccept"));
 const InterviewSession = lazy(() => import("./pages/InterviewSession"));
 const CodingRoundPage = lazy(() => import("./pages/coding/CodingRoundPage"));
 const MonitoringSetup = lazy(() => import("./pages/MonitoringSetup"));
+const HiringPipeline = lazy(() => import("./pages/lifecycle/CandidateLifecycleAI")); // Candidate lifecycle (recruiter)
+const MyApplications = lazy(() => import("./pages/lifecycle/MyApplications")); // Candidate lifecycle (candidate portal)
 
 function PageLoader() {
   return (
@@ -218,6 +220,7 @@ function AppRoutes() {
         <Route path="assessments" element={<Assessments />} />
         <Route path="analytics" element={<Analytics />} />
         <Route path="configuration" element={<Configuration />} />
+        <Route path="applications" element={<MyApplications />} />
         <Route path="profile" element={<Profile />} />
         <Route path="help" element={<Help />} />
         {/* Removed pages (Candidates, Interview Sessions, Live Monitoring) -> old links open Reports */}
@@ -274,6 +277,7 @@ function AppRoutes() {
             </RecruiterRoute>
           }
         />
+        <Route path="hiring/:view?" element={<RecruiterRoute><HiringPipeline /></RecruiterRoute>} />
         {/* Client Settings was merged into Interview Controls */}
         <Route path="client-settings" element={<Navigate to="/dashboard/controls" replace />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -282,6 +286,11 @@ function AppRoutes() {
       {/* ======================================================
           INTERVIEWER
       ====================================================== */}
+
+      <Route
+        path="/hiring-pipeline"
+        element={<Navigate to="/dashboard/hiring/pipeline" replace />}
+      />
 
       <Route
         path="/create-interview"

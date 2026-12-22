@@ -35,16 +35,6 @@ export function scheduleAnswerAttemptTimeout(
   }, delayMs);
 }
 
-export function shouldPreserveInterruptedSpeechActivity(
-  promptState,
-  questionId,
-) {
-  return Boolean(
-    promptState?.interrupted &&
-      promptState.questionId === questionId,
-  );
-}
-
 export function createBargeInController(onChange = () => {}) {
   let generation = 0;
   let state = {

@@ -1,0 +1,556 @@
+"""v125: the recruitment pipeline engine (Phases 4-9).
+
+One place that every screen and API goes through, so the flow is the same
+whether a recruiter drags a card, approves an AI suggestion or a candidate
+accepts an offer:
+
+  apply -> screening suggestion -> stage moves (history + notifications)
+        -> stage automation (AI interview invite / schedule / e-mail / offer draft)
+        -> AI interview result sync -> suggestion -> offer (approval) -> accept
+        -> Hired + onboarding checklist
+
+Safety rules (from the plan):
+  * AI never rejects or sends an offer by itself - it only creates suggestions.
+  * Every stage change is stored in stage_moves and the candidate activity log.
+  * Existing AI interview engine is reused (hiring.invite_candidates); nothing
+    in the interview flow is changed.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+
+from fastapi import BackgroundTasks, HTTPException
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.models.application import Application
+from app.models.candidate import Candidate
+from app.models.company import Company, CompanyMember
+from app.models.job import Job
+from app.models.recruit_flow import (AISuggestion, InterviewSchedule, OnboardingTask, PipelineStage,
+                                     RecruitNotification, StageMove)
+from app.models.user import User
+from app.services import company_access as access
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+DEFAULT_STAGES = [
+    {"key": "applied", "name": "Applied", "kind": "applied", "color": "slate",
+     "automation": {"action": "none", "auto_advance_score": 70, "reject_below": 30, "notify_candidate": False}},
+    {"key": "screening", "name": "Screening", "kind": "screening", "color": "sky",
+     "automation": {"action": "none", "notify_candidate": True}},
+    {"key": "ai_interview", "name": "AI Interview", "kind": "ai_interview", "color": "violet",
+     "automation": {"action": "send_ai_interview", "require_approval": True, "pass_score": 60, "notify_candidate": False}},
+    {"key": "technical", "name": "Technical Interview", "kind": "interview", "color": "indigo",
+     "automation": {"action": "schedule_interview", "interview_kind": "technical", "notify_candidate": True}},
+    {"key": "hr", "name": "HR Interview", "kind": "interview", "color": "amber",
+     "automation": {"action": "schedule_interview", "interview_kind": "hr", "notify_candidate": True}},
+    {"key": "offer", "name": "Offer", "kind": "offer", "color": "emerald",
+     "automation": {"action": "create_offer", "notify_candidate": False}},
+    {"key": "hired", "name": "Hired", "kind": "hired", "color": "green",
+     "automation": {"action": "none", "notify_candidate": True}},
+    {"key": "rejected", "name": "Rejected", "kind": "rejected", "color": "rose",
+     "automation": {"action": "none", "notify_candidate": False}},
+]
+
+DEFAULT_ONBOARDING = [
+    ("Accept the offer letter", "acknowledge", "Read and confirm the offer letter terms."),
+    ("ID proof (Aadhaar / PAN / Passport)", "upload", "Upload a clear photo or PDF of a government ID."),
+    ("Address proof", "upload", "Utility bill, rental agreement or Aadhaar."),
+    ("Education certificates", "upload", "Highest degree certificate / mark sheets (one PDF)."),
+    ("Previous employment documents", "upload", "Relieving letter and last 3 payslips (if any)."),
+    ("Bank account details", "form", "Account holder name, account number, IFSC, bank name."),
+    ("Emergency contact", "form", "Name, relation and phone number."),
+]
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (text or "").lower()).strip("_")
+    return (s or "stage")[:50]
+
+
+# ---------------------------------------------------------------- stages
+
+def _create_defaults(db: Session, company_id, job_id=None) -> list[PipelineStage]:
+    rows = []
+    for i, s in enumerate(DEFAULT_STAGES):
+        row = PipelineStage(company_id=company_id, job_id=job_id, key=s["key"], name=s["name"], kind=s["kind"],
+                            color=s["color"], position=i, automation=dict(s["automation"]))
+        db.add(row)
+        rows.append(row)
+    db.flush()
+    return rows
+
+
+def company_stages(db: Session, company_id) -> list[PipelineStage]:
+    rows = (db.query(PipelineStage).filter(PipelineStage.company_id == company_id, PipelineStage.job_id.is_(None))
+            .order_by(PipelineStage.position).all())
+    return rows or _create_defaults(db, company_id)
+
+
+def stages_for_job(db: Session, job: Job) -> list[PipelineStage]:
+    rows = (db.query(PipelineStage).filter(PipelineStage.job_id == job.id).order_by(PipelineStage.position).all())
+    return rows or company_stages(db, job.company_id)
+
+
+def stages_for_app(db: Session, a: Application, job: Job | None = None) -> list:
+    """v127: the job's stages + rounds added just for this candidate."""
+    from app.services.recruit_extra import stages_with_extras
+
+    job = job or db.query(Job).filter(Job.id == a.job_id).first()
+    return stages_with_extras(db, stages_for_job(db, job), a.id)
+
+
+def job_has_own(db: Session, job_id) -> bool:
+    return db.query(PipelineStage.id).filter(PipelineStage.job_id == job_id).first() is not None
+
+
+def stage_of(stages, key) -> PipelineStage | None:
+    return next((s for s in stages if s.key == key), None)
+
+
+def first_stage(stages) -> PipelineStage:
+    return next((s for s in stages if s.kind == "applied"), stages[0])
+
+
+def next_stage(stages, key) -> PipelineStage | None:
+    """Next stage in order, skipping the terminal rejected stage."""
+    order = [s for s in stages if s.kind != "rejected"]
+    for i, s in enumerate(order):
+        if s.key == key and i + 1 < len(order):
+            return order[i + 1]
+    return None
+
+
+def stage_dict(s: PipelineStage) -> dict:
+    return {"id": str(s.id), "key": s.key, "name": s.name, "kind": s.kind, "position": s.position,
+            "color": s.color, "automation": s.automation or {}, "job_id": str(s.job_id) if s.job_id else None}
+
+
+# ---------------------------------------------------------------- people + mail
+
+def recruiter_ids(db: Session, company_id) -> list:
+    company = db.query(Company).filter(Company.id == company_id).first()
+    ids = {company.created_by} if company and company.created_by else set()
+    for (uid,) in db.query(CompanyMember.user_id).filter(CompanyMember.company_id == company_id,
+                                                          CompanyMember.role.in_(("owner", "recruiter"))).all():
+        ids.add(uid)
+    return [i for i in ids if i]
+
+
+def company_name(db: Session, company_id) -> str:
+    return db.query(Company.name).filter(Company.id == company_id).scalar() or "the hiring team"
+
+
+def portal_url() -> str:
+    try:
+        from app.config import settings
+        base = (settings.frontend_base_url or "").rstrip("/")
+    except Exception:  # noqa: BLE001
+        base = ""
+    return f"{base}/dashboard/my-applications"
+
+
+def send_mail(sender: User | None, to: str, subject: str, body: str, from_name: str | None = None,
+              attachments: list | None = None) -> str:
+    to = (to or "").strip()
+    if not EMAIL_RE.match(to):
+        return "not sent (no e-mail address)"
+    try:
+        from app.config import settings
+        from app.services import mailbox as mailbox_service
+        from app.services.email_service import send_email
+
+        sent, info = send_email(
+            to, subject, body, from_name=from_name or settings.company_name,
+            reply_to=getattr(sender, "email", None),
+            mailbox=mailbox_service.gmail_account(sender) if sender is not None else None,
+            attachments=attachments,
+        )
+        return "sent" if sent else f"not sent ({info})"[:200]
+    except Exception as exc:  # noqa: BLE001
+        return f"not sent ({type(exc).__name__})"
+
+
+def notify(db: Session, *, company_id, kind: str, title: str, body: str = "", link: str | None = None,
+           user_ids=None, candidate: Candidate | None = None, email: bool = False,
+           sender: User | None = None, email_subject: str | None = None, email_body: str | None = None) -> None:
+    """In-app notification for recruiters (user_ids) and / or the candidate (portal + optional e-mail)."""
+    for uid in set(user_ids or []):
+        db.add(RecruitNotification(company_id=company_id, user_id=uid, kind=kind, title=title[:300],
+                                   body=body, link=link))
+    if candidate is not None:
+        status = None
+        if email:
+            from app.services.recruit_extra import settings_for
+
+            if not settings_for(db, company_id).get("notify_email", True):
+                email, status = False, "not sent (e-mails are off for this company)"
+        if email:
+            status = send_mail(sender, candidate.email, email_subject or title,
+                               (email_body or body) + f"\n\nTrack your application: {portal_url()}",
+                               from_name=company_name(db, company_id))
+        db.add(RecruitNotification(company_id=company_id, candidate_id=candidate.id, kind=kind, title=title[:300],
+                                   body=email_body or body, link="/dashboard/my-applications", email_status=status))
+
+
+def render(template: str, ctx: dict) -> str:
+    return re.sub(r"\{(\w+)\}", lambda m: str(ctx.get(m.group(1), m.group(0))), template or "")
+
+
+def _ctx(db, a: Application, cand: Candidate, job: Job, stage: PipelineStage | None) -> dict:
+    return {"name": cand.name, "job": job.title, "company": company_name(db, a.company_id),
+            "stage": stage.name if stage else a.current_stage, "portal": portal_url()}
+
+
+# ---------------------------------------------------------------- moves
+
+def move(db: Session, user: User | None, a: Application, to_key: str, *, note: str | None = None,
+         notify_candidate: bool | None = None, actor_kind: str = "recruiter",
+         background_tasks: BackgroundTasks | None = None, run_automation: bool = True) -> StageMove:
+    job = db.query(Job).filter(Job.id == a.job_id).first()
+    stages = stages_for_app(db, a, job)
+    target = stage_of(stages, to_key)
+    if target is None:
+        raise HTTPException(400, "That stage isn't in this job's pipeline.")
+    if a.current_stage == to_key:
+        raise HTTPException(400, f"The candidate is already in {target.name}.")
+    old = stage_of(stages, a.current_stage)
+    cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first()
+
+    mv = StageMove(application_id=a.id, company_id=a.company_id, from_stage=a.current_stage, to_stage=to_key,
+                   actor_id=getattr(user, "id", None), actor_kind=actor_kind, note=(note or "").strip() or None)
+    db.add(mv)
+    a.current_stage = to_key
+    a.updated_at = now()
+    if target.kind == "hired":
+        a.status, a.final_decision = "hired", "hired"
+    elif target.kind == "rejected":
+        a.status, a.final_decision = "rejected", "rejected"
+    elif a.status in ("rejected", "hired", "needs_review", "withdrawn"):
+        a.status, a.final_decision = "active", None
+
+    # pending suggestions about the old stage are out of date now
+    for s in db.query(AISuggestion).filter(AISuggestion.application_id == a.id, AISuggestion.status == "pending").all():
+        if s.kind in ("advance", "reject", "review") or (s.payload or {}).get("stage") == (old.key if old else None):
+            s.status, s.decided_at = "dismissed", now()
+
+    access.log(db, company_id=a.company_id, candidate_id=a.candidate_id, application_id=a.id, actor=user,
+               actor_kind=actor_kind, action="stage_moved",
+               message=f"{job.title}: {old.name if old else a.current_stage} → {target.name}"
+               + (f' · note: "{mv.note}"' if mv.note else ""),
+               details={"from": mv.from_stage, "to": to_key})
+
+    auto = target.automation or {}
+    tell = auto.get("notify_candidate", False) if notify_candidate is None else notify_candidate
+    ctx = _ctx(db, a, cand, job, target)
+    if target.kind == "rejected":
+        subject = f"Update on your application for {job.title}"
+        body = (f"Hi {cand.name},\n\nThank you for your interest in the {job.title} role at {ctx['company']}. "
+                "After careful review we won't be moving forward with your application at this time.\n\n"
+                "We wish you the very best.\n")
+    elif target.kind == "hired":
+        subject = f"Welcome to {ctx['company']}!"
+        body = f"Hi {cand.name},\n\nCongratulations - you've been hired as {job.title}. Your onboarding checklist is in the candidate portal.\n"
+    else:
+        subject = render(auto.get("email_subject") or "Your application moved to {stage}", ctx)
+        body = render(auto.get("email_body") or "Hi {name},\n\nGood news - your application for {job} at {company} has moved to the {stage} stage.\n", ctx)
+    notify(db, company_id=a.company_id, kind="stage", title=f"{cand.name} moved to {target.name}",
+           body=f"{job.title}", link=f"/dashboard/ats/candidates/{cand.id}",
+           user_ids=[i for i in recruiter_ids(db, a.company_id) if i != getattr(user, "id", None)])
+    if tell:
+        notify(db, company_id=a.company_id, kind="stage", title=subject, body=body, candidate=cand,
+               email=True, sender=user, email_subject=subject, email_body=body)
+
+    if target.kind == "hired":
+        ensure_onboarding(db, a, cand)
+    if run_automation:
+        on_enter(db, user, a, target, cand, job, background_tasks)
+    return mv
+
+
+def on_enter(db, user, a, stage: PipelineStage, cand, job, background_tasks) -> None:
+    from app.services.recruit_extra import settings_for
+
+    auto = stage.automation or {}
+    action = auto.get("action") or "none"
+    autopilot = settings_for(db, a.company_id).get("autopilot", False)
+    if action == "send_assignment":
+        if autopilot or not auto.get("require_approval", True):
+            send_assignment(db, user, a, stage, cand, job)
+        else:
+            suggest(db, a, "send_assignment", source="automation", stage=stage.key,
+                    title=f"Send the {stage.name} to {cand.name}",
+                    reason=f"{cand.name} entered {stage.name}. Approve to e-mail the brief (due in {int(auto.get('due_days') or 3)} days).")
+        return
+    if action == "send_ai_interview":
+        iv = auto.get("interview_id") or (str(job.interview_id) if getattr(job, "interview_id", None) else None)
+        if not iv:
+            suggest(db, a, "send_ai_interview", source="automation", stage=stage.key,
+                    title=f"Send an AI interview to {cand.name}",
+                    reason=f"{stage.name} has no AI interview chosen yet. Pick one in Pipeline settings, then approve.")
+        elif auto.get("require_approval", True) and not autopilot:
+            suggest(db, a, "send_ai_interview", source="automation", stage=stage.key, payload={"interview_id": iv},
+                    title=f"Send the AI interview to {cand.name}",
+                    reason=f"{cand.name} entered {stage.name}. Approve to e-mail the AI interview link.")
+        else:
+            try:
+                sender = user
+                if sender is None:  # autopilot: the interview's owner sends it
+                    from app.models.interview import Interview
+                    from uuid import UUID as _U
+
+                    owner = db.query(Interview.created_by).filter(Interview.id == _U(str(iv))).scalar()
+                    sender = db.query(User).filter(User.id == owner).first() if owner else None
+                send_ai_interview(db, sender, a, iv, stage.key, background_tasks or BackgroundTasks())
+            except HTTPException as exc:
+                suggest(db, a, "send_ai_interview", source="automation", stage=stage.key, payload={"interview_id": iv},
+                        title=f"AI interview for {cand.name} wasn't sent", reason=str(exc.detail))
+    elif action == "schedule_interview":
+        suggest(db, a, "schedule_interview", source="automation", stage=stage.key,
+                payload={"interview_kind": auto.get("interview_kind") or "technical"},
+                title=f"Schedule the {stage.name} for {cand.name}",
+                reason=f"{cand.name} entered {stage.name}. Pick a time and interviewers.")
+    elif action == "send_email" and auto.get("email_body"):
+        ctx = _ctx(db, a, cand, job, stage)
+        if not auto.get("notify_candidate"):
+            subject = render(auto.get("email_subject") or "Update on your application", ctx)
+            body = render(auto["email_body"], ctx)
+            notify(db, company_id=a.company_id, kind="email", title=subject, body=body, candidate=cand,
+                   email=True, sender=user, email_subject=subject, email_body=body)
+    elif action == "create_offer":
+        suggest(db, a, "create_offer", source="automation", stage=stage.key,
+                title=f"Prepare an offer for {cand.name}",
+                reason="Offers are always prepared and approved by a person before they are sent.")
+
+
+# ---------------------------------------------------------------- suggestions
+
+def suggest(db, a: Application, kind: str, *, title: str, reason: str, source: str = "screening",
+            stage: str | None = None, payload: dict | None = None, replace: bool = True) -> AISuggestion:
+    if replace:
+        for s in db.query(AISuggestion).filter(AISuggestion.application_id == a.id, AISuggestion.kind == kind,
+                                               AISuggestion.status == "pending").all():
+            s.status, s.decided_at = "dismissed", now()
+    s = AISuggestion(company_id=a.company_id, application_id=a.id, kind=kind, source=source, title=title[:300],
+                     reason=reason, payload={**(payload or {}), "stage": stage or a.current_stage})
+    db.add(s)
+    db.flush()
+    notify(db, company_id=a.company_id, kind="suggestion", title=title, body=reason,
+           link="/dashboard/ai-inbox", user_ids=recruiter_ids(db, a.company_id))
+    return s
+
+
+def screen(db: Session, a: Application) -> AISuggestion | None:
+    """Resume screening on the first stage: suggests advance / review / reject (never acts)."""
+    job = db.query(Job).filter(Job.id == a.job_id).first()
+    stages = stages_for_app(db, a, job)
+    first = first_stage(stages)
+    if a.current_stage != first.key or a.match_score is None or a.status != "active":
+        return None
+    cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first()
+    auto = first.automation or {}
+    hi, lo = int(auto.get("auto_advance_score", 70)), int(auto.get("reject_below", 30))
+    d = a.match_details or {}
+    found, missing = ", ".join(d.get("matched") or []) or "none", ", ".join(d.get("missing") or []) or "none"
+    why = f"Resume match {a.match_score}% for {job.title}. Skills found: {found}. Missing: {missing}. Experience: {d.get('experience') or 'unknown'}."
+    nxt = next_stage(stages, first.key)
+    if a.match_score >= hi and nxt:
+        if autopilot_advance(db, a, nxt, f"AI Autopilot: resume match {a.match_score}% (shortlist mark {hi}%)"):
+            return None
+        return suggest(db, a, "advance", title=f"Shortlist {cand.name} → {nxt.name}", reason=why,
+                       payload={"to_stage": nxt.key}, stage=first.key)
+    if a.match_score < lo:
+        return suggest(db, a, "reject", title=f"{cand.name} looks like a weak match", stage=first.key,
+                       reason=why + " A recruiter must confirm before anyone is rejected.")
+    return suggest(db, a, "review", title=f"Review {cand.name}'s resume", reason=why, stage=first.key)
+
+
+# ---------------------------------------------------------------- AI interview (existing engine)
+
+def send_ai_interview(db: Session, user: User, a: Application, interview_id, stage_key: str | None,
+                      background_tasks: BackgroundTasks) -> InterviewSchedule:
+    from uuid import UUID
+
+    from app.api.hiring import CandidateIn, InviteRequest, _configured_frontend_base_url, invite_candidates
+    from app.models.interview import Interview
+    from app.models.interview_configuration import InterviewConfiguration
+    from app.services.url_config import build_invite_url
+
+    if user is None:
+        raise HTTPException(400, "A recruiter must send the AI interview.")
+    iv = db.query(Interview).filter(Interview.id == UUID(str(interview_id))).first()
+    if iv is None or ((user.role or "") != "admin" and iv.created_by != user.id):
+        raise HTTPException(404, "AI interview not found (only its owner can send it).")
+    cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first()
+    job = db.query(Job).filter(Job.id == a.job_id).first()
+    email = (cand.email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "The candidate needs a valid e-mail address.")
+    result = invite_candidates(
+        iv.id,
+        InviteRequest(candidates=[CandidateIn(name=cand.name, email=email, phone=cand.phone or None)],
+                      send_email=True, role=job.title),
+        background_tasks, db, user,
+    )
+    cfg = db.query(InterviewConfiguration).filter(InterviewConfiguration.interview_id == iv.id).first()
+    record = ((((cfg.extra_config or {}) if cfg else {}).get("invitations") or {}).get(email)) or {}
+    link = build_invite_url(_configured_frontend_base_url(), record["code"]) if record.get("code") else (result or {}).get("link")
+    row = InterviewSchedule(company_id=a.company_id, application_id=a.id, stage_key=stage_key, kind="ai_interview",
+                            mode="ai", title=f"AI interview: {iv.title}", meeting_link=link, status="invited",
+                            interview_id=iv.id, invite_code=record.get("code"), created_by=user.id, duration_min=30)
+    db.add(row)
+    access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
+               action="ai_interview_sent", message=f"AI interview \"{iv.title}\" sent to {email}")
+    db.add(RecruitNotification(company_id=a.company_id, candidate_id=cand.id, kind="interview",
+                               title=f"AI interview for {job.title}",
+                               body="Your AI interview link was e-mailed to you. Open it from the e-mail or here.",
+                               link=link, email_status="sent with the interview invitation"))
+    db.flush()
+    return row
+
+
+def sync_ai(db: Session, company_ids) -> int:
+    """Pull AI interview status / score from the existing interview engine into the pipeline."""
+    from app.models.report import Report
+    from app.models.session import InterviewSession
+
+    rows = (db.query(InterviewSchedule).filter(InterviewSchedule.company_id.in_(list(company_ids) or [None]),
+                                               InterviewSchedule.kind == "ai_interview",
+                                               InterviewSchedule.status.in_(("invited", "in_progress"))).all())
+    changed = 0
+    for r in rows:
+        a = db.query(Application).filter(Application.id == r.application_id).first()
+        cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first() if a else None
+        if cand is None or r.interview_id is None:
+            continue
+        person = db.query(User).filter(func.lower(User.email) == (cand.email or "").lower()).first()
+        if person is None:
+            continue
+        sess = (db.query(InterviewSession).filter(InterviewSession.interview_id == r.interview_id,
+                                                  InterviewSession.candidate_id == person.id)
+                .order_by(InterviewSession.started_at.desc().nullslast()).first())
+        if sess is None:
+            continue
+        r.session_id = sess.id
+        if sess.status not in ("completed", "terminated"):
+            if r.status != "in_progress":
+                r.status, changed = "in_progress", changed + 1
+            continue
+        report = db.query(Report).filter(Report.session_id == sess.id).first()
+        if report is None or report.overall_score is None:
+            continue  # evaluation still running - try again next time
+        r.ai_score = round(float(report.overall_score))
+        r.status = "completed"
+        changed += 1
+        job = db.query(Job).filter(Job.id == a.job_id).first()
+        stages = stages_for_app(db, a, job)
+        st = stage_of(stages, r.stage_key or a.current_stage)
+        pass_score = int(((st.automation or {}).get("pass_score") if st else None) or 60)
+        access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=None,
+                   actor_kind="ai", action="ai_interview_done", message=f"AI interview finished · score {r.ai_score}%")
+        notify(db, company_id=a.company_id, kind="interview", title=f"{cand.name} finished the AI interview ({r.ai_score}%)",
+               body=job.title, link=f"/dashboard/candidates/{sess.id}", user_ids=recruiter_ids(db, a.company_id))
+        if a.current_stage == (r.stage_key or a.current_stage) and a.status == "active":
+            nxt = next_stage(stages, a.current_stage)
+            why = f"AI interview score {r.ai_score}% (pass mark {pass_score}%). Open the AI report for the full details."
+            if r.ai_score >= pass_score and nxt and autopilot_advance(
+                    db, a, nxt, f"AI Autopilot: AI interview {r.ai_score}% (pass mark {pass_score}%)"):
+                pass
+            elif r.ai_score >= pass_score and nxt:
+                suggest(db, a, "advance", source="ai_interview", title=f"Move {cand.name} → {nxt.name}", reason=why,
+                        payload={"to_stage": nxt.key, "session_id": str(sess.id)})
+            else:
+                suggest(db, a, "review", source="ai_interview", title=f"{cand.name} scored below the pass mark",
+                        reason=why + " Please review the report before deciding.", payload={"session_id": str(sess.id)})
+    return changed
+
+
+# ---------------------------------------------------------------- scheduling helpers
+
+def create_meet(db: Session, user: User, *, title: str, description: str, start: datetime, minutes: int,
+                attendees: list[str]) -> tuple[str, str]:
+    from app.live_guard import google_calendar
+    from app.live_guard.google_calendar import CalendarError
+    from app.live_guard.models import LiveGuardGoogleAccount
+    from app.services import mailbox as mailbox_service
+
+    acc = db.query(LiveGuardGoogleAccount).filter(LiveGuardGoogleAccount.user_id == user.id).first()
+    refresh = mailbox_service.decrypt(acc.refresh_token_enc) if acc else None
+    if not refresh:
+        raise HTTPException(400, "Connect Google (Live Interview Guard → Connect Google) to create Meet links automatically, or paste a meeting link.")
+    try:
+        event = google_calendar.create_meet_event(refresh, summary=title, description=description, start=start,
+                                                  end=start + timedelta(minutes=minutes), attendee_email=attendees[0])
+    except CalendarError as exc:
+        raise HTTPException(502, str(exc)) from None
+    return event["meet_url"], event["event_id"]
+
+
+def reminders(db: Session, company_ids, sender: User | None = None) -> int:
+    """v127: TalentFlow reminder engine (9 types, repeat + max) - sends what is due now."""
+    from app.services import reminders_engine
+
+    return reminders_engine.send_due(db, company_ids, sender)
+
+
+def autopilot_advance(db: Session, a: Application, nxt, note: str) -> bool:
+    """AI Autopilot (company setting): move a passing candidate on by itself.
+    Never into Rejected / Hired, and never sends an offer (the Offer stage only asks a person)."""
+    from app.services.recruit_extra import settings_for
+
+    if nxt is None or nxt.kind in ("rejected", "hired") or a.status != "active":
+        return False
+    if not settings_for(db, a.company_id).get("autopilot", False):
+        return False
+    move(db, None, a, nxt.key, note=note, actor_kind="ai")
+    return True
+
+
+def send_assignment(db: Session, user: User | None, a: Application, stage, cand: Candidate, job: Job,
+                    title: str | None = None, brief: str | None = None, due_at: datetime | None = None):
+    """Take-home assignment: brief + deadline by e-mail and in the portal."""
+    from app.models.recruit_extra import AssignmentTask
+
+    auto = (stage.automation or {}) if stage is not None else {}
+    base = stage.name if stage is not None and stage.kind == "assignment" else "Take-home assignment"
+    title = (title or auto.get("assignment_title") or f"{base} - {job.title}")[:200]
+    brief = (brief or auto.get("brief") or "").strip() or (
+        f"Please complete a short take-home task for the {job.title} role. Share your work as a file or a link, "
+        "with a short note explaining your approach and any trade-offs.")
+    due = aware(due_at) or (now() + timedelta(days=int(auto.get("due_days") or 3))).replace(hour=18, minute=29, second=0, microsecond=0)
+    t = AssignmentTask(company_id=a.company_id, application_id=a.id, stage_key=stage.key if stage else a.current_stage,
+                       title=title, brief=brief, due_at=due, status="sent", created_by=getattr(user, "id", None))
+    db.add(t)
+    db.flush()
+    when = due.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p IST")
+    body = f"Hi {cand.name},\n\nYour next step for {job.title} is a take-home assignment: {title}.\n\n{brief}\n\nPlease submit it in your candidate portal by {when}."
+    notify(db, company_id=a.company_id, kind="assignment", title=f"Assignment: {title} (due {when})", body=body,
+           candidate=cand, email=True, sender=user, email_subject=f"Your assignment for {job.title} - due {when}", email_body=body)
+    access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
+               actor_kind="recruiter" if user else "ai", action="assignment_sent", message=f"Assignment \"{title}\" sent · due {when}")
+    return t
+
+
+# ---------------------------------------------------------------- onboarding
+
+def ensure_onboarding(db: Session, a: Application, cand: Candidate) -> int:
+    if db.query(OnboardingTask.id).filter(OnboardingTask.application_id == a.id).first():
+        return 0
+    for i, (title, kind, desc) in enumerate(DEFAULT_ONBOARDING):
+        db.add(OnboardingTask(company_id=a.company_id, application_id=a.id, candidate_id=cand.id, title=title,
+                              kind=kind, description=desc, position=i, due_date=now() + timedelta(days=7)))
+    db.flush()
+    return len(DEFAULT_ONBOARDING)

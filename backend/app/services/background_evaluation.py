@@ -52,7 +52,7 @@ def _env_flag(name: str, default: str = "1") -> bool:
 FAST_NEXT_QUESTION_ENABLED = _env_flag("FAST_NEXT_QUESTION", "1")
 # Keep foreground guard calls bounded; the timeout values can be
 # overridden with the corresponding FAST_*_TIMEOUT_SECONDS settings.
-FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "8"))
+FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "1.5"))
 # one call that classifies the answer AND writes the follow-up question
 FAST_FOLLOW_UP_TIMEOUT_S = float(
     os.getenv("FAST_FOLLOW_UP_TIMEOUT_SECONDS", "12")
@@ -141,6 +141,16 @@ GUARD_MAX_WORDS_FOR_REQUEST = int(
 GUARD_MAX_WORDS_FOR_UNCLEAR = int(
     os.getenv("GUARD_MAX_WORDS_FOR_UNCLEAR", "6")
 )
+
+
+def obviously_an_answer(answer: str) -> bool:
+    """Return True for a substantive answer, not short requests or questions."""
+    text = str(answer or "").strip().lower()
+    words = text.split()
+    if len(words) < 8:
+        return False
+    request_starts = ("can you repeat", "please repeat", "repeat the question", "what does ", "what is ", "what are ", "explain ", "define ", "how do i ", "can you explain")
+    return not text.startswith(request_starts)
 
 
 def _apply_guard_safety(decision, answer: str, request_id: str):
@@ -675,6 +685,9 @@ def ensure_session_answers_scored(db: Session, session_id) -> None:
     try:
         wait_for_session_evaluations(session_id)
 
+        score_check = db.query(Answer.id)
+        if not hasattr(score_check, "outerjoin"):
+            return
         missing = (
             db.query(Answer.id)
             .outerjoin(Score, Score.answer_id == Answer.id)
@@ -764,3 +777,242 @@ def schedule_report_generation(session_id):
                 thread_name_prefix="interview-report",
             )
     return _report_executor.submit(_generate_report_job, session_id)
+
+
+
+# =========================================================
+# 5. RETRY FALLBACK-ONLY ANSWER EVALUATIONS
+# =========================================================
+
+_RESCORE_THROTTLE_SECONDS = 60
+_rescore_running: set[str] = set()
+_rescore_last: dict[str, float] = {}
+_rescore_lock = threading.Lock()
+_rescore_executor: ThreadPoolExecutor | None = None
+
+
+def fallback_answer_ids(db: Session, session_id) -> list:
+    """Return only answers whose evaluation is the AI-unavailable placeholder."""
+    from app.services.evaluation_service import FALLBACK_FEEDBACK
+
+    rows = (
+        db.query(Answer.id)
+        .join(Feedback, Feedback.answer_id == Answer.id)
+        .filter(
+            Answer.session_id == session_id,
+            Feedback.feedback_text == FALLBACK_FEEDBACK,
+        )
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
+def rescore_fallback_answers(session_id, db: Session | None = None) -> dict:
+    """Retry only fallback evaluations and update their existing rows."""
+    from app.database import SessionLocal
+    from app.services.evaluation_service import (
+        FALLBACK_FEEDBACK,
+        evaluate_answer,
+    )
+
+    own_session = db is None
+    if own_session:
+        db = SessionLocal()
+
+    retried = 0
+    fixed = 0
+    still_failed = 0
+
+    try:
+        ids = fallback_answer_ids(db, session_id)
+
+        for answer_id in ids:
+            retried += 1
+            try:
+                answer = db.query(Answer).filter(Answer.id == answer_id).first()
+                if answer is None:
+                    still_failed += 1
+                    continue
+
+                question = (
+                    db.query(Question)
+                    .filter(Question.id == answer.question_id)
+                    .first()
+                )
+                if question is None:
+                    still_failed += 1
+                    continue
+
+                session = (
+                    db.query(InterviewSession)
+                    .filter(InterviewSession.id == answer.session_id)
+                    .first()
+                )
+                configuration = None
+                if session is not None:
+                    configuration = (
+                        db.query(InterviewConfiguration)
+                        .filter(
+                            InterviewConfiguration.interview_id
+                            == session.interview_id
+                        )
+                        .first()
+                    )
+
+                answer_text = str(answer.answer_text or "").strip()
+                evaluation = evaluate_answer(
+                    question=question.question,
+                    answer=answer_text or "(no answer)",
+                    difficulty=getattr(configuration, "difficulty", None) or "medium",
+                    knowledge_expectation=(
+                        getattr(configuration, "knowledge_expectation", None)
+                        or "intermediate"
+                    ),
+                    question_type=question.type,
+                    category=question.category,
+                    question_id=str(question.id),
+                    request_id="fallback-rescore",
+                )
+
+                if (
+                    not isinstance(evaluation, dict)
+                    or evaluation.get("evaluation_fallback")
+                    or str(evaluation.get("feedback_text") or "").strip()
+                    == FALLBACK_FEEDBACK
+                    or any(field not in evaluation for field in SCORE_FIELDS)
+                ):
+                    still_failed += 1
+                    continue
+
+                score = (
+                    db.query(Score)
+                    .filter(Score.answer_id == answer.id)
+                    .first()
+                )
+                feedback = (
+                    db.query(Feedback)
+                    .filter(Feedback.answer_id == answer.id)
+                    .first()
+                )
+
+                if score is None or feedback is None:
+                    still_failed += 1
+                    continue
+
+                for field in SCORE_FIELDS:
+                    setattr(score, field, evaluation[field])
+
+                feedback.feedback_text = (
+                    str(evaluation.get("feedback_text") or "").strip()
+                    or "No feedback."
+                )
+                feedback.follow_up_required = bool(
+                    evaluation.get("follow_up_required", False)
+                )
+                feedback.follow_up_question = evaluation.get("follow_up_question")
+
+                db.flush()
+                fixed += 1
+
+            except Exception:
+                logger.exception(
+                    "Fallback rescore failed answer_id=%s session_id=%s",
+                    answer_id,
+                    session_id,
+                )
+                still_failed += 1
+
+        if own_session:
+            db.commit()
+
+        if fixed:
+            try:
+                from app.services.report_service import generate_interview_report
+                generate_interview_report(db=db, session_id=session_id)
+                if own_session:
+                    db.commit()
+            except Exception:
+                logger.exception(
+                    "Report regeneration after fallback rescore failed "
+                    "session_id=%s",
+                    session_id,
+                )
+
+        return {
+            "retried": retried,
+            "fixed": fixed,
+            "still_failed": still_failed,
+        }
+
+    except Exception:
+        if own_session:
+            db.rollback()
+        logger.exception("Fallback rescore failed session_id=%s", session_id)
+        return {
+            "retried": retried,
+            "fixed": fixed,
+            "still_failed": max(still_failed, retried - fixed),
+        }
+    finally:
+        if own_session:
+            db.close()
+
+
+def _report_pool() -> ThreadPoolExecutor:
+    """Dedicated pool so rescore work cannot block normal answer evaluation."""
+    global _rescore_executor
+    with _rescore_lock:
+        if _rescore_executor is None:
+            _rescore_executor = ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="fallback-rescore",
+            )
+        return _rescore_executor
+
+
+def _run_scheduled_rescore(session_id) -> None:
+    key = str(session_id)
+    try:
+        rescore_fallback_answers(session_id)
+    finally:
+        with _rescore_lock:
+            _rescore_running.discard(key)
+
+
+def schedule_rescore_if_needed(
+    db: Session,
+    session_id,
+    force: bool = False,
+) -> int:
+    """Schedule a throttled retry; force=True bypasses the time throttle."""
+    count = len(fallback_answer_ids(db, session_id))
+    if count == 0:
+        return 0
+
+    key = str(session_id)
+    now = time.monotonic()
+
+    with _rescore_lock:
+        if key in _rescore_running:
+            return 0
+
+        last = _rescore_last.get(key)
+        if (
+            not force
+            and last is not None
+            and now - last < _RESCORE_THROTTLE_SECONDS
+        ):
+            return 0
+
+        _rescore_running.add(key)
+        _rescore_last[key] = now
+
+    try:
+        _report_pool().submit(_run_scheduled_rescore, session_id)
+    except Exception:
+        with _rescore_lock:
+            _rescore_running.discard(key)
+        logger.exception("Could not schedule fallback rescore session_id=%s", session_id)
+        return 0
+
+    return count

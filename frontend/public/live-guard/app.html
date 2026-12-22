@@ -55,10 +55,10 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
     <label class="notice idsw"><input id="idAuto" type="checkbox" checked><span class="track"></span><span><b>ID proof check: <span id="idAutoTxt">ON</span></b><br><span class="muted">ON = candidate snapshot + spoken ID instruction + ID picture in the report. OFF = nothing is captured and the report has no identity section. You can switch it at any time, even during the interview (OFF stops it at once; ON starts it now).</span></span></label>
   </div>
   <div class="grid two" style="margin-top:10px">
-    <label><span class="muted">Speech recognition language</span><select id="lang"><option value="en-IN" selected>English (India)</option></select></label>
+    <label><span class="muted">Speech recognition language</span><select id="lang"><option value="en-IN" selected>English (India)</option><option value="mix">Tamil + English (Tanglish)</option></select></label>
     <label><span class="muted">Who is who (interviewer / candidate)</span><select id="roleMode"><option value="headset" selected>I use headphones (microphone hears only me)</option><option value="auto">Laptop speakers (auto-detect echo)</option></select></label>
   </div>
-  <p class="muted" style="margin:6px 0 0">Tip: choose the language the CANDIDATE really speaks. Tamil answer = Tamil (India); English answer = English (India). Wrong language gives garbage words (e.g. "beta science"). Use headphones, speak in full sentences, and keep the candidate near the mic.</p>
+  <p class="muted" style="margin:6px 0 0">Tip: if you or the candidate speak Tamil (even a few words), choose <b>Tamil + English (Tanglish)</b> - then the report shows the question exactly as it was asked (Tamil words in English letters). English only = English (India). Wrong language gives garbage words (e.g. "beta science"). Use headphones, speak in full sentences, and keep the candidate near the mic.</p>
   <div class="grid two" style="margin-top:10px;display:none" id="paidAiBox">
     <label><span class="muted">Optional AI key (not needed if the site already has ANTHROPIC_API_KEY set in Netlify)</span><input id="apiKey" type="password" placeholder="sk-ant-… (leave empty for offline scoring)" autocomplete="off"></label>
     <label><span class="muted">AI model</span><input id="apiModel" value="claude-haiku-5-5"></label>
@@ -175,12 +175,12 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <script src="vendor/jspdf.plugin.autotable.min.js?v=29"></script>
 <script src="knowledge.js?v=64"></script>
 <script src="speechFix.js?v=66"></script>
-<script src="analysis.js?v=71"></script>
+<script src="analysis.js?v=121"></script>
 <script src="challengeCore.js?v=30"></script>
 <script src="voiceGuard.js?v=78"></script>
-<script src="whisper.js?v=111"></script>
+<script src="whisper.js?v=121"></script>
 <script src="behaviourFusion.js?v=31"></script>
-<script src="report.js?v=120"></script>
+<script src="report.js?v=121"></script>
 <script src="reviewPolicy.js?v=311"></script>
 <script src="candidateLevel.js?v=47"></script>
 <script src="idCheck.js?v=47"></script>
@@ -190,8 +190,9 @@ button{border:0;border-radius:9px;padding:11px 17px;background:var(--purple);col
 <script src="screenShare.js?v=74"></script>
 <script src="readingPattern.js?v=87"></script>
 <script src="lgRecorder.js?v=110"></script>
-<script src="app.js?v=120"></script>
+<script src="app.js?v=122"></script>
 <script>/* v55: Chrome autofill sometimes puts your own e-mail into the Role box - clear it */(function(){var r=document.getElementById("crole");if(!r)return;var fix=function(){if(/@/.test(r.value)){r.value="";}};[0,300,1000,2500].forEach(function(t){setTimeout(fix,t)});r.addEventListener("change",fix);r.addEventListener("blur",fix);})();</script>
 <script src="platform.js?v=110"></script>
 <script src="codingTest.js?v=121"></script>
+<script src="uiExtras.js?v=122"></script>
 </body></html>

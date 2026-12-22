@@ -158,8 +158,12 @@ const FIX_HINT = {
     "We could not see your ID card clearly. Hold it closer, photo side to the camera, and keep it still.",
   mismatch:
     "The ID card did not match well. Make sure it is YOUR photo ID and the photo on it is clearly visible.",
-  review: "",
+  review: "The face on the ID could not be matched with your face. Hold YOUR photo ID close, photo side to the camera, in good light.",
 };
+
+// v121: the interview starts ONLY after a passed ID + face check
+const isPassed = (v) =>
+  Boolean(v && (typeof v.passed === "boolean" ? v.passed : v.status === "verified"));
 
 /*
  * ONE camera: the lobby already has the default camera open, so this
@@ -175,7 +179,7 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
   const [required, setRequired] = useState(false);
   const [verification, setVerification] = useState(null);
 
-  // idle | starting | face | id_ready | id | checking | retry | done | no_camera
+  // idle | starting | face | id_ready | id | checking | retry | done | no_camera | locked | error
   const [phase, setPhase] = useState("idle");
   const [count, setCount] = useState(0);
   const [hint, setHint] = useState("");
@@ -200,11 +204,22 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
 
   // finished = the ID check is over (passed, failed or skipped): the
   // lobby starts the interview by itself, whatever the result
-  const finished = !loading && (!required || phase === "done" || phase === "no_camera");
+  // v121: finished = PASSED (or the check is switched off). A failed check, no camera,
+  // or a locked check keeps the interview closed.
+  const passed = !required || (phase === "done" && isPassed(verification));
+  const finished = !loading && passed;
+  const [waitS, setWaitS] = useState(0);
 
   useEffect(() => {
-    onChangeRef.current?.({ required, verification, loading, busy, finished });
-  }, [required, verification, loading, busy, finished]);
+    onChangeRef.current?.({ required, verification, loading, busy, finished, passed, phase });
+  }, [required, verification, loading, busy, finished, passed, phase]);
+
+  // locked after too many tries: count down, then the candidate may try again
+  useEffect(() => {
+    if (phase !== "locked" || waitS <= 0) return undefined;
+    const t = setTimeout(() => setWaitS((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [phase, waitS]);
 
   const stopCamera = useCallback(() => {
     // never stop the lobby's camera - only one this step opened itself
@@ -465,14 +480,26 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
         );
         result = res.data?.verification || null;
       } catch {
-        result = null; // network / server problem: the interview still goes on
+        result = null; // network / server problem: try again (the interview needs a passed check)
       }
       if (!aliveRef.current) return;
       if (result) setVerification(result);
 
-      const ok = result && ["verified", "review"].includes(result.status);
-      if (ok || attempt >= AUTO_RETRIES || !result?.can_retry) {
+      if (isPassed(result)) {
         setPhase("done");
+        stopCamera();
+        return;
+      }
+      if (!result) {
+        setPhase("error");
+        setHint("");
+        stopCamera();
+        return;
+      }
+      if (!result.can_retry) {
+        setWaitS(result.retry_after_s || 0);
+        setPhase("locked");
+        setHint("");
         stopCamera();
         return;
       }
@@ -488,17 +515,24 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
   useEffect(() => {
     if (loading || !required || startedRef.current) return;
     startedRef.current = true;
-    const done =
-      verification &&
-      (verification.status === "verified" ||
-        verification.status === "review" ||
-        verification.attempts >= (verification.max_attempts || 3));
-    if (done) {
+    if (isPassed(verification)) {
       setPhase("done");
+      return;
+    }
+    if (verification && verification.can_retry === false) {
+      setWaitS(verification.retry_after_s || 0);
+      setPhase("locked");
       return;
     }
     run();
   }, [loading, required, verification, run]);
+
+  const tryAgain = () => {
+    setSelfie("");
+    setIdImage("");
+    setHint("");
+    run();
+  };
 
   if (loading || !required) return null;
 
@@ -534,10 +568,10 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
         </div>
         <span
           className={`shrink-0 rounded-full text-white text-[11px] font-bold px-3 py-1 ${
-            phase === "done" || phase === "no_camera" ? "bg-emerald-600" : "bg-brand-600"
+            phase === "done" ? "bg-emerald-600" : ["locked", "error", "no_camera"].includes(phase) ? "bg-rose-600" : "bg-brand-600"
           }`}
         >
-          {phase === "done" || phase === "no_camera" ? "Done" : `Step ${step} of 2`}
+          {phase === "done" ? "Passed" : ["locked", "error", "no_camera"].includes(phase) ? "Not passed" : `Step ${step} of 2`}
         </span>
       </div>
 
@@ -620,9 +654,35 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
       ) : null}
 
       {phase === "no_camera" ? (
-        <p className="text-sm text-slate-700">
-          The camera is not available, so the ID check was skipped. Your interview starts automatically.
-        </p>
+        <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800" data-testid="id-no-camera">
+          <p className="font-bold">Camera needed for the ID check.</p>
+          <p className="mt-1">Allow the camera in the browser (camera icon in the address bar), close other apps that use it, then try again. The interview starts only after the ID check passes.</p>
+          <button type="button" onClick={tryAgain} className="mt-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white">Try again</button>
+        </div>
+      ) : null}
+
+      {phase === "error" ? (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" data-testid="id-error">
+          <p className="font-bold">Your photos could not be checked (network problem).</p>
+          <button type="button" onClick={tryAgain} className="mt-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white">Try again</button>
+        </div>
+      ) : null}
+
+      {phase === "locked" ? (
+        <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800" data-testid="id-locked">
+          <p className="font-bold">ID check not passed - the interview cannot start yet.</p>
+          <p className="mt-1">
+            {verification?.message ? `${verification.message} ` : ""}
+            Use YOUR own photo ID with your face clearly visible, sit in good light, and keep only your face in the camera.
+          </p>
+          {waitS > 0 ? (
+            <p className="mt-2 font-semibold">
+              You can try again in {Math.floor(waitS / 60)}:{String(waitS % 60).padStart(2, "0")}. If it keeps failing, contact the interviewer.
+            </p>
+          ) : (
+            <button type="button" onClick={tryAgain} className="mt-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white">Try again</button>
+          )}
+        </div>
       ) : null}
 
       {(selfie || idImage) && !showCamera ? (
@@ -650,8 +710,8 @@ export default function IdVerificationStep({ interviewId, onChange, stream = nul
           }`}
         >
           <p className="font-bold">
-            {status === "verified" ? "Your ID is verified." : "Your photos are saved for the interviewer."} Your
-            interview starts automatically.
+            {status === "verified" ? "Your ID is verified." : "Your face matches your ID."} Your interview starts
+            automatically.
           </p>
         </div>
       ) : null}

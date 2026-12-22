@@ -409,10 +409,23 @@ async def database_connection_lost(request: Request, exc: OperationalError):
 async def strip_api_prefix(request, call_next):
     path = request.scope["path"]
 
-    if path == "/api":
-        request.scope["path"] = "/"
-    elif path.startswith("/api/"):
-        request.scope["path"] = path[4:]
+    recruitment_prefixes = (
+        "/api/companies", "/api/jobs", "/api/candidates",
+        "/api/applications", "/api/pipeline", "/api/ai-inbox",
+        "/api/portal", "/api/recruit-notifications", "/api/recruit-reports", "/api/recruit-", "/api/schedules",
+        "/api/offers", "/api/onboarding", "/api/reminders",
+        "/api/assignments", "/api/round-feedback", "/api/recruit-settings",
+    )
+    is_recruitment_path = any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in recruitment_prefixes
+    )
+
+    if not is_recruitment_path:
+        if path == "/api":
+            request.scope["path"] = "/"
+        elif path.startswith("/api/"):
+            request.scope["path"] = path[4:]
 
     return await call_next(request)
 
@@ -489,6 +502,45 @@ register_live_guard(app)
 # Contact Us (separate feature: app/contact/)
 from app.contact import register_contact
 register_contact(app)
+
+# Candidate Lifecycle: pipeline, offer, onboarding, portal (separate feature: app/lifecycle/)
+from app.lifecycle import register_lifecycle
+register_lifecycle(app)
+# TalentFlow Recruitment API routers
+from app.api.companies import router as companies_router
+from app.api.jobs import router as jobs_router
+from app.api.candidates import router as candidates_router
+from app.api.applications import router as applications_router
+from app.api.pipeline import router as recruitment_pipeline_router
+from app.api.pipeline import ai_router as recruitment_ai_router
+from app.api.portal import router as candidate_portal_router
+from app.api.recruit_extra import router as recruit_extra_router
+from app.api.recruit_import import router as recruit_import_router
+from app.api.recruit_ops import (
+    schedules_router,
+    notifications_router,
+    offers_router,
+    onboarding_router,
+    reports_router,
+)
+
+for recruitment_router in (
+    companies_router,
+    jobs_router,
+    candidates_router,
+    applications_router,
+    recruitment_pipeline_router,
+    recruitment_ai_router,
+    candidate_portal_router,
+    recruit_extra_router,
+    recruit_import_router,
+    schedules_router,
+    notifications_router,
+    offers_router,
+    onboarding_router,
+    reports_router,
+):
+    app.include_router(recruitment_router)
 
 
 # =========================================================

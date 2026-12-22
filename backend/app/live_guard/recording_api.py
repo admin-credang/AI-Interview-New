@@ -271,6 +271,7 @@ LG_STT_BUDGET_S = float(os.getenv("LIVE_GUARD_STT_BUDGET_SECONDS", "8"))
 async def live_transcribe(
     request: Request,
     who: Literal["interviewer", "candidate"] = Query("candidate"),
+    lang: Literal["en", "mix"] = Query("en"),
     user: User = Depends(_hiring_user),
 ):
     """v111: one spoken piece (WAV, max ~15 s) from the Live Guard tool ->
@@ -283,13 +284,63 @@ async def live_transcribe(
     data = await request.body()
     if len(data) > 8 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Audio piece too large")
+    from app.services.transcription_service import STT_LANGUAGE
+
+    # v121: "mix" = Tamil + English interview. English-only STT turned Tamil
+    # questions into a different English sentence ("it's important to handle
+    # JSON and CSV ..."). Now the language is detected and Tamil is written in
+    # Tanglish (English letters), so the report shows what was really said.
+    token = STT_LANGUAGE.set(None if lang == "mix" else "en")
     try:
         text = transcribe_answer_audio(
             data, "audio/wav", "piece.wav", request_id=f"lg-{who}", question=None, budget_s=LG_STT_BUDGET_S,
         )
     except Exception as exc:  # no OpenAI / network: the browser uses its own Whisper
         return {"text": "", "fallback": True, "reason": type(exc).__name__}
-    return {"text": text or "", "fallback": not bool(text)}
+    finally:
+        STT_LANGUAGE.reset(token)
+    original = None
+    if text and lang == "mix" and has_indic(text):
+        original = text
+        text = to_tanglish(text) or text
+    out = {"text": text or "", "fallback": not bool(text)}
+    if original:
+        out["original"] = original
+    return out
+
+
+_INDIC = re.compile(r"[\u0900-\u0DFF]")  # Devanagari ... Sinhala (Tamil = U+0B80-0BFF)
+TANGLISH_MODEL = os.getenv("LIVE_GUARD_TANGLISH_MODEL", "gpt-4o-mini")
+
+
+def has_indic(text: str) -> bool:
+    return bool(_INDIC.search(text or ""))
+
+
+def to_tanglish(text: str) -> str:
+    """Tamil script -> Tanglish (Tamil words in English letters, English words
+    unchanged). Returns "" when the AI is not available."""
+    try:
+        from app.services.evaluation_service import client
+
+        response = client.chat.completions.create(
+            model=TANGLISH_MODEL,
+            temperature=0,
+            max_tokens=600,
+            timeout=6,
+            messages=[
+                {"role": "system", "content": (
+                    "You transliterate interview speech. Write the Tamil words in English letters the way Tamil people "
+                    "chat (Tanglish), e.g. 'Python-la list na enna?'. Keep English and technical words in English. "
+                    "Do NOT translate, do NOT answer, do NOT add or remove words. Return only the text."
+                )},
+                {"role": "user", "content": text[:2000]},
+            ],
+        )
+        out = (response.choices[0].message.content or "").strip()
+        return "" if has_indic(out) and len(out) > 0 and _INDIC.sub("", out).strip() == "" else out
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 # ------------------------------------------------------------- AI screen check

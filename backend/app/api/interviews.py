@@ -699,9 +699,16 @@ def create_session(
                 identity = identity_service.pending_for(
                     db, interview_id, current_user.id
                 )
-            except Exception as exc:  # never block the start
+            except Exception as exc:
                 print("ID check link skipped:", exc)
                 identity = None
+            # v121: ID card verification ON = the interview starts ONLY after the
+            # ID card + live face check passed in the lobby
+            if not identity_service.row_passed(identity):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Please complete the ID card verification first: your live face and your photo ID must match before the interview can start.",
+                )
 
         session = InterviewSession(
             interview_id=interview_id,

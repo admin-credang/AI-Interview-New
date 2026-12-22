@@ -734,7 +734,7 @@ window.addEventListener("message", (e) => {
     // v32: live "phone / notes beside the laptop" watch = repeated separate looks to the SAME side while answering (+ phone seen in the last minute)
     if (m.phone && !idActive()) lastPhoneAt = now; // an ID card held up is often seen as a "phone-like object": not judged while the ID check runs
     if (m.faces === 1 && m.fbox && sentRect) faceSrc = { x: sentRect.x + m.fbox.x * sentRect.w, y: sentRect.y + m.fbox.y * sentRect.h, w: m.fbox.w * sentRect.w, h: m.fbox.h * sentRect.h, at: now };
-    if (idc.startFace === null && m.faces === 1 && !m.fclosed) { // candidate snapshot (v48): the first CLEAR frame - looking at the screen, eyes open - cut as a close, full-quality face picture (waits at most 7 s)
+    if (idc.enabled && idc.startFace === null && m.faces === 1 && !m.fclosed) { // v121: ID check OFF = NO candidate photo at all // candidate snapshot (v48): the first CLEAR frame - looking at the screen, eyes open - cut as a close, full-quality face picture (waits at most 7 s)
       idc.sfFirst = idc.sfFirst || now;
       if ((!m.off && !m.downNow) || now - idc.sfFirst > 7000) {
         let sh = null;
@@ -1119,7 +1119,7 @@ function makeRecognizer(track, src, useTrack = src === "Tab") {
   if (!track || track.kind !== "audio" || track.readyState !== "live") throw new Error(`${src === "Mic" ? "Microphone" : "Meeting tab"} audio track is not available.`);
   const rec = new SR();
   rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
-  rec.lang = $("lang").value || "en-IN";
+  rec.lang = ($("lang").value === "mix" ? "en-IN" : $("lang").value) || "en-IN"; // v121: Tanglish -> Chrome hears English letters
   try { if (window.SpeechRecognitionPhrase && "phrases" in rec && window.SpeechFix) rec.phrases = SpeechFix.hints.map((t) => new SpeechRecognitionPhrase(t, 6)); } catch {} // v33: newest Chrome: bias recognition toward Python words
   rec.__stopping = false; rec.__self = false;
   const pill = () => (src === "Mic" ? $("micStatus") : $("tabAudioStatus"));
@@ -1524,7 +1524,7 @@ function showDownloadButtons(files) { // files: [{ label, blob|doc, name }]  - a
 }
 function emergencyTextReport(why) { // no scoring, no PDF: just everything that was captured
   const E = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-  const qa = parser.qa.map((i) => `<h2>${E(i.label)}</h2><div><b>Question:</b> ${E(i.question)}${i.qNote ? ` <i>[${E(i.qNote)}]</i>` : ""}</div><div><b>Answer:</b> ${E(i.answer || "(no answer captured)")}</div>`).join("");
+  const qa = parser.qa.map((i) => `<h2>${E(i.label)}</h2><div><b>Question:</b> ${E(i.asked || i.question)}${i.qNote ? ` <i>[${E(i.qNote)}]</i>` : ""}</div><div><b>Answer:</b> ${E(i.answer || "(no answer captured)")}</div>`).join("");
   const tr = utts.filter((u) => !u.echo).map((u) => `<div>[${E(u.clock)}] <b>${E(u.role)}:</b> ${E(u.text)}</div>`).join("");
   const html = `<!doctype html><meta charset="utf-8"><title>Interview text report</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 16px}h2{border-bottom:1px solid #ddd;margin-top:24px}</style><h1>Interview text report</h1><p>The full PDF could not be built (${E(why)}). Everything that was captured is below.</p>${qa}<h2>Full conversation</h2>${tr}`;
   return new Blob([html], { type: "text/html;charset=utf-8" });
@@ -1722,7 +1722,7 @@ async function finishInner() {
   monitoring.push(hasTab ? `Typing sounds: keyboard-like clicks on the candidate's audio during a question / answer ${counts.typing_sound || 0} time(s) (${typingBursts.length} burst(s) in total). Zoom / Meet noise suppression can hide typing, so no clicks does not prove no typing.` : "Typing-sound check did NOT run (needs the candidate's own audio, button 1b).");
   { // v50: the interviewer's question was not heard clearly: an audio / network / microphone problem on the interviewer's side, never counted against the candidate
     // v71: one question is counted once (an "inferred" question is also "uncaptured": it was counted twice -> "2 question(s)" for 1 question)
-    const isInf = (i) => /inferred|corrected/i.test(i.qNote || ""), nQInf = items.filter(isInf).length, nQBad = items.filter((i) => !isInf(i) && (i.uncaptured || /^\(Question (not captured|heard unclearly)/.test(i.question || ""))).length;
+    const isInf = (i) => /inferred|corrected|understood|AI guess/i.test(i.qNote || ""), nQInf = items.filter(isInf).length, nQBad = items.filter((i) => !isInf(i) && (i.uncaptured || /^\(Question (not captured|heard unclearly)/.test(i.question || ""))).length;
     const nTurn = items.filter((i) => i.splitBy === "voice").length + utts.filter((u) => u.turnQ).length, nPause = items.filter((i) => i.splitBy === "pause").length;
     if (nTurn + nPause) monitoring.push(`Question split without the interviewer microphone: ${nTurn} new question(s) started where the interviewer's voice was heard on the candidate audio (candidate's lips still)${nPause ? `, ${nPause} after a silence of ${TURN_GAP_MS / 1000} s+ following a full answer` : ""}. Check these questions with the recording.`);
     if (nQInf + nQBad) monitoring.push(`Interviewer's question not captured clearly in ${nQInf + nQBad} question(s): probably an audio / network / microphone problem on the interviewer's side (NOT the candidate). ${nQInf} question(s) were worked out from the candidate's answer and are marked "inferred"; ${nQBad} could not be recovered.`);
@@ -1807,7 +1807,7 @@ async function finishInner() {
     try {
       const json = { candidate: data.candidate, email: data.email, role: data.role, level: lvKey, levelEval, identity: { enabled: identity.enabled, status: identity.status, reason: identity.reason, idType: identity.idType, said: identity.said, startClock: identity.startClock, idClock: identity.idClock, idCardShaped: !!identity.idSnap?.cardLike }, started: data.started, generated: data.generated, duration: data.duration,
         finalStatus: data.finalStatus, reasons: data.finalReasons, monitoringQuality: data.monitoringQuality, challenge: chalRuns, voice: vg ? { clusters: vg.clusters, windows: vg.log.slice(-300), secondVoiceAlerts: counts.second_voice || 0, typingBursts: typingBursts.length } : null, trackingQuality: data.trackQ, flagCounts: counts, timeline: data.timeline, fusion: fusionSegs, insights: ins, screenChanges: scr.changes, durationSec: dur, evidence: evidence.map(({ img, w, h, ...e }) => e),
-        perQuestion: items.map((i, k) => ({ label: i.label, question: i.question, answer: i.answer, score: rows[k]?.score?.total ?? null, category: rows[k]?.score?.category || Analysis.categorize(i.question, i.answer), skills: rows[k] ? { relevance: rows[k].score.relevance, accuracy: rows[k].score.accuracy, technical: rows[k].score.technical, completeness: rows[k].score.completeness, communication: rows[k].score.communication } : null, gaze: gazeRows.find((g) => g.question === i.seq) ? (({ a, ...g }) => ({ ...g, risk: a.risk, riskPoints: a.points, observation: a.obs }))(gazeRows.find((g) => g.question === i.seq)) : null })),
+        perQuestion: items.map((i, k) => ({ label: i.label, question: i.asked || i.question, ai_understood: i.asked ? i.question : undefined, answer: i.answer, score: rows[k]?.score?.total ?? null, category: rows[k]?.score?.category || Analysis.categorize(i.question, i.answer), skills: rows[k] ? { relevance: rows[k].score.relevance, accuracy: rows[k].score.accuracy, technical: rows[k].score.technical, completeness: rows[k].score.completeness, communication: rows[k].score.communication } : null, gaze: gazeRows.find((g) => g.question === i.seq) ? (({ a, ...g }) => ({ ...g, risk: a.risk, riskPoints: a.points, observation: a.obs }))(gazeRows.find((g) => g.question === i.seq)) : null })),
         recording: data.recording ? { status: data.recording.status, mode: data.recording.mode, seconds: data.recording.seconds, pauses: data.recording.pauses, missing: data.recording.missing, recording_id: LGRecorder.serverId || null } : null,
         note: "Webcam indicators are not proof of misconduct; interviewer review is required." };
       try { window.AIInterviewHook?.report?.({ pdf: doc.output("blob"), name: base + ".pdf", json }); } catch {} // AI Interview app: save the report to the dashboard
@@ -1815,7 +1815,7 @@ async function finishInner() {
     if (nonLatin) { // the PDF font cannot draw Tamil etc.: save the complete Q&A + conversation as a page that shows every script correctly
       const E = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
       const html = `<!doctype html><meta charset="utf-8"><title>${E(base)}</title><style>body{font:15px/1.5 system-ui,"Noto Sans Tamil",sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#111}h1{font-size:22px}h2{font-size:17px;margin-top:26px;border-bottom:1px solid #ddd;padding-bottom:4px}.q{font-weight:700}.a{background:#f6f6fb;padding:8px 10px;border-radius:6px;margin:6px 0}.l{margin:3px 0}.iv{color:#6d28d9;font-weight:700}.cd{color:#0f766e;font-weight:700}</style><h1>${E($("cname").value || "Candidate")} - complete interview text</h1>`
-        + items.map((i) => `<h2>${E(i.label)}</h2><div class="q">${E(i.question)}${i.qNote ? ` <i>[${E(i.qNote)}]</i>` : ""}</div><div class="a">${E(i.answer || "(no answer captured)")}</div>`).join("");
+        + items.map((i) => `<h2>${E(i.label)}</h2><div class="q">${E(i.asked || i.question)}${i.qNote ? ` <i>[${E(i.qNote)}]</i>` : ""}</div><div class="a">${E(i.answer || "(no answer captured)")}</div>`).join("");
       download(new Blob([html], { type: "text/html;charset=utf-8" }), base + "_full_text.html");
     }
     say(`PDF report ready and opened${opened ? " in a new tab" : " below (allow pop-ups to open it in a new tab)"} (${base}.pdf). ${items.length} question(s) analysed${nonLatin ? "; non-English text can't be drawn in the PDF, so the full text was saved as an .html file as well" : ""}.`);

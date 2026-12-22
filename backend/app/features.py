@@ -175,8 +175,10 @@ FEATURES: list[dict[str, Any]] = [
          description="ON = in the lobby the camera automatically takes a "
                      "live photo of the candidate, then a photo of their ID "
                      "proof, and checks that both are the same person. The "
-                     "interview always goes on; the result and both photos "
-                     "are in the report. OFF = no ID check."),
+                     "interview starts ONLY when the ID check passes (one "
+                     "live face that matches the photo on the ID). The "
+                     "result and both photos are in the report. OFF = no ID "
+                     "check and no photos."),
 
     # ---- candidate management ----
     dict(key="custom_interviewer", group="candidates", default=True,

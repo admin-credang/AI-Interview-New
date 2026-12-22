@@ -62,7 +62,7 @@
   // ---- shared model/worker -----------------------------------------------------------------------------------------
   const W = { worker: null, ready: false, failed: false, loading: false, pending: 0, nextId: 1, cb: {}, listeners: [], model: "base", last: "" };
   const broadcast = (text, bad) => W.listeners.forEach((f) => { try { f(text, !!bad); } catch {} });
-  const languageName = (code) => ({ en: "english", ta: "tamil", hi: "hindi" })[String(code || "").slice(0, 2).toLowerCase()] || null;
+  const languageName = (code) => (code === "mix" ? null /* v121: Tamil + English: detect */ : ({ en: "english", ta: "tamil", hi: "hindi" })[String(code || "").slice(0, 2).toLowerCase()] || null);
 
   function ensureWorker(model) {
     if (W.worker) return;
@@ -147,7 +147,8 @@
       run: async (f32, who) => {
         const post = api(); if (!post) throw new Error("no server");
         try {
-          const r = await post(`/live-guard/transcribe?who=${who}`, wav(f32));
+          const mix = (document.getElementById("lang") || {}).value === "mix"; // v121: Tamil + English -> Tanglish text
+          const r = await post(`/live-guard/transcribe?who=${who}${mix ? "&lang=mix" : ""}`, wav(f32));
           if (r && r.text) {
             fails = 0; ok++;
             const el = document.getElementById("sttStatus");

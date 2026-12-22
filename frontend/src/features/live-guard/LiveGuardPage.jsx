@@ -17,12 +17,13 @@ const TOOL_URL = "/live-guard/app.html";
 const MIN_HEIGHT = 900;
 
 // platform logos: put the official logo files (from each company's
-// brand / press kit) in frontend/public/brand/ with these names. Until a
-// file is there, the coloured video icon is shown.
+// brand / press kit) in frontend/public/brand/ with these names (.png or
+// .svg). Until a file is there, the coloured video icon is shown.
+// v121: .png is tried as well (zoom.png is included).
 const PLATFORMS = [
-  ["Google Meet", "from-emerald-400 to-teal-600", "/brand/google-meet.svg"],
-  ["Zoom", "from-sky-400 to-blue-600", "/brand/zoom.svg"],
-  ["Microsoft Teams", "from-indigo-400 to-violet-600", "/brand/microsoft-teams.svg"],
+  ["Google Meet", "from-emerald-400 to-teal-600", ["/brand/google-meet.png", "/brand/google-meet.svg"]],
+  ["Zoom", "from-sky-400 to-blue-600", []],
+  ["Microsoft Teams", "from-indigo-400 to-violet-600", ["/brand/microsoft-teams.png", "/brand/microsoft-teams.svg"]],
 ];
 
 // our own simple pictures (not the companies' logos) until the official
@@ -35,9 +36,9 @@ const GLYPHS = {
     </svg>
   ),
   Zoom: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
-      <circle cx="12" cy="12" r="8.5" />
-      <path d="M8 9.5h5.5a1.5 1.5 0 0 1 1.5 1.5v3.5H9.5A1.5 1.5 0 0 1 8 13z" />
+    <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4">
+      <rect x="2" y="6.5" width="13.5" height="11" rx="3.5" />
+      <path d="M17 10.2 21.2 7.3c.5-.35 1.2 0 1.2.6v8.2c0 .6-.7.95-1.2.6L17 13.800z" />
     </svg>
   ),
   "Microsoft Teams": (
@@ -51,11 +52,18 @@ const GLYPHS = {
 };
 
 function PlatformLogo({ name, src, tint }) {
-  const [ok, setOk] = useState(true);
-  if (ok) {
+  const list = [].concat(src || []);
+  const [idx, setIdx] = useState(0);
+  if (idx < list.length) {
     return (
-      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-white p-1">
-        <img src={src} alt="" className="h-full w-full object-contain" onError={() => setOk(false)} />
+      <span className="flex h-7 w-7 items-center justify-center overflow-hidden rounded-lg bg-white">
+        <img
+          key={list[idx]}
+          src={list[idx]}
+          alt=""
+          className="h-full w-full object-contain"
+          onError={() => setIdx((i) => i + 1)}
+        />
       </span>
     );
   }

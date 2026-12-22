@@ -42,8 +42,13 @@ from typing import Any
 MAX_IMAGE_BYTES = 3 * 1024 * 1024   # per photo, after base64 decode
 MIN_IMAGE_BYTES = 2 * 1024          # smaller = blank / broken capture
 
-# retries before the candidate may continue with a flagged result
-MAX_ATTEMPTS = 3
+# v121: tries in a row; after that the candidate waits ID_RETRY_COOLDOWN_MIN
+# minutes and may try again (the interview never starts without a passed check)
+MAX_ATTEMPTS = int(os.getenv("ID_MAX_ATTEMPTS", "5"))
+RETRY_COOLDOWN_MIN = float(os.getenv("ID_RETRY_COOLDOWN_MIN", "10"))
+# the AI ID check itself is down (no OpenAI): let the candidate in (flagged
+# "not checked" in the report) instead of blocking every candidate
+ALLOW_WHEN_CHECK_DOWN = os.getenv("ID_ALLOW_WHEN_CHECK_DOWN", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 # a face "match" needs at least this confidence to count as verified
 FACE_MATCH_MIN_CONFIDENCE = 70
@@ -366,7 +371,62 @@ def run_identity_check(
 ) -> dict[str, Any]:
     """Runs the model (if available) and decides the status."""
 
-    return decide(_call_vision_model(id_image, selfie_image), account_name)
+    result = decide(_call_vision_model(id_image, selfie_image), account_name)
+    result["passed"] = passes(result)
+    return result
+
+
+def passes(result: dict | None) -> bool:
+    """v121: may the interview START with this ID check?
+
+    Yes when the card is an ID document, exactly ONE live face is in the live
+    photo, the card face MATCHES the live face, the photo looks live and the
+    name is not a clear mismatch. A name that could not be read does not
+    block (the interviewer sees it in the report)."""
+    if not result:
+        return False
+    if result.get("checked_by") == "none":
+        return ALLOW_WHEN_CHECK_DOWN
+    if result.get("status") == "verified":
+        return True
+    if result.get("status") != "review":
+        return False
+    try:
+        confidence = int(result.get("face_match_confidence") or 0)
+    except (TypeError, ValueError):
+        confidence = 0
+    return bool(
+        result.get("is_id_document")
+        and result.get("selfie_face_count") == 1
+        and str(result.get("face_match") or "").lower() == "match"
+        and confidence >= FACE_MATCH_MIN_CONFIDENCE
+        and result.get("selfie_looks_live") is not False
+        and result.get("name_state") != "no_match"
+    )
+
+
+def row_passed(row) -> bool:
+    if row is None:
+        return False
+    result = row.result or {}
+    if "passed" in result:
+        return bool(result["passed"])
+    return passes({**result, "status": row.status})
+
+
+def retry_after_s(row) -> int:
+    """seconds until a locked candidate (MAX_ATTEMPTS failed tries) may try again; 0 = may try now"""
+    if row is None or row_passed(row) or (row.attempts or 0) < MAX_ATTEMPTS:
+        return 0
+    from datetime import datetime, timezone
+
+    last = row.updated_at or row.created_at
+    if last is None:
+        return 0
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    left = RETRY_COOLDOWN_MIN * 60 - (datetime.now(timezone.utc) - last).total_seconds()
+    return max(0, int(left + 0.999))
 
 
 # ---------------------------------------------------------
@@ -381,16 +441,19 @@ def public_for_candidate(row) -> dict | None:
 
     result = row.result or {}
     status = row.status
+    passed = row_passed(row)
+    wait = retry_after_s(row)
 
     return {
         "status": status,
         "label": STATUS_LABELS.get(status, status),
         "attempts": row.attempts,
         "max_attempts": MAX_ATTEMPTS,
-        "can_retry": status in {"mismatch", "failed", "review"}
-        and row.attempts < MAX_ATTEMPTS,
-        # the interview always goes on; the result is for the interviewer
-        "can_continue": True,
+        # v121: the interview starts ONLY after a passed ID + face check
+        "passed": passed,
+        "can_retry": not passed and wait == 0,
+        "retry_after_s": wait,
+        "can_continue": passed,
         "message": " ".join(result.get("reasons") or [])[:400] or None,
     }
 

@@ -64,8 +64,8 @@ class GoogleAuth(unittest.TestCase):
         self.assertTrue(result["access_token"])
         self.assertEqual(verify.call_args[0][2], "client-1")
 
-    def test_signup_admin_allowed_but_not_other_roles(self):
-        self.assertEqual(_call(_Db(), role="admin")[0]["user"]["role"], "admin")
+    def test_signup_can_never_choose_admin_or_unknown_roles(self):
+        self.assertEqual(_call(_Db(), role="admin")[0]["user"]["role"], "candidate")
         self.assertEqual(_call(_Db(), role="superuser")[0]["user"]["role"], "candidate")
         self.assertEqual(_call(_Db(), role=None)[0]["user"]["role"], "candidate")
 

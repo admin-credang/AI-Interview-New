@@ -31,6 +31,7 @@ from app.models.job import EMPLOYMENT_TYPES, Job
 from app.models.recruit_flow import InterviewSchedule, StageMove
 from app.models.user import User
 from app.services import company_access as access
+from app.services.email_ownership import owns_email
 from app.services import recruit_flow as flow
 from app.services import resume_parsing
 
@@ -211,7 +212,7 @@ def run_import(db: Session = Depends(get_db), user: User = Depends(get_current_u
                                      phone=(str(p["phone"])[:40] if p.get("phone") else None),
                                      skills=p.get("skills") or [], source=j["source"],
                                      experience_years=p.get("experience_years") if isinstance(p.get("experience_years"), (int, float)) else None,
-                                     user_id=person.id if person and person.role == "candidate" else None,
+                                     user_id=person.id if person and person.role == "candidate" and owns_email(db, person) else None,
                                      created_by=user.id)
                     db.add(cand)
                     db.flush()

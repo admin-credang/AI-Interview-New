@@ -33,6 +33,7 @@ from app.models.job import Job
 from app.models.user import User
 from app.schemas.candidate import ActivityOut, CandidateIn, CandidateOut, CandidateUpdate
 from app.services import company_access as access
+from app.services.email_ownership import owns_email
 from app.services import resume_parsing
 from app.services.resume_service import ResumeError, clean_filename, extract_resume_text
 
@@ -113,7 +114,7 @@ def create_candidate(body: CandidateIn, db: Session = Depends(get_db), user: Use
             raise HTTPException(404, "Job not found.")
     data = body.model_dump(exclude={"job_id"})
     person = db.query(User).filter(func.lower(User.email) == body.email).first()
-    c = Candidate(**data, created_by=user.id, user_id=person.id if person and person.role == "candidate" else None)
+    c = Candidate(**data, created_by=user.id, user_id=person.id if person and person.role == "candidate" and owns_email(db, person) else None)
     db.add(c)
     db.flush()
     access.log(db, company_id=company.id, candidate_id=c.id, actor=user, action="created",

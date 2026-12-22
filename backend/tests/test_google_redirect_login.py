@@ -71,20 +71,22 @@ def _state(purpose="google-login", role="interviewer", minutes=5):
 class RedirectLogin(unittest.TestCase):
     def test_login_url_has_profile_scopes_and_role_in_state(self):
         with _patched_settings(), mock.patch.object(gmail_oauth, "settings", google_oauth.settings):
-            url = google_signin.login_url(role="admin")["url"]
+            url = google_signin.login_url(role="interviewer")["url"]
         q = parse_qs(urlparse(url).query)
         self.assertEqual(q["redirect_uri"][0], SETTINGS["google_oauth_redirect_uri"])
         self.assertEqual(q["scope"][0], "openid email profile")
         self.assertNotIn("gmail", q["scope"][0])
         state = jwt.decode(q["state"][0], SECRET_KEY, algorithms=[ALGORITHM])
         self.assertEqual(state["purpose"], "google-login")
-        self.assertEqual(state["role"], "admin")
+        self.assertEqual(state["role"], "interviewer")
 
     def test_login_url_ignores_unknown_role(self):
         with _patched_settings(), mock.patch.object(gmail_oauth, "settings", google_oauth.settings):
             url = google_signin.login_url(role="superuser")["url"]
-        state = jwt.decode(parse_qs(urlparse(url).query)["state"][0], SECRET_KEY, algorithms=[ALGORITHM])
-        self.assertIsNone(state["role"])
+            admin_url = google_signin.login_url(role="admin")["url"]
+        for u in (url, admin_url):
+            state = jwt.decode(parse_qs(urlparse(u).query)["state"][0], SECRET_KEY, algorithms=[ALGORITHM])
+            self.assertIsNone(state["role"])
 
     def test_login_url_not_configured(self):
         with mock.patch.multiple(google_oauth.settings, **{**SETTINGS, "google_oauth_client_secret": None}), \
@@ -98,16 +100,24 @@ class RedirectLogin(unittest.TestCase):
         with _patched_settings(), \
              mock.patch.object(google_signin, "_exchange_code", return_value={"access_token": "at"}), \
              mock.patch.object(google_signin, "_profile", return_value={"sub": "g1", "email": "new@x.com", "name": "New"}):
-            resp = google_signin.callback(code="c", state=_state(role="admin"), error=None, db=db)
+            resp = google_signin.callback(code="c", state=_state(role="interviewer"), error=None, db=db)
         loc = resp.headers["location"]
         self.assertTrue(loc.startswith("http://localhost:5173/login?google_ticket="))
-        self.assertEqual(db.user.role, "admin")
+        self.assertEqual(db.user.role, "interviewer")
         ticket = parse_qs(urlparse(loc).query)["google_ticket"][0]
 
         out = google_signin.google_ticket_login(google_signin.GoogleTicketRequest(ticket=ticket), db=db)
         self.assertEqual(out["user"]["email"], "new@x.com")
-        self.assertEqual(out["user"]["role"], "admin")
+        self.assertEqual(out["user"]["role"], "interviewer")
         self.assertTrue(out["access_token"])
+
+    def test_forged_admin_role_becomes_candidate(self):
+        db = _Db()
+        with _patched_settings(), \
+             mock.patch.object(google_signin, "_exchange_code", return_value={"access_token": "at"}), \
+             mock.patch.object(google_signin, "_profile", return_value={"sub": "g9", "email": "n@x.com", "name": "N"}):
+            google_signin.callback(code="c", state=_state(role="admin"), error=None, db=db)
+        self.assertEqual(db.user.role, "candidate")
 
     def test_existing_user_keeps_role(self):
         user = SimpleNamespace(id=uuid4(), name="Old", email="old@x.com", role="interviewer", google_id=None)

@@ -10,7 +10,6 @@ import BrandMark from "../components/BrandMark";
 // through the invitation link the interviewer sends them.
 const ROLES = [
   { value: "interviewer", label: "Interviewer", hint: "Create interviews & review candidates", icon: "🎯" },
-  { value: "admin", label: "Admin", hint: "Manage every interview on the platform", icon: "🛡️" },
 ];
 
 const STRENGTH_LABELS = ["Too short", "Weak", "Fair", "Good", "Strong"];

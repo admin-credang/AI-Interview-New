@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.models.user import User
+from app.services.signup_roles import GOOGLE_SIGNUP_ROLES
 from app.api.auth.auth import create_access_token
 
 
@@ -19,7 +20,7 @@ router = APIRouter(
 
 # Roles a brand-new Google account may choose on the login / register page.
 # (Candidates are created with the default role and join via their invitation.)
-SIGNUP_ROLES = {"interviewer", "admin"}
+SIGNUP_ROLES = GOOGLE_SIGNUP_ROLES  # never "admin": see app/services/signup_roles.py
 
 
 class GoogleLoginRequest(BaseModel):
@@ -43,7 +44,7 @@ def google_client_id() -> str:
 def login_or_create_google_user(db: Session, google_id: str, email: str, name: str | None, role: str | None) -> User:
     """Find the user for this Google account (by Google ID, then e-mail) or
     create one. Existing accounts keep their role; a new account gets the
-    chosen sign-up role (interviewer / admin) or the default role."""
+    chosen sign-up role (interviewer) or the default role."""
     user = (
         db.query(User)
         .filter(User.google_id == google_id)

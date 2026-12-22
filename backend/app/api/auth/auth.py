@@ -19,6 +19,7 @@ from app.database import get_db
 from app.models.user import User
 from app.schemas.user import UserCreate, UserResponse
 from app.schemas.auth import LoginRequest, LoginResponse
+from app.services.signup_roles import REGISTER_ROLES
 
 
 # =========================================================
@@ -213,13 +214,7 @@ def register(
     # Validate role
     # -----------------------------------------------------
 
-    allowed_roles = {
-        "candidate",
-        "interviewer",
-        "admin"
-    }
-
-    if user_data.role not in allowed_roles:
+    if user_data.role not in REGISTER_ROLES:
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

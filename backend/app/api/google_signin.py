@@ -29,6 +29,7 @@ from app.api.auth.auth import ALGORITHM, SECRET_KEY, create_access_token
 from app.config import settings
 from app.database import get_db
 from app.models.user import User
+from app.services.signup_roles import GOOGLE_SIGNUP_ROLES
 from app.services import gmail_oauth
 from app.services.url_config import (
     FrontendURLConfigurationError,
@@ -40,7 +41,7 @@ router = APIRouter(tags=["Google Sign-in"])
 
 LOGIN_SCOPES = ["openid", "email", "profile"]
 # Roles a brand-new Google account may choose on the Login / Register page.
-SIGNUP_ROLES = {"interviewer", "admin"}
+SIGNUP_ROLES = GOOGLE_SIGNUP_ROLES  # never "admin": see app/services/signup_roles.py
 
 
 # ------------------------------------------------------------------ helpers

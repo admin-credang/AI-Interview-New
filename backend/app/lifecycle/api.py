@@ -21,12 +21,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from fastapi import File, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.auth.auth import get_current_user
 from app.database import engine as db_engine, get_db
 from app.models.user import User
+from app.services.email_ownership import owns_email
 
 from . import engine as lc
 from .models import (
@@ -982,18 +984,25 @@ def send_reminder(body: SendReminderIn, user: User = Depends(recruiter_user), db
 # Candidate portal (candidate logins)
 # --------------------------------------------------------------------------
 
+def candidate_user(user: User = Depends(get_current_user)) -> User:
+    ensure_tables()
+    if (user.role or "").lower() != "candidate":
+        raise HTTPException(403, "The candidate portal is for candidate accounts.")
+    return user
+
+
 def _portal_rows(db: Session, user: User) -> list[LcCandidate]:
-    q = db.query(LcCandidate).filter(LcCandidate.user_id == user.id)
-    rows = q.all()
-    if not rows and user.email:
-        rows = db.query(LcCandidate).filter(LcCandidate.email.ilike(user.email)).all()
+    rows = db.query(LcCandidate).filter(LcCandidate.user_id == user.id).all()
+    if not rows and user.email and owns_email(db, user):
+        rows = (db.query(LcCandidate)
+                .filter(func.lower(LcCandidate.email) == user.email.strip().lower(), LcCandidate.user_id.is_(None)).all())
         for r in rows:
             r.user_id = user.id  # first visit: link the application to this login
     return rows
 
 
 @router.get("/portal/jobs")
-def portal_jobs(db: Session = Depends(get_db)):
+def portal_jobs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Roles a candidate can apply for: every company's prep-kit roles. No recruiter data is exposed."""
     ensure_tables()
     out = []
@@ -1016,6 +1025,8 @@ def upload_resume(file: UploadFile = File(...), user: User = Depends(get_current
     data = file.file.read(RESUME_MAX + 1)
     if not data or len(data) > RESUME_MAX:
         _bad("The resume must be between 1 byte and 5 MB.")
+    if not data.startswith((b"%PDF-", b"PK", b"\xd0\xcf\x11\xe0")):
+        _bad("That file isn't a real PDF or Word document.")
     RESUME_DIR.mkdir(exist_ok=True)
     name = uuid.uuid4().hex + ext
     (RESUME_DIR / name).write_bytes(data)
@@ -1078,18 +1089,19 @@ class ApplyIn(BaseModel):
 
 
 @router.post("/portal/apply")
-def portal_apply(body: ApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def portal_apply(body: ApplyIn, user: User = Depends(candidate_user), db: Session = Depends(get_db)):
     ensure_tables()
     cl = db.get(LcClient, body.clientId)
     if not cl or body.role not in ((cl.prep or {}).get("roles") or {}):
         _bad("That role isn't open.", 404)
-    if not lc._EMAIL.match(body.email):
+    email = (user.email or "").strip().lower()  # always the login's own address, never one typed in the form
+    if not lc._EMAIL.match(email):
         _bad("Enter a valid email address.")
     if db.query(LcCandidate).filter(LcCandidate.client_id == cl.id, LcCandidate.role == body.role,
-                                    LcCandidate.email.ilike(body.email)).first():
+                                    func.lower(LcCandidate.email) == email).first():
         _bad("You have already applied for this role.", 409)
     clients = _clients(db, cl.owner_id)
-    d = {"id": _uid(), "name": body.name.strip(), "role": body.role, "clientId": cl.id, "email": body.email, "phone": body.phone,
+    d = {"id": _uid(), "name": body.name.strip(), "role": body.role, "clientId": cl.id, "email": email, "phone": body.phone,
          "stageId": "applied", "status": "active", "scores": {}, "addedRounds": [], "history": [],
          "profile": {"resumeFile": body.resumeFile}}
     lc.add_event(d, f'Applied via candidate portal{", resume " + body.resumeFile + " uploaded" if body.resumeFile else ""}', "ai", "applied")
@@ -1129,7 +1141,7 @@ def _portal_view(db: Session, row: LcCandidate) -> dict:
 
 
 @router.get("/portal/me")
-def portal_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def portal_me(user: User = Depends(candidate_user), db: Session = Depends(get_db)):
     ensure_tables()
     rows = _portal_rows(db, user)
     db.commit()
@@ -1137,7 +1149,7 @@ def portal_me(user: User = Depends(get_current_user), db: Session = Depends(get_
 
 
 @router.post("/portal/applications/{cid}/offer/sign")
-def portal_sign(cid: str, body: SignIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def portal_sign(cid: str, body: SignIn, user: User = Depends(candidate_user), db: Session = Depends(get_db)):
     ensure_tables()
     row = next((r for r in _portal_rows(db, user) if r.id == cid), None)
     if not row:
@@ -1151,7 +1163,7 @@ class DocIn(BaseModel):
 
 
 @router.post("/portal/applications/{cid}/documents")
-def portal_document(cid: str, body: DocIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def portal_document(cid: str, body: DocIn, user: User = Depends(candidate_user), db: Session = Depends(get_db)):
     """Candidate marks a joining document as submitted; the recruiter verifies it."""
     ensure_tables()
     row = next((r for r in _portal_rows(db, user) if r.id == cid), None)

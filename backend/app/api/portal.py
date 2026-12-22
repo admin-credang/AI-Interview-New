@@ -31,6 +31,7 @@ from app.models.job import Job
 from app.models.recruit_flow import InterviewSchedule, Offer, OnboardingTask, RecruitNotification
 from app.models.user import User
 from app.services import company_access as access
+from app.services import email_ownership as ownership
 from app.services import recruit_extra as extra
 from app.services import recruit_flow as flow
 
@@ -48,8 +49,10 @@ def my_candidates(db: Session, user: User) -> list[Candidate]:
     email = (user.email or "").strip().lower()
     rows = db.query(Candidate).filter(or_(Candidate.user_id == user.id, func.lower(Candidate.email) == email)).all()
     linked = False
+    # a matching address is only proof when this login really owns it
+    owner = ownership.owns_email(db, user) if any(c.user_id is None for c in rows) else False
     for c in rows:
-        if c.user_id is None and (c.email or "").lower() == email:
+        if owner and c.user_id is None and (c.email or "").lower() == email:
             c.user_id, linked = user.id, True
     if linked:
         db.commit()
@@ -149,8 +152,31 @@ def overview(db: Session = Depends(get_db), user: User = Depends(get_current_use
              for n in db.query(RecruitNotification).filter(RecruitNotification.candidate_id.in_(cids))
              .order_by(RecruitNotification.created_at.desc()).limit(100).all()]
     careers = any(extra.settings_for(db, cid).get("careers_page") for (cid,) in db.query(Company.id).filter(Company.archived_at.is_(None)).all())
-    return {"name": cands[0].name if cands else (user.name or ""), "careers": careers, "applications": out_apps, "interviews": interviews,
+    return {"name": cands[0].name if cands else (user.name or ""), "email": user.email,
+            "email_verified": ownership.owns_email(db, user), "careers": careers, "applications": out_apps, "interviews": interviews,
             "offers": offers, "tasks": tasks, "notifications": notes}
+
+
+@router.post("/verify-email/request")
+def request_verification(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    my_candidates(db, user)  # candidate accounts only
+    if ownership.owns_email(db, user):
+        return {"ok": True, "status": "already confirmed"}
+    status = ownership.request_link(db, user)
+    if status != "sent":
+        raise HTTPException(502, "The confirmation e-mail couldn't be sent. Please contact the hiring team.")
+    return {"ok": True, "status": status}
+
+
+class VerifyIn(BaseModel):
+    token: str = Field(..., min_length=20, max_length=2000)
+
+
+@router.post("/verify-email/confirm")
+def confirm_verification(body: VerifyIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    my_candidates(db, user)
+    ownership.confirm(db, user, body.token)
+    return {"ok": True, "linked": len(my_candidates(db, user))}
 
 
 class RespondIn(BaseModel):
@@ -306,6 +332,9 @@ def apply(body: ApplyIn, db: Session = Depends(get_db), user: User = Depends(get
                          phone=(body.phone or "").strip() or None, user_id=user.id, source="Careers page", created_by=None)
         db.add(cand)
         db.flush()
+    elif cand.user_id != user.id:
+        # the recruiter already has a profile for this address: don't let an unproven login change it
+        raise HTTPException(403, "Confirm your e-mail address first, then apply again.")
     elif body.phone and not cand.phone:
         cand.phone = body.phone.strip()
     store_resume(db, cand, body.filename, data, actor=user, actor_kind="candidate")

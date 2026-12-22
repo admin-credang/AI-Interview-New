@@ -5,7 +5,9 @@ from app.services.background_evaluation import obviously_an_answer
 
 def test_time_limits_are_short():
     assert transcription_service.STT_TOTAL_BUDGET_S <= 3.0
-    assert background_evaluation.FAST_GUARD_TIMEOUT_S <= 1.5
+    # 8 s on dev: a 1.5 s guard times out and treats "please repeat" as an answer.
+    # The adaptive fillers cover the wait. Tune with FAST_GUARD_TIMEOUT_SECONDS.
+    assert background_evaluation.FAST_GUARD_TIMEOUT_S <= 8
 
 
 def test_eight_word_answer_skips_the_ai_guard():

@@ -52,7 +52,7 @@ def _env_flag(name: str, default: str = "1") -> bool:
 FAST_NEXT_QUESTION_ENABLED = _env_flag("FAST_NEXT_QUESTION", "1")
 # Keep foreground guard calls bounded; the timeout values can be
 # overridden with the corresponding FAST_*_TIMEOUT_SECONDS settings.
-FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "1.5"))
+FAST_GUARD_TIMEOUT_S = float(os.getenv("FAST_GUARD_TIMEOUT_SECONDS", "8"))
 # one call that classifies the answer AND writes the follow-up question
 FAST_FOLLOW_UP_TIMEOUT_S = float(
     os.getenv("FAST_FOLLOW_UP_TIMEOUT_SECONDS", "12")

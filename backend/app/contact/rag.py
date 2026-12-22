@@ -338,6 +338,9 @@ class Retriever:
 
     # ---------- search
     def search(self, query: str, k: int = TOP_K) -> Retrieval:
+        app_question = is_app_question(query)
+        if _GENERAL_INTERVIEW_PREP.search(query or "") and not _EXPLICIT_APP_CONTEXT.search(query or ""):
+            return Retrieval(query, [], "bm25", False)
         q = tokenize(query, expand=True)
         n = len(self.chunks)
         bm = [self.bm25.score(q, i) for i in range(n)]
@@ -370,7 +373,7 @@ class Retriever:
                     or (best_cos is not None and cos[i] >= best_cos - 0.12)]
         hits = [Hit(self.chunks[i], fused[i], bm[i], cov[i], cos[i] if cos is not None else None)
                 for i in keep][:k]
-        return Retrieval(query, hits, "hybrid" if cos is not None else "bm25", is_app_question(query))
+        return Retrieval(query, hits, "hybrid" if cos is not None else "bm25", app_question)
 
     def search_conversation(self, user_messages: Iterable[str], k: int = TOP_K) -> Retrieval:
         """Search for the latest message. For a follow-up ("and how much does it cost?" after "What is Live
@@ -407,8 +410,25 @@ _FOLLOWUP = re.compile(
     r"\b(it|its|that|this|they|them|those|these|there|same|more|else|another|example)\b", re.I)
 
 
+_GENERAL_INTERVIEW_PREP = re.compile(
+    r"\b(?:technical|job|coding|software|behavioral|behavioural|mock)\s+interview\b|"
+    r"\binterview\s+(?:prep|preparation|tips|advice)\b|"
+    r"\btell me about yourself\b",
+    re.I,
+)
+_EXPLICIT_APP_CONTEXT = re.compile(
+    r"\b(?:ai\s*interview(?:er)?|live\s*(?:interview\s*)?guard|interview id|"
+    r"this (?:app|application|platform|product)|your (?:app|application|platform|product)|"
+    r"our (?:app|application|platform|product)|proctoring|dashboard|hiring platform)\b",
+    re.I,
+)
+
+
 def is_app_question(text: str) -> bool:
-    return bool(_APP_WORDS.search(text or ""))
+    value = text or ""
+    if _GENERAL_INTERVIEW_PREP.search(value) and not _EXPLICIT_APP_CONTEXT.search(value):
+        return False
+    return bool(_APP_WORDS.search(value))
 
 
 TECH_RE = re.compile(

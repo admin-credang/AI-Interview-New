@@ -244,7 +244,8 @@ def _pattern_lines(integrity, s):
     for label, key in (("Phone / notes beside the laptop", "phone_side"), ("Second monitor", "second_monitor"),
                        ("Thinking vs reading", "thinking")):
         if p.get(key):
-            out.append(Paragraph(f"• <b>{label}:</b> {_e(_cap(p[key], L("pattern")))}", s["cell"]))
+            text = _e(_cap(p[key], L("pattern")))  # outside the f-string: nested quotes need Python 3.12+
+            out.append(Paragraph(f"• <b>{label}:</b> {text}", s["cell"]))
     return out + [Spacer(1, 4)]
 
 

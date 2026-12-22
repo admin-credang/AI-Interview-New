@@ -1,7 +1,10 @@
 import axios from "axios";
 import API_BASE_URL from "../apiBaseUrl";
 import { getAccessToken } from "../authStorage";
-import { uiSoundAfterResponse } from "./uiSoundEffects";
+import {
+  isRequestCancellation,
+  SUPPRESS_CANCELLED_REQUEST_LOGS,
+} from "./requestCancellation";
 
 // AXIOS INSTANCE
 const api = axios.create({
@@ -44,7 +47,7 @@ api.interceptors.request.use(
 );
 
 // v96: the backend answers 503 "db_reconnect" when the database dropped its connection;
-// the request never ran, so it is sent once more after a short pause.
+// the request never ran, so it is sent once more after a short pause (same rule as src/api.js).
 function retryAfterDbReconnect(client, error) {
   const cfg = error?.config;
   if (!cfg || cfg.__dbRetried || error?.response?.status !== 503 || error?.response?.data?.code !== "db_reconnect") return null;
@@ -59,18 +62,29 @@ api.interceptors.response.use(
       console.debug("API RESPONSE:", response.status, response.config?.url);
     }
 
-    uiSoundAfterResponse(response); // v92: "success" sound after a save the user clicked
-
     return response;
   },
   (error) => {
+    if (
+      SUPPRESS_CANCELLED_REQUEST_LOGS &&
+      isRequestCancellation(error)
+    ) {
+      return Promise.reject(error);
+    }
+
     const again = retryAfterDbReconnect(api, error);
     if (again) return again;
+
     if (error.response) {
       const { status, data } = error.response;
       console.error("API ERROR:", status, data);
     } else {
-      console.error("API CONNECTION ERROR:", error.message);
+      console.error(
+        "API CONNECTION ERROR:",
+        error.name || "Error",
+        error.code || "no_code",
+        error.message,
+      );
       console.error("API BASE URL:", API_BASE_URL);
       console.error("REQUEST URL:", error.config?.url);
     }

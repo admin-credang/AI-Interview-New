@@ -3,14 +3,13 @@
   /api/schedules             list, create (Google Meet / Zoom / Teams / phone / in person), reschedule,
                              cancel, feedback, send AI interview
   /api/recruit-notifications my notifications, unread count, mark read (also sends due reminders)
-  /api/offers                create -> approve (owner) -> send -> candidate accepts in the portal
+  /api/offers                create -> approve (owner) -> send by e-mail -> the hiring team records the reply
   /api/onboarding            hired candidates' checklists, review uploaded documents
   /api/recruit-reports       funnel, conversion, time to hire, sources, CSV export
 """
 
 from __future__ import annotations
 
-import base64
 import csv
 import io
 import re
@@ -33,6 +32,7 @@ from app.models.recruit_flow import (OFFER_STATUSES, SCHEDULE_KINDS, SCHEDULE_MO
 from app.models.user import User
 from app.services import company_access as access
 from app.services import recruit_flow as flow
+from app.services.uploads import DOC_TYPES, store_file
 
 IST = timezone(timedelta(hours=5, minutes=30))
 schedules_router = APIRouter(prefix="/api/schedules", tags=["Interview scheduling"])
@@ -162,11 +162,11 @@ def _mail_schedule(db, user, r: InterviewSchedule, cand: Candidate, job: Job, ve
             + (f"Location: {r.location}\n" if r.location else "")
             + (f"\n{r.notes}\n" if r.notes else ""))
     subject = f"Interview {verb}: {r.title} - {when}"
-    status = flow.send_mail(user, cand.email, subject, body + f"\nTrack your application: {flow.portal_url()}",
+    status = flow.send_mail(user, cand.email, subject, body + "\nNeed another time? Reply to this e-mail.\n",
                             from_name=flow.company_name(db, r.company_id),
                             attachments=[("interview.ics", _ics(r, cand), "text/calendar")] if r.start_at else None)
     db.add(RecruitNotification(company_id=r.company_id, candidate_id=cand.id, kind="interview", title=subject,
-                               body=body, link=r.meeting_link or "/dashboard/my-applications", email_status=status))
+                               body=body, link=r.meeting_link, email_status=status))
     for e in r.interviewers or []:
         if e != (user.email or "").lower():
             flow.send_mail(user, e, f"[Interviewer] {r.title}: {cand.name} - {when}",
@@ -436,7 +436,7 @@ def default_letter(cand: Candidate, job: Job, company: Company, salary, currency
             + (f", based in {location}" if location else "") + ".\n\n"
             f"Compensation: {pay}\nJoining date: {join}\n\n"
             "This offer is subject to verification of your documents during onboarding. "
-            "Please accept or decline the offer from your candidate portal.\n\n"
+            "Please reply to this e-mail to accept or decline the offer.\n\n"
             f"Warm regards,\n{company.recruiter_name or 'The hiring team'}\n{company.name}")
 
 
@@ -556,21 +556,61 @@ def send_offer(oid: UUID, background_tasks: BackgroundTasks, db: Session = Depen
     if o.status != "approved":
         raise HTTPException(400, "The offer must be approved before it is sent.")
     cand, job = _names(db, a)
+    subject = f"Offer letter: {o.job_title} at {flow.company_name(db, a.company_id)}"
+    body = o.letter + (f"\n\nPlease respond by {_ist(o.expires_at)}." if o.expires_at else "") + \
+        "\n\nTo accept or decline, reply to this e-mail."
+    status = flow.notify(db, company_id=a.company_id, kind="offer", title=subject, body=body, candidate=cand, email=True,
+                         sender=user, email_subject=subject, email_body=body)
+    if status != "sent":  # the e-mail is the only way the candidate gets the offer
+        db.rollback()
+        raise HTTPException(502, f"The offer e-mail was {status}. The offer is still approved, so you can send it again.")
     o.status, o.sent_at = "sent", flow.now()
     stages = flow.stages_for_app(db, a, job)
     offer_stage = next((s for s in stages if s.kind == "offer"), None)
     if offer_stage and a.current_stage != offer_stage.key:
         flow.move(db, user, a, offer_stage.key, note="Offer sent", notify_candidate=False, run_automation=False,
                   background_tasks=background_tasks)
-    subject = f"Offer letter: {o.job_title} at {flow.company_name(db, a.company_id)}"
-    body = o.letter + (f"\n\nPlease respond by {_ist(o.expires_at)}." if o.expires_at else "") + \
-        "\n\nOpen your candidate portal to accept or decline."
-    flow.notify(db, company_id=a.company_id, kind="offer", title=subject, body=body, candidate=cand, email=True,
-                sender=user, email_subject=subject, email_body=body)
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="offer_sent", message=f"Offer sent to {cand.email}")
     db.commit()
     return offer_out(db, o)
+
+
+class OfferReplyIn(BaseModel):
+    decision: str = Field(..., pattern="^(accept|decline)$")
+    note: str | None = Field(None, max_length=1000)
+
+
+@offers_router.post("/{oid}/reply")
+def record_offer_reply(oid: UUID, body: OfferReplyIn, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """The candidate answered by e-mail or phone; the hiring team records it here."""
+    o, a = _offer_for(db, user, oid)
+    if o.status not in ("sent", "expired"):
+        raise HTTPException(400, f"This offer is {o.status}." if o.status in ("accepted", "declined", "withdrawn") else "Send the offer first.")
+    if a.status in ("rejected", "withdrawn", "hired"):
+        raise HTTPException(400, f"This application is {a.status}.")
+    cand, job = _names(db, a)
+    o.status, o.responded_at = "accepted" if body.decision == "accept" else "declined", flow.now()
+    o.response_note = (body.note or "").strip() or None
+    access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user, action=f"offer_{o.status}",
+               message=f"{cand.name} {o.status} the offer for {o.job_title}" + (f' · "{o.response_note}"' if o.response_note else ""))
+    flow.notify(db, company_id=a.company_id, kind="offer", title=f"{cand.name} {o.status} the offer ({o.job_title})",
+                body=o.response_note or "", link="/dashboard/offers",
+                user_ids=[i for i in flow.recruiter_ids(db, a.company_id) if i != user.id])
+    mail = None
+    if o.status == "accepted":
+        target = flow.after_offer_stage(flow.stages_for_app(db, a, job))
+        if target and a.current_stage != target.key:
+            flow.move(db, user, a, target.key, note="Offer accepted", notify_candidate=False, background_tasks=background_tasks)
+        flow.ensure_onboarding(db, a, cand)
+        for t in db.query(OnboardingTask).filter(OnboardingTask.application_id == a.id, OnboardingTask.kind == "acknowledge",
+                                                 OnboardingTask.title == flow.DEFAULT_ONBOARDING[0][0]).all():
+            t.status, t.response, t.submitted_at, t.reviewed_by = "approved", "Offer accepted", flow.now(), user.id
+        db.flush()
+        mail = flow.welcome_mail(db, user, a, cand)
+    db.commit()
+    return {**offer_out(db, o), "email_status": mail}
 
 
 @offers_router.post("/{oid}/withdraw")
@@ -656,9 +696,6 @@ def add_task(app_id: UUID, body: TaskIn, db: Session = Depends(get_db), user: Us
                        kind=body.kind, description=body.description, due_date=flow.aware(body.due_date),
                        required=body.required, position=pos)
     db.add(t)
-    cand, _ = _names(db, a)
-    flow.notify(db, company_id=a.company_id, kind="onboarding", title=f"New onboarding task: {t.title}",
-                body=body.description or "", candidate=cand)
     db.commit()
     return task_out(t)
 
@@ -685,14 +722,39 @@ def review_task(tid: UUID, body: ReviewIn, db: Session = Depends(get_db), user: 
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="onboarding_review", message=f"Onboarding · {t.title}: {body.status}" + (f" · {t.review_note}" if t.review_note else ""))
     if body.status == "rejected":
-        msg = f"Hi {cand.name},\n\nPlease re-submit \"{t.title}\"." + (f"\nReason: {t.review_note}" if t.review_note else "")
+        msg = f"Hi {cand.name},\n\nPlease send \"{t.title}\" again as a reply to this e-mail." + (f"\nReason: {t.review_note}" if t.review_note else "")
         flow.notify(db, company_id=a.company_id, kind="onboarding", title=f"Please re-submit: {t.title}", body=msg,
                     candidate=cand, email=True, sender=user, email_body=msg)
     else:
-        flow.notify(db, company_id=a.company_id, kind="onboarding", title=f"Approved: {t.title}", body="", candidate=cand)
         flow.finish_onboarding(db, user, a)
     db.commit()
     return task_out(t)
+
+
+class CollectIn(BaseModel):
+    response: str | None = Field(None, max_length=5000)
+    filename: str | None = Field(None, max_length=255)
+    content_base64: str | None = None
+
+
+@onboarding_router.post("/tasks/{tid}/collect")
+def collect_task(tid: UUID, body: CollectIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The hiring team adds what the candidate sent by e-mail. Adding it also approves it."""
+    t, a = _task_for(db, user, tid)
+    if t.status == "approved":
+        raise HTTPException(400, "This item is already done.")
+    note = (body.response or "").strip()
+    if t.kind == "upload" and body.content_base64:
+        store_file(t, body.filename, body.content_base64, DOC_TYPES, 5, "PDF, JPG, PNG or Word")
+    elif not note and t.kind != "acknowledge":
+        raise HTTPException(400, "Choose a file, or write why it isn't needed." if t.kind == "upload" else "Fill in the details.")
+    t.response = note or ("Confirmed" if t.kind == "acknowledge" else None)
+    t.status, t.submitted_at, t.review_note, t.reviewed_by = "approved", flow.now(), None, user.id
+    access.log(db, company_id=a.company_id, candidate_id=a.candidate_id, application_id=a.id, actor=user,
+               action="onboarding_collected", message=f"Onboarding · {t.title} received")
+    hired = flow.finish_onboarding(db, user, a)
+    db.commit()
+    return {**task_out(t), "hired": hired}
 
 
 @onboarding_router.get("/tasks/{tid}/file")
@@ -834,4 +896,4 @@ def export_csv(company_id: UUID | None = None, job_id: UUID | None = None, days:
                     headers={"Content-Disposition": 'attachment; filename="recruitment-report.csv"'})
 
 
-_ = (base64, OFFER_STATUSES)
+_ = OFFER_STATUSES

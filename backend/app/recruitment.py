@@ -14,7 +14,7 @@ from fastapi import FastAPI
 # Paths that keep their "/api" (main.py strips it from every other route).
 API_PREFIXES = (
     "/api/companies", "/api/jobs", "/api/candidates", "/api/applications",
-    "/api/pipeline", "/api/ai-inbox", "/api/portal", "/api/schedules",
+    "/api/pipeline", "/api/ai-inbox", "/api/schedules",
     "/api/offers", "/api/onboarding", "/api/reminders", "/api/assignments",
     "/api/round-feedback", "/api/recruit-notifications", "/api/recruit-reports",
     "/api/recruit-settings", "/api/recruit-import",
@@ -47,12 +47,12 @@ def create_tables(engine) -> None:
 
 
 def register_recruitment(app: FastAPI) -> None:
-    from app.api import applications, candidates, companies, jobs, pipeline, portal, recruit_extra, recruit_import
+    from app.api import applications, candidates, companies, jobs, pipeline, recruit_extra, recruit_import
     from app.api import recruit_ops as ops
 
     for router in (
         companies.router, jobs.router, candidates.router, applications.router, pipeline.router, pipeline.ai_router,
-        portal.router, recruit_extra.router, recruit_import.router, ops.schedules_router, ops.notifications_router,
+        recruit_extra.router, recruit_import.router, ops.schedules_router, ops.notifications_router,
         ops.offers_router, ops.onboarding_router, ops.reports_router,
     ):
         app.include_router(router)

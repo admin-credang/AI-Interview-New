@@ -1,4 +1,4 @@
-// v125: recruitment pipeline (Phases 4-10) - backend: app/api/pipeline.py, recruit_ops.py, portal.py
+// v125: recruitment pipeline (Phases 4-10) - backend: app/api/pipeline.py, recruit_ops.py
 import api from "./api";
 
 const d = (p) => p.then((r) => r.data);
@@ -64,6 +64,7 @@ export const offerService = {
   approve: (id) => d(api.post(`/api/offers/${id}/approve`)),
   send: (id) => d(api.post(`/api/offers/${id}/send`)),
   withdraw: (id) => d(api.post(`/api/offers/${id}/withdraw`)),
+  reply: (id, body) => d(api.post(`/api/offers/${id}/reply`, body)),
 };
 
 export const onboardingService = {
@@ -72,6 +73,7 @@ export const onboardingService = {
   start: (appId) => d(api.post(`/api/onboarding/applications/${appId}/start`)),
   addTask: (appId, body) => d(api.post(`/api/onboarding/applications/${appId}/tasks`, body)),
   review: (id, body) => d(api.post(`/api/onboarding/tasks/${id}/review`, body)),
+  collect: (id, body) => d(api.post(`/api/onboarding/tasks/${id}/collect`, body)),
   remove: (id) => d(api.delete(`/api/onboarding/tasks/${id}`)),
   download: async (task) => {
     const r = await api.get(`/api/onboarding/tasks/${task.id}/file`, { responseType: "blob" });
@@ -91,17 +93,6 @@ export const reportService = {
     a.href = url; a.download = "recruitment-report.csv"; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   },
-};
-
-export const portalService = {
-  overview: () => d(api.get("/api/portal/overview")),
-  respond: (offerId, body) => d(api.post(`/api/portal/offers/${offerId}/respond`, body)),
-  submit: (taskId, body) => d(api.post(`/api/portal/tasks/${taskId}/submit`, body)),
-  readAll: () => d(api.post("/api/portal/notifications/read-all")),
-  requestVerification: () => d(api.post("/api/portal/verify-email/request")),
-  confirmVerification: (token) => d(api.post("/api/portal/verify-email/confirm", { token })),
-  // applications that still live in the previous pipeline
-  earlier: () => d(api.get("/lifecycle/portal/me")),
 };
 
 export const fileToBase64 = (file) => new Promise((res, rej) => {
@@ -152,6 +143,7 @@ export const assignmentService = {
   list: (params = {}) => d(api.get("/api/assignments", { params })),
   create: (body) => d(api.post("/api/assignments", body)),
   review: (id, body) => d(api.post(`/api/assignments/${id}/review`, body)),
+  submission: (id, body) => d(api.post(`/api/assignments/${id}/submission`, body)),
   cancel: (id) => d(api.post(`/api/assignments/${id}/cancel`)),
   download: async (t) => {
     const r = await api.get(`/api/assignments/${t.id}/file`, { responseType: "blob" });
@@ -167,9 +159,3 @@ export const feedbackService = {
   share: (id) => d(api.post(`/api/round-feedback/${id}/share`)),
 };
 export const messageService = { send: (candidateId, body) => d(api.post(`/api/candidates/${candidateId}/message`, body)) };
-export const portalExtra = {
-  jobs: () => d(api.get("/api/portal/jobs")),
-  apply: (body) => d(api.post("/api/portal/apply", body)),
-  submitAssignment: (id, body) => d(api.post(`/api/portal/assignments/${id}/submit`, body)),
-  reschedule: (id, message) => d(api.post(`/api/portal/interviews/${id}/reschedule-request`, { message })),
-};

@@ -84,7 +84,6 @@ const CANDIDATE_NAV = [
     section: "Interviews",
     items: [
       { to: "/dashboard", label: "My Interviews", icon: IconDashboard, end: true },
-      { to: "/dashboard/my-applications", label: "My Applications", icon: IconLayers },
     ],
   },
   {
@@ -109,8 +108,6 @@ const PAGE_TITLES = [
   ["/dashboard/reminders", "Reminders"],
   ["/dashboard/recruit-notifications", "Hiring Updates"],
   ["/dashboard/recruit-reports", "Hiring Reports"],
-  ["/dashboard/my-applications", "My Applications"],
-  ["/dashboard/applications", "Earlier Applications"],
   ["/dashboard/hiring", "Previous Pipeline"],
   ["/dashboard/candidates/", "Candidate Profile"],
   ["/dashboard/live-guard", "Live Interview Guard"],
@@ -488,6 +485,9 @@ export default function DashboardLayout() {
                           </button>
                         ))}
                       </div>
+                    )}
+                    {isInterviewer && (
+                      <button data-plain onClick={() => navigate("/dashboard/recruit-notifications")} className="block w-full border-t border-slate-100 px-4 py-2.5 text-center text-xs font-semibold text-brand-700 hover:bg-brand-50/60">All hiring updates</button>
                     )}
                   </div>
                 )}

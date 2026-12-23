@@ -1,4 +1,4 @@
-"""TalentFlow integration: sign-up roles, portal ownership, table setup, old-pipeline import, calendar sync."""
+"""TalentFlow integration: sign-up roles, e-mail ownership, table setup, old-pipeline import, calendar sync."""
 import base64
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -12,8 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.models.interview_configuration  # noqa: F401
 from app import recruitment
-from app.api import portal
-from app.api.auth.auth import create_access_token, register
+from app.api.auth.auth import register
 from app.api.recruit_import import preview, run_import
 from app.lifecycle import api as lc_api
 from app.lifecycle.models import LcCandidate, LcClient, LcOffer, LcOnboarding, LcRound
@@ -54,8 +53,6 @@ def test_nobody_can_register_as_admin(db):
     assert register(UserCreate(name="Riya", email="riya@example.com", password="password1", role="interviewer"), db).role == "interviewer"
 
 
-# ---------------------------------------------------------------- portal ownership
-
 def recruiter_added(db, email):
     hr = person(db, "hr@acme.com", "interviewer")
     co = Company(id=uuid.uuid4(), name="Acme", created_by=hr.id)
@@ -67,41 +64,18 @@ def recruiter_added(db, email):
     return cand
 
 
-def test_password_account_must_confirm_its_address(db):
-    cand = recruiter_added(db, "priya@mail.com")
-    impostor = person(db, "priya@mail.com", password_hash="x")
-    assert portal.my_candidates(db, impostor) == []
-    assert cand.user_id is None
+# ---------------------------------------------------------------- e-mail ownership
 
-    mails = []
-    with mock.patch("app.services.email_service.send_email", lambda to, s, body, **kw: (mails.append((to, body)), (True, "ok"))[1]):
-        assert portal.request_verification(db, impostor)["status"] == "sent"
-        with pytest.raises(HTTPException) as exc:  # no mail flooding
-            portal.request_verification(db, impostor)
-    assert exc.value.status_code == 429
-    assert mails[0][0] == "priya@mail.com"
-    token = mails[0][1].split("?verify=")[1].split()[0]
-
-    other = person(db, "other@mail.com", password_hash="x")
-    for user, bad in ((other, token), (impostor, create_access_token(str(impostor.id)))):
-        with pytest.raises(HTTPException):
-            email_ownership.confirm(db, user, bad)
-    portal.confirm_verification(portal.VerifyIn(token=token), db, impostor)
-    assert [c.id for c in portal.my_candidates(db, impostor)] == [cand.id]
+@pytest.mark.parametrize("proof, owns", [({"password_hash": "x"}, False), ({"google_id": "g1", "password_hash": "x"}, True),
+                                         ({"password_hash": None}, True)])
+def test_typed_address_is_not_proof(db, proof, owns):
+    assert email_ownership.owns_email(db, person(db, "priya@mail.com", **proof)) is owns
 
 
-@pytest.mark.parametrize("proof", [{"google_id": "g1", "password_hash": "x"}, {"password_hash": None}])
-def test_google_and_invited_accounts_are_linked_directly(db, proof):
-    cand = recruiter_added(db, "priya@mail.com")
-    assert [c.id for c in portal.my_candidates(db, person(db, "priya@mail.com", **proof))] == [cand.id]
-
-
-def test_portals_are_for_candidates_only(db):
-    hr = person(db, "x@acme.com", "interviewer")
-    for call in (lambda: portal.my_candidates(db, hr), lambda: lc_api.candidate_user(hr)):
-        with mock.patch.object(lc_api, "ensure_tables"), pytest.raises(HTTPException) as exc:
-            call()
-        assert exc.value.status_code == 403
+def test_old_portal_is_for_candidates_only(db):
+    with mock.patch.object(lc_api, "ensure_tables"), pytest.raises(HTTPException) as exc:
+        lc_api.candidate_user(person(db, "x@acme.com", "interviewer"))
+    assert exc.value.status_code == 403
 
 
 # ---------------------------------------------------------------- tables and paths
@@ -228,17 +202,6 @@ def test_old_pipeline_never_invents_a_meeting_link(db):
         lc_api._real_meeting_link(db, hr, d, {**m, "platform": "teams"})
     assert lc_api._real_meeting_link(db, hr, d, {**m, "link": "https://teams.example/x"}) == "https://teams.example/x"
 
-
-def test_apply_cannot_overwrite_a_profile_owned_by_someone_else(db):
-    cand = recruiter_added(db, "priya@mail.com")
-    job = Job(id=uuid.uuid4(), company_id=cand.company_id, title="Dev", status="open", required_skills=[], created_by=cand.created_by)
-    db.add(job)
-    db.commit()
-    body = portal.ApplyIn(job_id=job.id, filename="cv.pdf", content_base64=base64.b64encode(PDF).decode())
-    with mock.patch.object(portal.extra, "settings_for", return_value={"careers_page": True}), pytest.raises(HTTPException) as exc:
-        portal.apply(body, db, person(db, "priya@mail.com", password_hash="x"))
-    assert exc.value.status_code == 403
-    assert db.get(Candidate, cand.id).resume_filename is None
 
 
 # ---------------------------------------------------------------- resumes straight into the pipeline

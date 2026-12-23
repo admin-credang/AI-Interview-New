@@ -10,7 +10,7 @@
   DELETE  /api/pipeline/applications/{id}/rounds/{k}
   GET/POST /api/assignments, POST /api/assignments/{id}/review | /cancel, GET /api/assignments/{id}/file
   GET/POST /api/round-feedback, POST /api/round-feedback/{id}/share   structured feedback from hints
-  POST    /api/candidates/{id}/message                e-mail + portal message to a candidate
+  POST    /api/candidates/{id}/message                e-mail to a candidate
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from app.models.user import User
 from app.services import company_access as access
 from app.services import recruit_extra as extra
 from app.services import recruit_flow as flow
+from app.services.uploads import WORK_TYPES, store_file
 from app.services import reminders_engine
 
 router = APIRouter(tags=["Recruitment (TalentFlow extras)"])
@@ -253,7 +254,7 @@ def _assignment_for(db, user, tid, need="recruiter") -> tuple[AssignmentTask, Ap
 def review_assignment(tid: UUID, body: ReviewIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     t, a = _assignment_for(db, user, tid)
     if t.status not in ("submitted", "reviewed"):
-        raise HTTPException(400, "The candidate hasn't submitted this assignment yet.")
+        raise HTTPException(400, "Add the candidate's work first.")
     t.score, t.review_note, t.status, t.reviewed_by, t.reviewed_at = body.score, body.note.strip() or None, "reviewed", user.id, flow.now()
     cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first()
     job = db.query(Job).filter(Job.id == a.job_id).first()
@@ -280,6 +281,33 @@ def review_assignment(tid: UUID, body: ReviewIn, db: Session = Depends(get_db), 
         else:
             flow.suggest(db, a, "review", source="assignment", title=f"{cand.name}'s assignment is below the pass mark",
                          reason=why + " A recruiter decides the next step.")
+    db.commit()
+    return assignment_out(db, t)
+
+
+class SubmissionIn(BaseModel):
+    text: str | None = Field(None, max_length=10000)
+    link: str | None = Field(None, max_length=500)
+    filename: str | None = Field(None, max_length=255)
+    content_base64: str | None = None
+
+
+@router.post("/api/assignments/{tid}/submission")
+def add_submission(tid: UUID, body: SubmissionIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The hiring team adds the work the candidate e-mailed."""
+    t, a = _assignment_for(db, user, tid)
+    if t.status not in ("sent", "submitted"):
+        raise HTTPException(400, f"This assignment is {t.status}.")
+    link, text = (body.link or "").strip() or None, (body.text or "").strip() or None
+    if link and not link.startswith("https://"):
+        raise HTTPException(400, "The link must start with https://")
+    if body.content_base64:
+        store_file(t, body.filename, body.content_base64, WORK_TYPES, 10, "PDF, Word, ZIP, image, text or code")
+    if not (link or text or t.file_name):
+        raise HTTPException(400, "Add a file, a link or a short note.")
+    t.submission_text, t.submission_link, t.status, t.submitted_at = text, link, "submitted", flow.now()
+    access.log(db, company_id=a.company_id, candidate_id=a.candidate_id, application_id=a.id, actor=user,
+               action="assignment_submitted", message=f'Work received for "{t.title}"')
     db.commit()
     return assignment_out(db, t)
 
@@ -383,17 +411,13 @@ class MessageIn(BaseModel):
 @router.post("/api/candidates/{candidate_id}/message")
 def message_candidate(candidate_id: UUID, body: MessageIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     c = candidate_for(db, user, candidate_id, "recruiter")
-    flow.notify(db, company_id=c.company_id, kind="message", title=body.subject.strip(), body=body.body.strip(),
+    status = flow.notify(db, company_id=c.company_id, kind="message", title=body.subject.strip(), body=body.body.strip(),
                 candidate=c, email=body.email, sender=user, email_subject=body.subject.strip(), email_body=body.body.strip())
     access.log(db, company_id=c.company_id, candidate_id=c.id, actor=user, action="message_sent",
-               message=f'Message "{body.subject.strip()}"' + (" e-mailed and" if body.email else "") + " shown in the portal",
+               message=f'Message "{body.subject.strip()}" · e-mail {status or "not requested"}',
                details={"body": body.body.strip()[:2000]})
     db.commit()
-    from app.models.recruit_flow import RecruitNotification
-
-    n = (db.query(RecruitNotification).filter(RecruitNotification.candidate_id == c.id)
-         .order_by(RecruitNotification.created_at.desc()).first())
-    return {"ok": True, "email_status": n.email_status if n else None}
+    return {"ok": True, "email_status": status}
 
 
 _ = BackgroundTasks

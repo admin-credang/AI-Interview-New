@@ -156,17 +156,13 @@ def company_name(db: Session, company_id) -> str:
     return db.query(Company.name).filter(Company.id == company_id).scalar() or "the hiring team"
 
 
-def portal_url() -> str:
-    try:
-        from app.config import settings
-        base = (settings.frontend_base_url or "").rstrip("/")
-    except Exception:  # noqa: BLE001
-        base = ""
-    return f"{base}/dashboard/my-applications"
+def owner_email(db: Session, company_id) -> str | None:
+    """Replies to automatic e-mails go to the company owner."""
+    return (db.query(User.email).join(Company, Company.created_by == User.id).filter(Company.id == company_id).scalar())
 
 
 def send_mail(sender: User | None, to: str, subject: str, body: str, from_name: str | None = None,
-              attachments: list | None = None) -> str:
+              attachments: list | None = None, reply_to: str | None = None) -> str:
     to = (to or "").strip()
     if not EMAIL_RE.match(to):
         return "not sent (no e-mail address)"
@@ -177,7 +173,7 @@ def send_mail(sender: User | None, to: str, subject: str, body: str, from_name: 
 
         sent, info = send_email(
             to, subject, body, from_name=from_name or settings.company_name,
-            reply_to=getattr(sender, "email", None),
+            reply_to=getattr(sender, "email", None) or reply_to,
             mailbox=mailbox_service.gmail_account(sender) if sender is not None else None,
             attachments=attachments,
         )
@@ -188,13 +184,15 @@ def send_mail(sender: User | None, to: str, subject: str, body: str, from_name: 
 
 def notify(db: Session, *, company_id, kind: str, title: str, body: str = "", link: str | None = None,
            user_ids=None, candidate: Candidate | None = None, email: bool = False,
-           sender: User | None = None, email_subject: str | None = None, email_body: str | None = None) -> None:
-    """In-app notification for recruiters (user_ids) and / or the candidate (portal + optional e-mail)."""
+           sender: User | None = None, email_subject: str | None = None, email_body: str | None = None) -> str | None:
+    """In-app notification for recruiters (user_ids) and / or an e-mail to the candidate.
+    Candidates never sign in: the e-mail is all they get, and their reply goes to the hiring team.
+    Returns the e-mail status ("sent" or the reason it wasn't)."""
+    status = None
     for uid in set(user_ids or []):
         db.add(RecruitNotification(company_id=company_id, user_id=uid, kind=kind, title=title[:300],
                                    body=body, link=link))
     if candidate is not None:
-        status = None
         if email:
             from app.services.recruit_extra import settings_for
 
@@ -202,10 +200,11 @@ def notify(db: Session, *, company_id, kind: str, title: str, body: str = "", li
                 email, status = False, "not sent (e-mails are off for this company)"
         if email:
             status = send_mail(sender, candidate.email, email_subject or title,
-                               (email_body or body) + f"\n\nTrack your application: {portal_url()}",
-                               from_name=company_name(db, company_id))
+                               email_body or body, from_name=company_name(db, company_id),
+                               reply_to=None if sender else owner_email(db, company_id))
         db.add(RecruitNotification(company_id=company_id, candidate_id=candidate.id, kind=kind, title=title[:300],
-                                   body=email_body or body, link="/dashboard/my-applications", email_status=status))
+                                   body=email_body or body, email_status=status))
+    return status
 
 
 def render(template: str, ctx: dict) -> str:
@@ -214,7 +213,7 @@ def render(template: str, ctx: dict) -> str:
 
 def _ctx(db, a: Application, cand: Candidate, job: Job, stage: PipelineStage | None) -> dict:
     return {"name": cand.name, "job": job.title, "company": company_name(db, a.company_id),
-            "stage": stage.name if stage else a.current_stage, "portal": portal_url()}
+            "stage": stage.name if stage else a.current_stage}
 
 
 # ---------------------------------------------------------------- moves
@@ -265,8 +264,7 @@ def move(db: Session, user: User | None, a: Application, to_key: str, *, note: s
                 "We wish you the very best.\n")
     elif target.kind == "hired":
         subject = f"Welcome to {ctx['company']}!"
-        body = (f"Hi {cand.name},\n\nCongratulations - you've been hired as {job.title}."
-                + ("" if old is not None and old.kind == "onboarding" else " Your onboarding checklist is in the candidate portal.") + "\n")
+        body = f"Hi {cand.name},\n\nCongratulations - you've been hired as {job.title}.\n"
     else:
         subject = render(auto.get("email_subject") or "Your application moved to {stage}", ctx)
         body = render(auto.get("email_body") or "Hi {name},\n\nGood news - your application for {job} at {company} has moved to the {stage} stage.\n", ctx)
@@ -556,7 +554,7 @@ def autopilot_advance(db: Session, a: Application, nxt, note: str) -> bool:
 
 def send_assignment(db: Session, user: User | None, a: Application, stage, cand: Candidate, job: Job,
                     title: str | None = None, brief: str | None = None, due_at: datetime | None = None):
-    """Take-home assignment: brief + deadline by e-mail and in the portal."""
+    """Take-home assignment: brief + deadline by e-mail. The candidate answers by replying."""
     from app.models.recruit_extra import AssignmentTask
 
     auto = (stage.automation or {}) if stage is not None else {}
@@ -571,9 +569,12 @@ def send_assignment(db: Session, user: User | None, a: Application, stage, cand:
     db.add(t)
     db.flush()
     when = due.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p IST")
-    body = f"Hi {cand.name},\n\nYour next step for {job.title} is a take-home assignment: {title}.\n\n{brief}\n\nPlease submit it in your candidate portal by {when}."
-    notify(db, company_id=a.company_id, kind="assignment", title=f"Assignment: {title} (due {when})", body=body,
+    body = f"Hi {cand.name},\n\nYour next step for {job.title} is a take-home assignment: {title}.\n\n{brief}\n\nPlease send your work as a reply to this e-mail (a file or a link) by {when}."
+    status = notify(db, company_id=a.company_id, kind="assignment", title=f"Assignment: {title} (due {when})", body=body,
            candidate=cand, email=True, sender=user, email_subject=f"Your assignment for {job.title} - due {when}", email_body=body)
+    if status != "sent":
+        notify(db, company_id=a.company_id, kind="assignment", title=f"{cand.name} did not get the assignment e-mail",
+               body=status or "", link=f"/dashboard/ats/candidates/{cand.id}", user_ids=recruiter_ids(db, a.company_id))
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                actor_kind="recruiter" if user else "ai", action="assignment_sent", message=f"Assignment \"{title}\" sent · due {when}")
     return t
@@ -608,3 +609,22 @@ def finish_onboarding(db: Session, user: User, a: Application, background_tasks:
         return False
     move(db, user, a, hired.key, note="All onboarding documents approved", background_tasks=background_tasks)
     return True
+
+
+def welcome_mail(db: Session, user: User | None, a: Application, cand: Candidate) -> str | None:
+    """After an accepted offer: welcome, first-day plan and the documents to send back."""
+    from app.services.recruit_extra import settings_for
+
+    cfg = settings_for(db, a.company_id)
+    docs = [t.title for t in db.query(OnboardingTask).filter(OnboardingTask.application_id == a.id, OnboardingTask.kind == "upload",
+                                                             OnboardingTask.status != "approved").order_by(OnboardingTask.position)]
+    plan = [x.strip() for x in str(cfg.get("day1_plan") or "").splitlines() if x.strip()]
+    body = f"Hi {cand.name},\n\nWelcome to {company_name(db, a.company_id)}!"
+    if cfg.get("welcome_kit"):
+        body += f"\n\n{cfg['welcome_kit']}"
+    if docs:
+        body += "\n\nPlease send these documents as a reply to this e-mail:\n" + "\n".join(f"- {d}" for d in docs)
+    if plan:
+        body += "\n\nYour first day:\n" + "\n".join(f"- {x}" for x in plan)
+    return notify(db, company_id=a.company_id, kind="onboarding", title="Welcome aboard! Your next steps", body=body,
+                  candidate=cand, email=True, sender=user)

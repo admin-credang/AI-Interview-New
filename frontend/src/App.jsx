@@ -64,10 +64,8 @@ const RecruitNotifications = lazy(() => import("./pages/recruit/Notifications"))
 const Offers = lazy(() => import("./pages/recruit/Offers"));
 const Onboarding = lazy(() => import("./pages/recruit/Onboarding"));
 const RecruitReports = lazy(() => import("./pages/recruit/RecruitReports"));
-const CandidatePortal = lazy(() => import("./pages/portal/CandidatePortal"));
 // The previous pipeline: only for records that were not imported yet
 const PreviousPipeline = lazy(() => import("./pages/lifecycle/CandidateLifecycleAI"));
-const PreviousApplications = lazy(() => import("./pages/lifecycle/MyApplications"));
 
 const RECRUITMENT_ROUTES = [
   ["companies", CompanyList],
@@ -151,13 +149,6 @@ function RecruiterRoute({ children }) {
   }
 
   return children;
-}
-
-// Candidate portal pages (the hiring team is sent to its own dashboard)
-function CandidateRoute({ children }) {
-  const { user } = useAuth();
-  if (!user) return <LoginFirst />;
-  return user.role === "candidate" ? children : <Navigate to="/dashboard" replace />;
 }
 
 // ============================================================
@@ -272,8 +263,6 @@ function AppRoutes() {
         <Route path="assessments" element={<Assessments />} />
         <Route path="analytics" element={<Analytics />} />
         <Route path="configuration" element={<Configuration />} />
-        <Route path="my-applications" element={<CandidateRoute><CandidatePortal /></CandidateRoute>} />
-        <Route path="applications" element={<CandidateRoute><PreviousApplications /></CandidateRoute>} />
         <Route path="profile" element={<Profile />} />
         <Route path="help" element={<Help />} />
         {/* Removed pages (Candidates, Interview Sessions, Live Monitoring) -> old links open Reports */}

@@ -36,8 +36,8 @@ FIXED_DUE = {"assignment", "interview"}
 
 DEFAULTS = {
     "autopilot": False,          # AI moves candidates through AI-run rounds when they pass
-    "notify_email": True,        # candidate e-mails for this company (in-app always on)
-    "careers_page": False,       # open jobs visible to candidates in the portal "Apply" tab
+    "notify_email": True,        # candidate e-mails for this company
+    "careers_page": False,       # not used: candidates have no sign-in
     "reminders": {
         "enabled": True,
         "types": {
@@ -53,10 +53,8 @@ DEFAULTS = {
         },
     },
     "prep": {"about": "", "share_interviewers": False, "interviewers": [], "jobs": {}},
-    "welcome_kit": "Welcome to the team! Your laptop and access will be ready on Day 1. "
-                   "Your buddy will reach out before you join.",
-    "day1_plan": "10:00 Welcome and introductions\n11:00 Laptop and accounts setup\n"
-                 "14:00 Meet your team and buddy\n16:00 Plan for your first week",
+    "welcome_kit": "",           # e-mailed to a real person, so nothing is promised by default
+    "day1_plan": "",
 }
 
 

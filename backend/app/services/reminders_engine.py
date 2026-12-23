@@ -134,10 +134,10 @@ def _text(it) -> tuple[str, str]:
     due, label, role = _ist(it["due_at"]), it["stage"], it["job"]
     return {
         "assessment": (f"Reminder: complete your {label}", f"Hi {f}, your {label} for {role} is still pending. Please complete it by {due}." + (f"\nLink: {it['link']}" if it.get("link") else "")),
-        "assignment": (f"Reminder: {it.get('title', label)} due {due}", f"Hi {f}, your assignment for {role} is due by {due}. Please submit it in your candidate portal before the deadline."),
+        "assignment": (f"Reminder: {it.get('title', label)} due {due}", f"Hi {f}, your assignment for {role} is due by {due}. Please send your work as a reply to this e-mail before the deadline."),
         "interview": (f"Reminder: {it.get('title', label)} on {due}", f"Hi {f}, your {it.get('title', label)} for {role} is on {due}." + (f"\nJoin here: {it['link']}" if it.get("link") else "")),
-        "documents": ("Reminder: joining documents pending", f"Hi {f}, please complete your onboarding checklist (ID proof, address proof, education certificates and previous employment letters) in your candidate portal by {due}."),
-        "offer": ("Reminder: your offer is waiting", f"Hi {f}, your offer for {role} is waiting for your response. Please review and e-sign it in your candidate portal by {due}."),
+        "documents": ("Reminder: joining documents pending", f"Hi {f}, please send your joining documents (ID proof, address proof, education certificates and previous employment letters) as a reply to this e-mail by {due}."),
+        "offer": ("Reminder: your offer is waiting", f"Hi {f}, your offer for {role} is waiting for your response. Please reply to accept or decline it by {due}."),
         "review": (f"Review pending: {it['candidate']}", f"{it['candidate']} applied for {role} and is waiting for an application review. Please review by {due}."),
         "schedule": (f"Schedule {label}: {it['candidate']}", f"{it['candidate']} ({role}) is in {label}, but no interview is scheduled yet. Please schedule it by {due}."),
         "feedback": (f"Feedback pending: {it.get('title', label)} with {it['candidate']}", f"The {it.get('title', label)} with {it['candidate']} ({role}) has ended. Please record interviewer feedback by {due}."),

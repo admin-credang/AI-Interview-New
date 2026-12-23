@@ -15,7 +15,7 @@ class RealAppRouting(unittest.TestCase):
         c = TestClient(app)
         for path in ("/api/companies", "/api/jobs", "/api/candidates", "/api/applications", "/api/ai-inbox",
                      "/api/schedules", "/api/recruit-notifications/unread-count", "/api/offers", "/api/onboarding",
-                     "/api/recruit-reports", "/api/portal/overview", "/api/pipeline/stages?company_id=00000000-0000-0000-0000-000000000000"):
+                     "/api/recruit-reports", "/api/pipeline/stages?company_id=00000000-0000-0000-0000-000000000000"):
             r = c.get(path)
             self.assertIn(r.status_code, (401, 403), f"{path} -> {r.status_code} (must reach the router, not 404)")
 

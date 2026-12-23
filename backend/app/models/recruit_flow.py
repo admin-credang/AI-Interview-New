@@ -6,7 +6,7 @@
   interview_schedules    AI interview invitations + scheduled live rounds + feedback
   recruit_notifications  in-app notifications (recruiters and candidates) + e-mail status
   offers                 offer letters with approval -> send -> candidate accept / decline
-  onboarding_tasks       joining checklist the candidate completes in the portal
+  onboarding_tasks       joining checklist the hiring team completes
 """
 
 import uuid
@@ -133,7 +133,7 @@ class RecruitNotification(Base):
     id: Mapped[uuid.UUID] = _uuid_pk()
     company_id: Mapped[uuid.UUID | None] = _fk("companies", nullable=True)
     user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)  # recruiter
-    candidate_id: Mapped[uuid.UUID | None] = _fk("candidates", nullable=True)  # candidate portal
+    candidate_id: Mapped[uuid.UUID | None] = _fk("candidates", nullable=True)  # e-mail sent to a candidate
     kind: Mapped[str] = mapped_column(String(40), nullable=False, default="info")
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False, default="")

@@ -80,7 +80,7 @@ export default function CompanyDetails() {
       <ErrorBox>{error}</ErrorBox>
 
       {tab === "rounds" && <RoundsEditor embeddedCompany={company.id} jobs={jobs} readOnly={!canEdit} />}
-      {tab === "settings" && <RecruitSettingsPanel companyId={company.id} jobs={jobs} />}
+      {tab === "settings" && <RecruitSettingsPanel companyId={company.id} />}
 
       {tab === "overview" && (
         <div className="grid gap-6 lg:grid-cols-3">

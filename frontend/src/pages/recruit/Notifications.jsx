@@ -28,7 +28,7 @@ export default function Notifications() {
   return (
     <div className="space-y-5">
       <PageHeader eyebrow="Recruitment" title="Notifications" icon={IconBell}
-        description="Everything that happened in your pipeline. Candidates get their own updates by e-mail and in their portal."
+        description="Everything that happened in your pipeline. Candidates get their own updates by e-mail."
         actions={<button data-plain type="button" className="ui-btn-ghost" onClick={readAll}>Mark all as read</button>} />
       <SegTabs tabs={[{ id: "all", label: "All" }, { id: "unread", label: "Unread" }]} value={only} onChange={setOnly} />
       <ErrorBox>{err}</ErrorBox>

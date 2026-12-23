@@ -2,7 +2,7 @@
 
 apply -> AI screening suggestion -> approve -> AI interview (existing engine, mocked invite)
 -> result sync -> technical interview scheduled + feedback -> offer (approval) -> sent
--> candidate portal accepts -> Hired + onboarding -> documents reviewed -> reports.
+-> reply recorded -> onboarding -> documents added -> Hired -> reports.
 """
 import base64
 import uuid
@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api import applications, candidates, companies, jobs, pipeline, portal, recruit_import, recruit_ops
+from app.api import applications, candidates, companies, jobs, pipeline, recruit_import, recruit_ops
 from app.api.auth.auth import get_current_user
 from app.database import get_db
 from app.models.base import Base
@@ -47,7 +47,7 @@ class Pipeline(unittest.TestCase):
         app = FastAPI()
         for r in (companies.router, jobs.router, candidates.router, applications.router, pipeline.router,
                   pipeline.ai_router, recruit_ops.schedules_router, recruit_ops.notifications_router,
-                  recruit_ops.offers_router, recruit_ops.onboarding_router, recruit_ops.reports_router, portal.router,
+                  recruit_ops.offers_router, recruit_ops.onboarding_router, recruit_ops.reports_router,
                   recruit_import.router):
             app.include_router(r)
 
@@ -167,45 +167,47 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(c.post(f"/api/offers/{o['id']}/send").status_code, 400)
         self.as_(self.hr)
         self.ok(c.post(f"/api/offers/{o['id']}/approve"))
+        # the e-mail is the only way the candidate gets the offer: a failed e-mail must not look sent
+        with mock.patch("app.services.email_service.send_email", lambda *a, **k: (False, "mailbox full")):
+            r = c.post(f"/api/offers/{o['id']}/send")
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("mailbox full", r.json()["detail"])
+        self.assertEqual(self.ok(c.get("/api/offers"))[0]["status"], "approved")
+        self.assertEqual(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "accept"}).status_code, 400)  # not sent yet
         self.assertEqual(self.ok(c.post(f"/api/offers/{o['id']}/send"))["status"], "sent")
 
-        # Phase 9: candidate portal - own data only, accept the offer
+        # Phase 9: the candidate replies by e-mail, the hiring team records it
         self.as_(self.cu)
-        ov = self.ok(c.get("/api/portal/overview"))
-        self.assertEqual(ov["applications"][0]["stage"], "Offer")
-        self.assertNotIn("match_score", ov["applications"][0])
-        self.assertEqual(ov["offers"][0]["status"], "sent")
-        self.assertEqual(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept", "signature": "Someone"}).status_code, 400)
-        self.ok(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept", "signature": "arun"}))
-        ov = self.ok(c.get("/api/portal/overview"))
-        self.assertEqual(ov["applications"][0]["stage"], "Onboarding")  # hired only after the documents
-        tasks = ov["tasks"]
-        self.assertEqual(len(tasks), 7)
-        up = next(t for t in tasks if t["kind"] == "upload")
-        form = next(t for t in tasks if t["kind"] == "form")
-        self.assertEqual(c.post(f"/api/portal/tasks/{up['id']}/submit", json={"filename": "x.exe", "content_base64": "QQ=="}).status_code, 400)
-        self.ok(c.post(f"/api/portal/tasks/{up['id']}/submit",
-                       json={"filename": "id.pdf", "content_base64": base64.b64encode(b"%PDF-1.4 test").decode()}))
-        self.ok(c.post(f"/api/portal/tasks/{form['id']}/submit", json={"response": "HDFC 1234 IFSC HDFC0001"}))
-
-        # recruiter reviews documents
+        self.assertEqual(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "accept"}).status_code, 403)
+        self.as_(self.outsider)
+        self.assertEqual(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "accept"}).status_code, 404)
         self.as_(self.hr)
-        self.assertEqual(c.get(f"/api/onboarding/tasks/{up['id']}/file").content, b"%PDF-1.4 test")
-        self.ok(c.post(f"/api/onboarding/tasks/{up['id']}/review", json={"status": "approved"}))
-        self.ok(c.post(f"/api/onboarding/tasks/{form['id']}/review", json={"status": "rejected", "note": "IFSC missing"}))
-        row = self.ok(c.get("/api/onboarding"))[0]
-        self.assertEqual((row["approved"], row["total"]), (2, 7))  # ID proof + offer acknowledged on accept
-        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["status"], "active")
+        self.mails.clear()
+        r = self.ok(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "accept", "note": "Joins 1 Feb"}))
+        self.assertEqual((r["status"], r["response_note"], r["email_status"]), ("accepted", "Joins 1 Feb", "sent"))
+        self.assertEqual(len(self.mails), 1)  # one welcome e-mail with the document list
+        self.assertEqual(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "decline"}).status_code, 400)
+        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["current_stage"], "onboarding")  # hired only after the documents
+        tasks = self.ok(c.get(f"/api/onboarding/applications/{app_id}/tasks"))
+        self.assertEqual((len(tasks), sum(t["status"] == "approved" for t in tasks)), (7, 1))
+        pdf = {"filename": "id.pdf", "content_base64": base64.b64encode(b"%PDF-1.4 test").decode()}
+        ups = [t for t in tasks if t["kind"] == "upload"]
+        url = "/api/onboarding/tasks/{}/collect".format
+        self.assertEqual(c.post(url(ups[0]["id"]), json={"filename": "x.exe", "content_base64": "QQ=="}).status_code, 400)
+        self.assertEqual(c.post(url(ups[0]["id"]), json={}).status_code, 400)
+        self.as_(self.outsider)
+        self.assertEqual(c.post(url(ups[0]["id"]), json=pdf).status_code, 404)
         self.as_(self.cu)
-        for t in self.ok(c.get("/api/portal/overview"))["tasks"]:
-            if t["status"] != "approved":
-                body = {"response": "ok"} if t["kind"] != "upload" else {"filename": "d.pdf", "content_base64": base64.b64encode(b"%PDF-1.4").decode()}
-                self.ok(c.post(f"/api/portal/tasks/{t['id']}/submit", json=body))
+        self.assertEqual(c.post(url(ups[0]["id"]), json=pdf).status_code, 403)
         self.as_(self.hr)
-        for t in self.ok(c.get(f"/api/onboarding/applications/{app_id}/tasks")):
-            if t["status"] == "submitted":
-                self.ok(c.post(f"/api/onboarding/tasks/{t['id']}/review", json={"status": "approved"}))
-        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["status"], "hired")  # last approval hires
+        self.ok(c.post(url(ups[0]["id"]), json=pdf))
+        self.assertEqual(c.get(f"/api/onboarding/tasks/{ups[0]['id']}/file").content, b"%PDF-1.4 test")
+        self.assertEqual(c.post(url(ups[0]["id"]), json=pdf).status_code, 400)  # already done
+        rest = [t for t in tasks if t["status"] != "approved" and t["id"] != ups[0]["id"]]
+        for i, t in enumerate(rest):
+            r = self.ok(c.post(url(t["id"]), json={"response": "Fresher, not needed"} if t["kind"] == "upload" else {"response": "HDFC 1234"}))
+            self.assertEqual(r["hired"], i == len(rest) - 1)
+        self.assertEqual(self.ok(c.get(f"/api/applications/{app_id}"))["status"], "hired")  # the last item hires
 
         # history + reports + notifications
         h = self.ok(c.get(f"/api/pipeline/applications/{app_id}/history"))

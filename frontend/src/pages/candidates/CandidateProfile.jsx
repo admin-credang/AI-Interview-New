@@ -75,7 +75,7 @@ export default function CandidateProfile() {
         description={[c.current_title, c.location, c.experience_years != null ? `${c.experience_years} yrs experience` : null].filter(Boolean).join(" · ") || c.email}
         actions={<>{canEdit && <button type="button" className="ui-btn" onClick={() => setMsgOpen(true)}>Message</button>}<Link to="/dashboard/ats/candidates" className="ui-btn-ghost">All candidates</Link></>} />
       {sent && <div className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700" role="status">{sent}</div>}
-      {msgOpen && <MessageDialog candidate={c} onClose={() => setMsgOpen(false)} onDone={(r) => { setMsgOpen(false); setSent(`Message sent · e-mail: ${r.email_status || "not sent"} · shown in the candidate portal.`); setTick((t) => t + 1); }} />}
+      {msgOpen && <MessageDialog candidate={c} onClose={() => setMsgOpen(false)} onDone={(r) => { setMsgOpen(false); if (r.email_status === "sent") { setSent("Message e-mailed."); setError(""); } else { setSent(""); setError(`The message was ${r.email_status || "not sent"}.`); }; setTick((t) => t + 1); }} />}
       <LineTabs tabs={[{ id: "overview", label: "Overview", icon: IconUsers }, { id: "resume", label: "Resume", icon: IconFileText }, { id: "activity", label: "Activity", icon: IconActivity }]} value={tab} onChange={setTab} />
       {tab !== "resume" && <ErrorBox>{error}</ErrorBox>}
 

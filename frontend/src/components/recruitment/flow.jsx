@@ -8,7 +8,7 @@ import { ErrorBox, fmtDateTime, inputCls, money } from "./common";
 import { errorText } from "../../services/companyService";
 import {
   OFFER_LABEL, RECOMMENDATIONS, SCHEDULE_KINDS, SCHEDULE_MODES, aiInboxService, assignmentService, feedbackService, isoToLocal,
-  localToIso, messageService, offerService, onboardingService, pipelineService, roundService, scheduleService,
+  fileToBase64, localToIso, messageService, offerService, onboardingService, pipelineService, roundService, scheduleService,
 } from "../../services/recruitFlowService";
 
 export function Modal({ title, onClose, children, wide = false }) {
@@ -230,6 +230,61 @@ export function OfferDialog({ app, name, jobTitle, suggestionId, existing, onClo
   );
 }
 
+// Candidates answer by e-mail or phone; the hiring team records it.
+export function OfferReplyDialog({ offer, name, onClose, onDone }) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const send = async (decision) => {
+    setBusy(true); setErr("");
+    try { onDone(await offerService.reply(offer.id, { decision, note: note.trim() || null })); } catch (x) { setErr(errorText(x)); setBusy(false); }
+  };
+  return (
+    <Modal title={`What did ${name} say?`} onClose={onClose}>
+      <div className="space-y-4">
+        <ErrorBox>{err}</ErrorBox>
+        <p className="text-sm text-slate-600">Accepted moves them to Onboarding and e-mails them the welcome note with the list of documents to send.</p>
+        <div><Lbl htmlFor="or-n">Note (optional)</Lbl><textarea id="or-n" rows={3} maxLength={1000} className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Accepted by e-mail on 23 Dec, can join on 2 Jan" /></div>
+        <div className="flex justify-end gap-2">
+          <button data-plain type="button" className="ui-btn-ghost text-rose-600" disabled={busy} onClick={() => send("decline")}>Declined</button>
+          <button type="button" className="ui-btn" disabled={busy} onClick={() => send("accept")}>{busy ? "Saving…" : "Accepted"}</button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// Add a file and / or text the candidate sent. `save` gets { filename, content_base64, text, response, link }.
+export function CollectDialog({ title, hint, textLabel, withFile = true, withLink = false, textRequired = false, maxMb = 5, save, onClose, onDone }) {
+  const [file, setFile] = useState(null);
+  const [text, setText] = useState("");
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const submit = async (e) => {
+    e.preventDefault();
+    if (file && file.size > maxMb * 1024 * 1024) { setErr(`Files can be up to ${maxMb} MB.`); return; }
+    setBusy(true); setErr("");
+    try {
+      const t = text.trim() || null;
+      const body = withLink ? { text: t, link: link.trim() || null } : { response: t };
+      if (file) Object.assign(body, { filename: file.name, content_base64: await fileToBase64(file) });
+      onDone(await save(body));
+    } catch (x) { setErr(errorText(x)); setBusy(false); }
+  };
+  return (
+    <Modal title={title} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-4">
+        <ErrorBox>{err}</ErrorBox>
+        {withFile && <div><Lbl htmlFor="cl-f">File</Lbl><input id="cl-f" type="file" className="text-sm" onChange={(e) => setFile(e.target.files?.[0] || null)} />{hint && <p className="mt-1 text-xs text-slate-500">{hint}</p>}</div>}
+        {withLink && <div><Lbl htmlFor="cl-l">Link</Lbl><input id="cl-l" type="url" className={inputCls} value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://" /></div>}
+        <div><Lbl htmlFor="cl-t">{textLabel}</Lbl><textarea id="cl-t" rows={3} required={textRequired} className={inputCls} value={text} onChange={(e) => setText(e.target.value)} /></div>
+        <Btns onClose={onClose} busy={busy} label="Save" disabled={!file && !text.trim() && !link.trim()} />
+      </form>
+    </Modal>
+  );
+}
+
 export function OfferPill({ status }) {
   const tone = { accepted: "bg-emerald-50 text-emerald-700 ring-emerald-100", sent: "bg-brand-50 text-brand-700 ring-brand-100", approved: "bg-sky-50 text-sky-700 ring-sky-100", pending_approval: "bg-amber-50 text-amber-700 ring-amber-100", declined: "bg-rose-50 text-rose-700 ring-rose-100" }[status] || "bg-slate-100 text-slate-600 ring-slate-200";
   return <span className={`ui-pill ring-1 ${tone}`}>{OFFER_LABEL[status] || status}</span>;
@@ -329,6 +384,7 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
                 <span className="text-xs text-slate-500">due {fmtDateTime(t.due_at)}</span>
                 <span className="ml-auto flex gap-2">
                   {canEdit && ["submitted", "reviewed"].includes(t.status) && <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => setDlg({ t: "review", task: t })}>{t.status === "reviewed" ? "Re-review" : "Review"}</button>}
+                  {canEdit && ["sent", "submitted"].includes(t.status) && <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => setDlg({ t: "work", task: t })}>{t.status === "sent" ? "Add their work" : "Replace work"}</button>}
                   {canEdit && t.status === "sent" && <button data-plain type="button" className="text-xs font-semibold text-rose-600" onClick={() => window.confirm("Cancel this assignment?") && act(() => assignmentService.cancel(t.id))}>Cancel</button>}
                 </span>
               </li>
@@ -343,7 +399,7 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
             <details key={f.id} className="mb-1.5 rounded-lg bg-slate-50 px-3 py-2">
               <summary className="cursor-pointer text-sm"><b className="text-navy-900">{f.round_name}</b> <span className="text-xs text-slate-500">· {f.hints.length} hint(s) · {f.shared_at ? `shared ${fmtDateTime(f.shared_at)}` : "not shared"}</span></summary>
               <div className="mt-2"><FeedbackSections fb={f.feedback} /></div>
-              {canEdit && !f.shared_at && <button type="button" className="ui-btn mt-3" onClick={() => window.confirm(`E-mail this feedback to ${name} and show it in their portal?`) && act(() => feedbackService.share(f.id))}>Share with candidate</button>}
+              {canEdit && !f.shared_at && <button type="button" className="ui-btn mt-3" onClick={() => window.confirm(`E-mail this feedback to ${name}?`) && act(() => feedbackService.share(f.id))}>Share with candidate</button>}
             </details>
           ))}
         </div>
@@ -359,6 +415,7 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
                 {canEdit && ["pending_approval", "approved"].includes(o.status) && <button data-plain type="button" className="text-xs font-semibold text-slate-600" onClick={() => setDlg({ t: "offer", o })}>Edit</button>}
                 {isOwner && o.status === "pending_approval" && <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => act(() => offerService.approve(o.id))}>Approve</button>}
                 {canEdit && o.status === "approved" && <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => window.confirm(`Send the offer to ${name}?`) && act(() => offerService.send(o.id))}>Send</button>}
+                {canEdit && ["sent", "expired"].includes(o.status) && <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => setDlg({ t: "reply", o })}>Record reply</button>}
                 {canEdit && ["pending_approval", "approved", "sent"].includes(o.status) && <button data-plain type="button" className="text-xs font-semibold text-rose-600" onClick={() => window.confirm("Withdraw this offer?") && act(() => offerService.withdraw(o.id))}>Withdraw</button>}
               </span>
             </div>
@@ -383,6 +440,8 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
       {dlg?.t === "feedback" && <FeedbackDialog schedule={dlg.s} onClose={() => setDlg(null)} onDone={done} />}
       {dlg?.t === "ai" && <AIInterviewDialog app={app.id} name={name} defaultInterview={stages.find((s) => s.kind === "ai_interview")?.automation?.interview_id} onClose={() => setDlg(null)} onDone={done} />}
       {dlg?.t === "assign" && <AssignmentDialog app={app} name={name} onClose={() => setDlg(null)} onDone={done} />}
+      {dlg?.t === "reply" && <OfferReplyDialog offer={dlg.o} name={name} onClose={() => setDlg(null)} onDone={done} />}
+      {dlg?.t === "work" && <CollectDialog title={`Add the work: ${dlg.task.title}`} hint="PDF, Word, ZIP, image, text or code file, up to 10 MB, or a link." maxMb={10} withLink textLabel="Note (optional)" save={(b) => assignmentService.submission(dlg.task.id, b)} onClose={() => setDlg(null)} onDone={done} />}
       {dlg?.t === "review" && <ReviewAssignmentDialog task={dlg.task} onClose={() => setDlg(null)} onDone={done} />}
       {dlg?.t === "round" && <AddRoundDialog app={app} name={name} onClose={() => setDlg(null)} onDone={done} />}
       {dlg?.t === "hints" && <HintsDialog app={app} onClose={() => setDlg(null)} onDone={done} />}
@@ -439,7 +498,7 @@ export function AssignmentDialog({ app, name, onClose, onDone, suggestionId }) {
         <div><Lbl htmlFor="as-t">Title (optional)</Lbl><input id="as-t" className={inputCls} value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder={`Take-home - ${app.job_title || ""}`} /></div>
         <div><Lbl htmlFor="as-b">Brief (empty = the stage's brief)</Lbl><textarea id="as-b" rows={5} className={inputCls} value={f.brief} onChange={(e) => setF({ ...f, brief: e.target.value })} placeholder="What to build, how to submit, what you'll look at" /></div>
         <div><Lbl htmlFor="as-d">Due date</Lbl><input id="as-d" type="date" required className={inputCls} value={f.due} onChange={(e) => setF({ ...f, due: e.target.value })} /></div>
-        <p className="text-xs text-slate-500">The candidate gets the brief by e-mail and submits a file or link in their portal.</p>
+        <p className="text-xs text-slate-500">The candidate gets the brief by e-mail and replies with a file or a link. Add it here when it arrives.</p>
         <Btns onClose={onClose} busy={busy} label="Send" />
       </form>
     </Modal>
@@ -516,8 +575,8 @@ export function FeedbackSections({ fb }) {
 }
 
 export function MessageDialog({ candidate, onClose, onDone }) {
-  const T = [["Custom", "", ""], ["Interview reminder", "Reminder about your interview", `Hi ${candidate.name.split(" ")[0]},\n\nA quick reminder about your upcoming interview. Please check your portal for the time and link.\n`],
-    ["Documents", "Documents needed", `Hi ${candidate.name.split(" ")[0]},\n\nPlease upload the pending documents in your candidate portal.\n`],
+  const T = [["Custom", "", ""], ["Interview reminder", "Reminder about your interview", `Hi ${candidate.name.split(" ")[0]},\n\nA quick reminder about your upcoming interview. The time and link are in the invitation we e-mailed you.\n`],
+    ["Documents", "Documents needed", `Hi ${candidate.name.split(" ")[0]},\n\nPlease send the pending documents as a reply to this e-mail.\n`],
     ["Status update", "Update on your application", `Hi ${candidate.name.split(" ")[0]},\n\nThanks for your patience. Your application is moving ahead and we'll share the next step soon.\n`]];
   const [f, setF] = useState({ subject: "", body: "", email: true });
   const [busy, setBusy] = useState(false);
@@ -533,7 +592,6 @@ export function MessageDialog({ candidate, onClose, onDone }) {
         <div className="flex flex-wrap gap-1.5">{T.map(([l, s, b]) => <button data-plain key={l} type="button" className="rounded-full border border-brand-200 px-2.5 py-1 text-xs text-brand-700 hover:bg-brand-50" onClick={() => setF({ ...f, subject: s, body: b })}>{l}</button>)}</div>
         <div><Lbl htmlFor="mg-s">Subject</Lbl><input id="mg-s" required maxLength={200} className={inputCls} value={f.subject} onChange={(e) => setF({ ...f, subject: e.target.value })} /></div>
         <div><Lbl htmlFor="mg-b">Message</Lbl><textarea id="mg-b" required rows={6} className={inputCls} value={f.body} onChange={(e) => setF({ ...f, body: e.target.value })} /></div>
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={f.email} onChange={(e) => setF({ ...f, email: e.target.checked })} /> Also e-mail it (always shown in the candidate portal)</label>
         <Btns onClose={onClose} busy={busy} label="Send" />
       </form>
     </Modal>

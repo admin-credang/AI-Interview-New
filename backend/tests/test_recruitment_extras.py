@@ -1,7 +1,7 @@
 """v127: TalentFlow walkthrough features added to the pipeline.
 
 Autopilot, take-home assignment, per-candidate round, structured feedback from hints,
-reminders, company settings (e-mail off, careers page), portal apply / prep kit / e-sign,
+reminders, company settings (e-mail off), offer replies,
 messages. Runs through the REAL app (main.py, incl. the /api prefix middleware).
 """
 import base64
@@ -75,7 +75,7 @@ class Extras(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch("app.services.email_service.send_email",
-                       lambda to, subject, body, **kw: (self.mails.append((to, subject)), (True, "ok"))[1])
+                       lambda to, subject, body, **kw: (self.mails.append((to, subject, body)), (True, "ok"))[1])
         p.start()
         self.addCleanup(p.stop)
 
@@ -151,16 +151,14 @@ class Extras(unittest.TestCase):
         self.assertEqual((t["status"], t["brief"]), ("sent", "Build a small FastAPI service with tests."))
         self.assertTrue(any("assignment" in m[1].lower() for m in self.mails))
         self.assertEqual(c.post(f"/api/assignments/{t['id']}/review", json={"score": 80}).status_code, 400)  # not submitted
-        # candidate submits in the portal
+        # the candidate e-mails the work, the hiring team adds it
+        self.assertEqual(c.post(f"/api/assignments/{t['id']}/submission", json={"link": "http://x"}).status_code, 400)
+        self.assertEqual(c.post(f"/api/assignments/{t['id']}/submission", json={}).status_code, 400)
         self.user = self.cu
-        ov = self.ok(c.get("/api/portal/overview"))
-        self.assertEqual(ov["applications"][0]["assignments"][0]["title"], t["title"])
-        self.assertEqual(ov["applications"][0]["prep"][0]["round"], "Take-home task")
-        self.assertIn("Read the assignment brief fully", [x["label"] for x in ov["applications"][0]["prep"][0]["checklist"]])
-        self.assertEqual(c.post(f"/api/portal/assignments/{t['id']}/submit", json={"link": "http://x"}).status_code, 400)
-        self.ok(c.post(f"/api/portal/assignments/{t['id']}/submit",
-                       json={"link": "https://github.com/arun/task", "filename": "notes.md", "content_base64": base64.b64encode(b"# notes").decode()}))
+        self.assertEqual(c.post(f"/api/assignments/{t['id']}/submission", json={"link": "https://x.com"}).status_code, 403)
         self.user = self.hr
+        self.ok(c.post(f"/api/assignments/{t['id']}/submission",
+                       json={"link": "https://github.com/arun/task", "filename": "notes.md", "content_base64": base64.b64encode(b"# notes").decode()}))
         self.assertEqual(c.get(f"/api/assignments/{t['id']}/file").content, b"# notes")
         self.ok(c.post(f"/api/assignments/{t['id']}/review", json={"score": 82, "note": "Clean code",
                                                                    "hints": ["Strong API design", "Weak testing of edge cases"]}))
@@ -190,12 +188,9 @@ class Extras(unittest.TestCase):
         self.assertEqual(f["round_name"], sch["title"])
         self.assertEqual(f["feedback"]["improvements"][0]["area"], "System design")
         self.ok(c.post(f"/api/round-feedback/{f['id']}/share"))
-        self.user = self.cu
-        ov = self.ok(c.get("/api/portal/overview"))
-        self.assertEqual(ov["applications"][0]["feedback"][0]["round_name"], sch["title"])
-        self.assertNotIn("basis", ov["applications"][0]["feedback"][0]["feedback"])
+        self.assertIn("System design", self.mails[-1][2])
 
-    def test_reminders_settings_portal_apply_esign_message(self):
+    def test_reminders_settings_offer_reply_message(self):
         c = self.c
         co, job = self.base()
         cand, aid = self.add(co, job)
@@ -222,7 +217,7 @@ class Extras(unittest.TestCase):
         self.mails.clear()
         self.ok(c.post("/api/recruit-settings/run-cycle"))
         self.assertTrue(any(m[0] == "arun@example.com" and m[1].startswith("Reminder:") for m in self.mails))
-        # company e-mail switch off -> portal only
+        # company e-mail switch off -> nothing is sent, and it says so
         self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"notify_email": False}))
         self.mails.clear()
         r = self.ok(c.post(f"/api/candidates/{cand['id']}/message", json={"subject": "Hello", "body": "Please call me."}))
@@ -231,48 +226,19 @@ class Extras(unittest.TestCase):
         self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"notify_email": True}))
         r = self.ok(c.post(f"/api/candidates/{cand['id']}/message", json={"subject": "Hello", "body": "Please call me."}))
         self.assertEqual(r["email_status"], "sent")
-        # careers page off -> no jobs; on -> candidate applies with a resume
-        self.user = self.cu2
-        self.assertEqual(self.ok(c.get("/api/portal/jobs")), [])
-        self.user = self.hr
-        self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"careers_page": True, "prep": {
-            "about": "We build hiring tools.", "share_interviewers": True,
-            "interviewers": [{"name": "Anil", "email": "anil@x.com", "designation": "Tech lead"}],
-            "jobs": {job["id"]: {"qualifications": ["3+ years Python"], "info": "Hybrid in Chennai"}}}}))
-        self.user = self.cu2
-        jobs = self.ok(c.get("/api/portal/jobs"))
-        self.assertEqual(jobs[0]["title"], "Backend Engineer")
-        self.assertEqual(c.post("/api/portal/apply", json={"job_id": job["id"], "filename": "a.exe", "content_base64": base64.b64encode(b"MZ12345678").decode()}).status_code, 400)
-        pdf = pdf_bytes("Divya R\ndivya@example.com\nPython developer, 2 years. Skills: Python, FastAPI, SQL")
-        self.ok(c.post("/api/portal/apply", json={"job_id": job["id"], "phone": "9876543210", "filename": "divya.pdf",
-                                                  "content_base64": base64.b64encode(pdf).decode()}), 201)
-        ov = self.ok(c.get("/api/portal/overview"))
-        a = ov["applications"][0]
-        self.assertEqual(a["job_title"], "Backend Engineer")
-        kit = a["prep"][0]
-        self.assertEqual(kit["company"]["about"], "We build hiring tools.")
-        self.assertEqual(kit["company"]["qualifications"], ["3+ years Python"])
-        self.assertEqual(kit["company"]["responsibilities"], ["Build APIs", "Own the database"])
-        self.assertEqual(c.post("/api/portal/apply", json={"job_id": job["id"], "filename": "divya.pdf",
-                                                           "content_base64": base64.b64encode(pdf).decode()}).status_code, 409)
-        # recruiter sees the new applicant, resume parsed
-        self.user = self.hr
-        apps = self.ok(c.get("/api/applications", params={"job_id": job["id"]}))
-        divya = next(x for x in apps if x["candidate_email"] == "divya@example.com")
-        self.assertIsNotNone(divya["match_score"])
-        # e-sign: accepting needs the exact full name
+        # declined offer: recorded, stays for the hiring team to close
         self.ok(c.post(f"/api/pipeline/applications/{aid}/move", json={"to_stage": "offer"}))
         o = self.ok(c.post("/api/offers", json={"application_id": aid, "salary": 900000}), 201)
         self.ok(c.post(f"/api/offers/{o['id']}/approve"))
+        self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"notify_email": False}))
+        self.assertEqual(c.post(f"/api/offers/{o['id']}/send").status_code, 502)
+        self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"notify_email": True}))
         self.ok(c.post(f"/api/offers/{o['id']}/send"))
-        self.user = self.cu
-        self.assertEqual(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept"}).status_code, 400)
-        self.ok(c.post(f"/api/portal/offers/{o['id']}/respond", json={"decision": "accept", "signature": "  arun   kumar "}))
-        ov = self.ok(c.get("/api/portal/overview"))
-        self.assertIn("Day 1", ov["applications"][0]["welcome"]["welcome_kit"])
-        self.assertEqual(ov["offers"][0]["status"], "accepted")
-        self.user = self.hr
-        self.assertIn("E-signed by arun kumar", self.ok(c.get("/api/offers"))[0]["response_note"])
+        r = self.ok(c.post(f"/api/offers/{o['id']}/reply", json={"decision": "decline", "note": "Took another job"}))
+        self.assertEqual((r["status"], r["email_status"]), ("declined", None))
+        self.assertEqual(self.ok(c.get(f"/api/applications/{aid}"))["current_stage"], "offer")
+        self.assertFalse([m for m in self.mails if "portal" in str(m).lower() or "my-applications" in str(m)])
+        self.assertEqual(c.get("/api/portal/overview").status_code, 404)
         # candidates can't touch recruiter settings
         self.user = self.cu
         self.assertEqual(c.get(f"/api/recruit-settings/{co['id']}").status_code, 403)

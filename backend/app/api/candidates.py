@@ -184,7 +184,7 @@ class ResumeBody(BaseModel):
 
 def store_resume(db: Session, c: Candidate, filename: str, data: bytes, overwrite: bool = False, actor=None,
                  actor_kind: str = "recruiter") -> None:
-    """v127: shared by the recruiter upload and the candidate portal "Apply" form."""
+    """v127: used by every resume upload."""
     try:
         text = extract_resume_text(data)
     except ResumeError as exc:

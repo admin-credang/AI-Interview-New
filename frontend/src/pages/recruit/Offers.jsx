@@ -1,10 +1,10 @@
-// v125 Phase 8: offers - prepare -> owner approves -> send -> candidate accepts / declines in the portal
+// v125 Phase 8: offers - prepare -> owner approves -> send -> candidate replies by e-mail -> the hiring team records it
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { EmptyState, PageHeader, SegTabs } from "../../components/ui";
 import { IconAward } from "../../components/dashboard/icons";
 import { ErrorBox, Loading, fmtDate, fmtDateTime, money } from "../../components/recruitment/common";
-import { Modal, OfferDialog, OfferPill } from "../../components/recruitment/flow";
+import { Modal, OfferDialog, OfferPill, OfferReplyDialog } from "../../components/recruitment/flow";
 import companyService, { errorText } from "../../services/companyService";
 import { offerService } from "../../services/recruitFlowService";
 
@@ -15,12 +15,13 @@ export default function Offers() {
   const [err, setErr] = useState("");
   const [dlg, setDlg] = useState(null);
   const load = useCallback(() => {
-    offerService.list().then((r) => { setRows(r); setErr(""); }).catch((x) => setErr(errorText(x)));
+    offerService.list().then(setRows).catch((x) => setErr(errorText(x)));
     companyService.list().then((cs) => setRoles(Object.fromEntries(cs.map((c) => [c.id, c.my_role])))).catch(() => {});
   }, []);
   useEffect(() => { load(); }, [load]);
   const act = async (fn, q) => {
     if (q && !window.confirm(q)) return;
+    setErr("");
     try { await fn(); load(); } catch (x) { setErr(errorText(x)); }
   };
   const groups = { open: ["pending_approval", "approved", "sent"], accepted: ["accepted"], closed: ["declined", "withdrawn", "expired", "draft"] };
@@ -30,7 +31,7 @@ export default function Offers() {
   return (
     <div className="space-y-5">
       <PageHeader eyebrow="Recruitment" title="Offers" icon={IconAward}
-        description="Prepare offers from AI Inbox or a candidate profile. A company owner approves before anything is sent."
+        description="Prepare offers from AI Inbox or a candidate profile. A company owner approves before anything is sent. The candidate replies by e-mail; record the answer here."
         actions={<Link to="/dashboard/onboarding" className="ui-btn bg-brand-600 text-white shadow-sm hover:bg-brand-700">Onboarding checklists</Link>} />
       <SegTabs tabs={[{ id: "open", label: "In progress", count: count("open") }, { id: "accepted", label: "Accepted", count: count("accepted") }, { id: "closed", label: "Closed", count: count("closed") }]} value={tab} onChange={setTab} />
       <ErrorBox>{err}</ErrorBox>
@@ -65,6 +66,7 @@ export default function Offers() {
                     {o.status === "pending_approval" && (role === "owner"
                       ? <button type="button" className="ui-btn" onClick={() => act(() => offerService.approve(o.id), `Approve the offer for ${o.candidate_name}?`)}>Approve</button>
                       : <span className="self-center text-xs text-slate-500">Waiting for a company owner</span>)}
+                    {canEdit && ["sent", "expired"].includes(o.status) && <button type="button" className="ui-btn" onClick={() => setDlg({ t: "reply", o })}>Record reply</button>}
                     {o.status === "approved" && canEdit && <button type="button" className="ui-btn" onClick={() => act(() => offerService.send(o.id), `E-mail the offer to ${o.candidate_email}?`)}>Send to candidate</button>}
                   </span>
                 </div>
@@ -74,6 +76,10 @@ export default function Offers() {
         </div>
       )}
       {dlg?.t === "edit" && <OfferDialog existing={dlg.o} onClose={() => setDlg(null)} onDone={() => { setDlg(null); load(); }} />}
+      {dlg?.t === "reply" && <OfferReplyDialog offer={dlg.o} name={dlg.o.candidate_name} onClose={() => setDlg(null)} onDone={(r) => {
+        setDlg(null); load();
+        if (r.status === "accepted" && r.email_status !== "sent") setErr(`Saved, but the welcome e-mail was ${r.email_status || "not sent"}.`);
+      }} />}
       {dlg?.t === "view" && <Modal title={`Offer letter · ${dlg.o.candidate_name}`} onClose={() => setDlg(null)} wide><pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">{dlg.o.letter}</pre></Modal>}
     </div>
   );

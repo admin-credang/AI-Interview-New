@@ -31,6 +31,8 @@ from app.models.recruit_flow import (OFFER_STATUSES, SCHEDULE_KINDS, SCHEDULE_MO
                                      InterviewSchedule, Offer, OnboardingTask, RecruitNotification, StageMove)
 from app.models.user import User
 from app.services import company_access as access
+from app.live_guard import team
+from app.live_guard.models import LiveGuardInterview
 from app.services import recruit_flow as flow
 from app.services.uploads import DOC_TYPES, store_file
 
@@ -67,6 +69,13 @@ def _close_suggestion(db, user, suggestion_id, application_id):
         s.status, s.decided_by, s.decided_at = "approved", user.id, flow.now()
 
 
+def _close_kind(db, user, application_id, kind: str) -> None:
+    """Done by hand: the waiting suggestion for the same step is no longer needed."""
+    for s in db.query(AISuggestion).filter(AISuggestion.application_id == application_id, AISuggestion.kind == kind,
+                                           AISuggestion.status == "pending").all():
+        s.status, s.decided_by, s.decided_at = "approved", user.id, flow.now()
+
+
 # ================================================================ scheduling
 
 def schedule_out(db, r: InterviewSchedule, a: Application | None = None) -> dict:
@@ -79,6 +88,7 @@ def schedule_out(db, r: InterviewSchedule, a: Application | None = None) -> dict
             "notes": r.notes, "status": r.status, "stage_key": r.stage_key, "ai_score": r.ai_score,
             "session_id": str(r.session_id) if r.session_id else None, "rating": r.rating,
             "recommendation": r.recommendation, "feedback": r.feedback, "calendar": bool(r.calendar_event_id),
+            "live_guard_id": str(r.interview_id) if r.interview_id and r.kind != "ai_interview" else None,
             "created_at": _iso(r.created_at)}
 
 
@@ -134,6 +144,8 @@ class ScheduleIn(BaseModel):
     notes: str | None = Field(None, max_length=2000)
     send_email: bool = True
     suggestion_id: UUID | None = None
+    live_guard: bool = False
+    api_base: str | None = Field(None, max_length=500)  # this API's address as the browser sees it (candidate's check page)
 
     @field_validator("interviewers")
     @classmethod
@@ -154,13 +166,22 @@ def _ics(r: InterviewSchedule, cand: Candidate) -> bytes:
     return "\r\n".join(lines).encode()
 
 
-def _mail_schedule(db, user, r: InterviewSchedule, cand: Candidate, job: Job, verb="scheduled") -> None:
+def _guard_of(db, r: InterviewSchedule) -> LiveGuardInterview | None:
+    if r.kind == "ai_interview" or not r.interview_id:
+        return None
+    return db.query(LiveGuardInterview).filter(LiveGuardInterview.id == r.interview_id).first()
+
+
+def _mail_schedule(db, user, r: InterviewSchedule, cand: Candidate, job: Job, verb="scheduled", api_base=None) -> None:
     when = _ist(r.start_at)
     body = (f"Hi {cand.name},\n\nYour {r.title} for the {job.title} role is {verb}.\n\n"
             f"When: {when} ({r.duration_min} minutes)\n"
             + (f"Join: {r.meeting_link}\n" if r.meeting_link else "")
             + (f"Location: {r.location}\n" if r.location else "")
             + (f"\n{r.notes}\n" if r.notes else ""))
+    guard = _guard_of(db, r)
+    if guard:
+        body += team.check_text(guard, api_base)
     subject = f"Interview {verb}: {r.title} - {when}"
     status = flow.send_mail(user, cand.email, subject, body + "\nNeed another time? Reply to this e-mail.\n",
                             from_name=flow.company_name(db, r.company_id),
@@ -218,19 +239,25 @@ def create_schedule(body: ScheduleIn, db: Session = Depends(get_db), user: User 
     cand, job = _names(db, a)
     _check_slot(db, a, start, body.duration_min)
     title = (body.title or "").strip() or f"{body.kind.replace('_', ' ').title()} interview - {job.title}"
+    guard = team.create(db, user, mode=body.mode, candidate=cand, role=job.title, start=start, minutes=body.duration_min) if body.live_guard else None
+    notes = (body.notes or "") + (team.check_text(guard, body.api_base) if guard else "")
     link, event_id = _link_for(db, user, body.mode, body.meeting_link, body.location, title, cand, start,
-                               body.duration_min, body.interviewers, body.notes)
+                               body.duration_min, body.interviewers, notes)
+    if guard:
+        guard.meeting_url, guard.calendar_event_id = link, None  # the calendar event belongs to the schedule
     r = InterviewSchedule(company_id=a.company_id, application_id=a.id, stage_key=a.current_stage, kind=body.kind,
                           mode=body.mode, title=title, start_at=start, duration_min=body.duration_min,
                           meeting_link=link, location=(body.location or "").strip() or None, calendar_event_id=event_id,
-                          interviewers=body.interviewers, notes=body.notes, status="scheduled", created_by=user.id)
+                          interviewers=body.interviewers, notes=body.notes, status="scheduled", created_by=user.id,
+                          interview_id=guard.id if guard else None)
     db.add(r)
     db.flush()
     _close_suggestion(db, user, body.suggestion_id, a.id)
+    _close_kind(db, user, a.id, "schedule_interview")
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="interview_scheduled", message=f"{title} scheduled for {_ist(start)}")
     if body.send_email:
-        _mail_schedule(db, user, r, cand, job)
+        _mail_schedule(db, user, r, cand, job, api_base=body.api_base)
     db.commit()
     return schedule_out(db, r, a)
 
@@ -243,6 +270,7 @@ class RescheduleIn(BaseModel):
     interviewers: list[str] | None = None
     notes: str | None = Field(None, max_length=2000)
     send_email: bool = True
+    api_base: str | None = Field(None, max_length=500)
 
 
 def _schedule_for(db, user, sid, need="recruiter") -> tuple[InterviewSchedule, Application]:
@@ -282,10 +310,13 @@ def reschedule(sid: UUID, body: RescheduleIn, db: Session = Depends(get_db), use
             raise HTTPException(400, str(exc)) from None
     if r.calendar_event_id and (moved or body.duration_min or body.interviewers is not None):
         flow.move_meet(db, r, [cand.email, *(r.interviewers or [])])  # raises before anything is saved
+    guard = _guard_of(db, r)
+    if guard:
+        guard.starts_at, guard.duration_min, guard.meeting_url = r.start_at, r.duration_min, r.meeting_link
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="interview_rescheduled", message=f"{r.title} → {_ist(r.start_at)}")
     if body.send_email:
-        _mail_schedule(db, user, r, cand, job, "rescheduled" if moved else "updated")
+        _mail_schedule(db, user, r, cand, job, "rescheduled" if moved else "updated", body.api_base)
     db.commit()
     return schedule_out(db, r, a)
 
@@ -306,6 +337,11 @@ def cancel(sid: UUID, body: CancelIn, db: Session = Depends(get_db), user: User 
         flow.cancel_meet(db, r)
     except Exception as exc:  # noqa: BLE001
         print("schedule: calendar event not removed:", exc)
+    guard = _guard_of(db, r)
+    if guard and not guard.report_pdf:  # the candidate's check page stops working too
+        r.interview_id = None
+        db.flush()
+        db.delete(guard)
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
                action="interview_cancelled", message=f"{r.title} cancelled" + (f" · {body.reason}" if body.reason else ""))
     if body.notify_candidate:
@@ -340,6 +376,8 @@ def feedback(sid: UUID, body: FeedbackIn, db: Session = Depends(get_db), user: U
     nxt = flow.next_stage(stages, a.current_stage)
     if a.status == "active" and a.current_stage == r.stage_key:
         why = f"{r.title}: rating {body.rating}/5, recommendation {body.recommendation.replace('_', ' ')}."
+        if r.interview_id:
+            why += team.summary(db, r.interview_id, user)
         if body.outcome == "completed" and body.recommendation in ("strong_yes", "yes") and nxt:
             flow.suggest(db, a, "advance", source="feedback", title=f"Move {cand.name} → {nxt.name}", reason=why,
                          payload={"to_stage": nxt.key})
@@ -347,6 +385,43 @@ def feedback(sid: UUID, body: FeedbackIn, db: Session = Depends(get_db), user: U
             flow.suggest(db, a, "review", source="feedback", title=f"Decide on {cand.name} after {r.title}", reason=why)
     db.commit()
     return schedule_out(db, r, a)
+
+
+class GuardIn(BaseModel):
+    api_base: str | None = Field(None, max_length=500)
+    send_email: bool = True
+
+
+@schedules_router.post("/{sid}/live-guard")
+def add_live_guard(sid: UUID, body: GuardIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Switch Live Guard on for a round that was scheduled without it. The candidate gets the check page by e-mail."""
+    r, a = _schedule_for(db, user, sid)
+    if r.status != "scheduled" or r.kind == "ai_interview":
+        raise HTTPException(400, "Only a scheduled live interview can use Live Guard.")
+    if _guard_of(db, r):
+        raise HTTPException(400, "Live Guard is already on for this interview.")
+    cand, job = _names(db, a)
+    guard = team.create(db, user, mode=r.mode, candidate=cand, role=job.title, start=r.start_at, minutes=r.duration_min)
+    guard.meeting_url = r.meeting_link
+    db.flush()
+    r.interview_id = guard.id
+    access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
+               action="live_guard_on", message=f"{r.title}: Live Guard switched on")
+    if body.send_email:
+        _mail_schedule(db, user, r, cand, job, "updated", body.api_base)
+    db.commit()
+    return schedule_out(db, r, a)
+
+
+@schedules_router.get("/{sid}/live-guard")
+def live_guard_result(sid: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    r, _ = _schedule_for(db, user, sid)
+    if r.kind == "ai_interview" or not r.interview_id:
+        raise HTTPException(404, "Live Guard isn't on for this interview.")
+    out = team.result(db, r.interview_id, user)
+    if out is None:
+        raise HTTPException(404, "The Live Guard interview was deleted.")
+    return out
 
 
 class AIInviteIn(BaseModel):
@@ -361,6 +436,7 @@ def send_ai(body: AIInviteIn, background_tasks: BackgroundTasks, db: Session = D
     a = application_for(db, user, body.application_id, "recruiter")
     r = flow.send_ai_interview(db, user, a, body.interview_id, a.current_stage, background_tasks)
     _close_suggestion(db, user, body.suggestion_id, a.id)
+    _close_kind(db, user, a.id, "send_ai_interview")
     db.commit()
     return schedule_out(db, r, a)
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { IconCheck, IconEye, IconFileText, IconMic, IconPhone, IconRefresh, IconShield, IconUsers, IconVideo } from "../../components/dashboard/icons";
 import HandMonitorCard from "./HandMonitorCard";
@@ -95,6 +96,25 @@ export default function LiveGuardPage() {
   const [loaded, setLoaded] = useState(false);
   const [missing, setMissing] = useState(false);
   const [key, setKey] = useState(0);
+
+  // opened from the hiring pipeline (?pi=<interview>): the console is linked to that interview,
+  // so the candidate's details are filled in and the report is saved to it
+  const [params] = useSearchParams();
+  const pi = params.get("pi") || "";
+  const [linked, setLinked] = useState(null);
+  const [linkError, setLinkError] = useState("");
+  useEffect(() => {
+    setLinked(null); setLinkError("");
+    if (!pi) return;
+    api.get("/live-guard/interviews").then((r) => {
+      const row = r.data.interviews.find((x) => x.id === pi);
+      if (row) setLinked(row); else setLinkError("This interview was cancelled or belongs to another company.");
+    }).catch(() => setLinkError("The interview could not be loaded. Reload the page."));
+  }, [pi]);
+  const toolUrl = !pi ? TOOL_URL : linked ? `${TOOL_URL}?${new URLSearchParams({
+    pi, platform: linked.platform, meeting: linked.meeting_url || "",
+    api: new URL(api.defaults.baseURL || "/", window.location.origin).href.replace(/\/+$/, ""),
+  })}` : ""; // same tab, same site: the tool reads the sign-in itself, so no token goes into the address
 
   // the tool is on the same site, so the frame can grow to the tool's full height
 
@@ -256,6 +276,15 @@ export default function LiveGuardPage() {
         </div>
       )}
 
+      {linkError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{linkError}</div>}
+      {linked && (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl bg-teal-50 px-4 py-3 text-sm text-teal-900">
+          <span className="flex-1">Interview with <b>{linked.candidate_name}</b>{linked.role ? ` for ${linked.role}` : ""}. The report is saved to this candidate's card.</span>
+          {linked.meeting_url && <a className="ui-btn bg-brand-600 text-white" href={linked.meeting_url} target="_blank" rel="noreferrer">Open meeting</a>}
+          <Link className="ui-btn-ghost" to="/dashboard/pipeline">Back to pipeline</Link>
+        </div>
+      )}
+
       {/* ---------- the tool ---------- */}
       <div className="lgp-frame overflow-hidden rounded-3xl">
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200/80 bg-white/80 px-4 py-3 backdrop-blur">
@@ -274,7 +303,7 @@ export default function LiveGuardPage() {
             <button data-plain type="button" onClick={reload} className="ui-btn-ghost inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold">
               <IconRefresh className="h-3.5 w-3.5" /> Reload
             </button>
-            <a href={TOOL_URL} target="_blank" rel="noopener" className="ui-btn-ghost inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold">
+            <a href={toolUrl || TOOL_URL} target="_blank" rel="noopener" className="ui-btn-ghost inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold">
               <IconEye className="h-3.5 w-3.5" /> New tab
             </a>
           </span>
@@ -287,17 +316,17 @@ export default function LiveGuardPage() {
               <div className="h-9 w-9 animate-spin rounded-full border-2 border-slate-200 border-t-indigo-500" />
             </div>
           )}
-          <iframe
+          {toolUrl && <iframe
             key={key}
             ref={frameRef}
             title="Live Interview Guard"
-            src={TOOL_URL}
+            src={toolUrl}
             onLoad={onLoad}
             allow="camera; microphone; display-capture; autoplay; fullscreen; clipboard-read; clipboard-write"
             allowFullScreen
             className="block w-full border-0"
             style={{ height }}
-          />
+          />}
         </div>
       </div>
     </div>

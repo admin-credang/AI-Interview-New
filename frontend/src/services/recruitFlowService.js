@@ -50,10 +50,27 @@ export const aptitudeService = {
   cancel: (id) => d(api.post(`/api/aptitude/attempts/${id}/cancel`)),
 };
 
+// the candidate's check page is a plain file and has to be told where the API is
+const apiBase = () => new URL(api.defaults.baseURL || "/", window.location.origin).href.replace(/\/+$/, "");
+
+export const liveRoundService = {
+  result: (scheduleId) => d(api.get(`/api/schedules/${scheduleId}/live-guard`)),
+  codingSources: () => d(api.get("/live-guard/coding/sources")),
+  sendCoding: (id, body) => d(api.post(`/live-guard/interviews/${id}/coding-test`, body, { timeout: 90000 })),
+  report: (id) => d(api.get(`/live-guard/interviews/${id}/report.pdf`, { responseType: "blob" })),
+  uploadReport: (id, file) => {
+    const f = new FormData();
+    f.append("pdf", file, file.name);
+    return d(api.post(`/live-guard/interviews/${id}/report`, f, { headers: { "Content-Type": "multipart/form-data" }, timeout: 120000 }));
+  },
+  video: (id) => d(api.get(`/live-guard/recordings/${id}/download`, { responseType: "blob", timeout: 15 * 60 * 1000 })),
+};
+
 export const scheduleService = {
   list: (params = {}) => d(api.get("/api/schedules", { params })),
-  create: (body) => d(api.post("/api/schedules", body)),
-  update: (id, body) => d(api.patch(`/api/schedules/${id}`, body)),
+  create: (body) => d(api.post("/api/schedules", { ...body, api_base: apiBase() })),
+  update: (id, body) => d(api.patch(`/api/schedules/${id}`, { ...body, api_base: apiBase() })),
+  addLiveGuard: (id) => d(api.post(`/api/schedules/${id}/live-guard`, { api_base: apiBase() })),
   cancel: (id, body) => d(api.post(`/api/schedules/${id}/cancel`, body)),
   feedback: (id, body) => d(api.post(`/api/schedules/${id}/feedback`, body)),
   sendAI: (body) => d(api.post("/api/schedules/ai-interview", body)),

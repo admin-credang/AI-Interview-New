@@ -111,7 +111,7 @@ class InterviewSchedule(Base):
     interviewers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)  # e-mails
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="scheduled", index=True)
-    # AI interview link to this platform's interview engine
+    # what runs this round here: the AI interview (kind "ai_interview") or, for a live round, its Live Guard interview
     interview_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     invite_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
     session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

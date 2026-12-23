@@ -37,6 +37,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.api.auth.auth import get_current_user
 from app.coding import compiler_service as cs
 from app.database import get_db
+from app.live_guard import team
 from app.live_guard.models import LiveGuardInterview
 from app.models.base import Base
 from app.models.user import User
@@ -85,7 +86,7 @@ def _hiring(user: User = Depends(get_current_user)) -> User:
 
 def _own_lg(db: Session, lg_id: UUID, user: User) -> LiveGuardInterview:
     row = db.query(LiveGuardInterview).filter(LiveGuardInterview.id == lg_id).first()
-    if not row or (user.role != "admin" and row.created_by != user.id):
+    if not row or (user.role != "admin" and row.created_by != user.id and not team.can_open(db, row.id, user)):
         raise HTTPException(404, "Interview not found.")
     return row
 

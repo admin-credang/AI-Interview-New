@@ -39,6 +39,7 @@ from app.database import get_db
 from app.models.user import User
 from app.services import recording_storage
 
+from . import team
 from .models import LiveGuardInterview, LiveGuardRecording
 
 HIRING_ROLES = {"interviewer", "admin"}
@@ -70,7 +71,7 @@ def _tables():
 
 def _own(db: Session, rec_id: UUID, user: User) -> LiveGuardRecording:
     rec = db.query(LiveGuardRecording).filter(LiveGuardRecording.id == rec_id).first()
-    if rec is None or (user.role != "admin" and rec.created_by != user.id):
+    if rec is None or (user.role != "admin" and rec.created_by != user.id and not (rec.interview_id and team.can_open(db, rec.interview_id, user))):
         raise HTTPException(status_code=404, detail="Recording not found.")
     return rec
 
@@ -111,7 +112,7 @@ def start_recording(body: StartRequest, db: Session = Depends(get_db), user: Use
     interview_id = None
     if body.interview_id:
         row = db.query(LiveGuardInterview).filter(LiveGuardInterview.id == body.interview_id).first()
-        if row is not None and (user.role == "admin" or row.created_by == user.id):
+        if row is not None and (user.role == "admin" or row.created_by == user.id or team.can_open(db, row.id, user)):
             interview_id = row.id
     storage = recording_storage.get_storage()
     rec = LiveGuardRecording(

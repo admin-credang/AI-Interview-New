@@ -32,6 +32,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import RedirectResponse, Response
 from jose import JWTError, jwt
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.auth.auth import ALGORITHM, SECRET_KEY, get_current_user
@@ -42,7 +43,7 @@ from app.services import mailbox as mailbox_service
 from app.services.email_service import send_email
 from app.services.url_config import FrontendURLConfigurationError, frontend_base_url
 
-from . import google_calendar
+from . import google_calendar, team
 from . import audio_analysis as audio_mod
 from .google_calendar import CalendarError
 from .models import TABLES, LiveGuardGoogleAccount, LiveGuardInterview
@@ -138,7 +139,7 @@ def analyze_audio(
 
 def _own(db: Session, interview_id: UUID, user: User) -> LiveGuardInterview:
     row = db.query(LiveGuardInterview).filter(LiveGuardInterview.id == interview_id).first()
-    if not row or (user.role != "admin" and row.created_by != user.id):
+    if not row or (user.role != "admin" and row.created_by != user.id and not team.can_open(db, row.id, user)):
         raise HTTPException(status_code=404, detail="Interview not found.")
     return row
 
@@ -419,7 +420,9 @@ def create_interview(payload: InterviewCreate, db: Session = Depends(get_db), us
 def list_interviews(api_base: str | None = Query(None), db: Session = Depends(get_db), user: User = Depends(_hiring_user)):
     q = db.query(LiveGuardInterview)
     if user.role != "admin":
-        q = q.filter(LiveGuardInterview.created_by == user.id)
+        mine = LiveGuardInterview.created_by == user.id
+        shared = team.team_ids(db, user)  # rounds of the companies this recruiter works for
+        q = q.filter(or_(mine, LiveGuardInterview.id.in_(shared)) if shared else mine)
     rows = q.order_by(LiveGuardInterview.created_at.desc()).limit(200).all()
     base = _clean_api_base(api_base)
     return {"interviews": [serialize(r, base) for r in rows]}
@@ -501,6 +504,11 @@ async def upload_report(
     # a hand monitoring section that arrived before this report: add it now
     _attach_pending_hand(row, user)
     db.commit()
+    try:
+        team.report_saved(db, row, user)
+    except Exception as exc:  # the report itself is already saved
+        db.rollback()
+        print(f"Live Guard: pipeline was not told about the report: {type(exc).__name__}")
     return {"saved": True, "final_status": row.final_status}
 
 

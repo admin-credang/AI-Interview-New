@@ -1,6 +1,7 @@
 // v125: shared pipeline pieces - dialogs (move, schedule, feedback, AI interview, offer) and the
 // per-application panel used on the candidate profile.
 import AptitudeResult from "./AptitudeResult";
+import LiveRound from "./LiveRound";
 import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
@@ -81,6 +82,9 @@ export function ScheduleDialog({ app, name, defaultKind = "technical", suggestio
     link: existing.meeting_link || "", location: existing.location || "", interviewers: (existing.interviewers || []).join(", "), notes: existing.notes || "",
   } : { kind: defaultKind, mode: "google_meet", title: "", start: "", duration: 45, link: "", location: "", interviewers: "", notes: "" });
   const [mail, setMail] = useState(true);
+  const [guard, setGuard] = useState(null); // null = the usual choice: on for technical rounds
+  const video = ["google_meet", "zoom", "teams"].includes(f.mode);
+  const guarded = video && (guard ?? ["technical", "coding"].includes(f.kind));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
@@ -91,7 +95,7 @@ export function ScheduleDialog({ app, name, defaultKind = "technical", suggestio
       if (existing) {
         await scheduleService.update(existing.id, { start_at: localToIso(f.start), duration_min: Number(f.duration), meeting_link: f.link.trim() || null, location: f.location.trim() || null, interviewers, notes: f.notes, send_email: mail });
       } else {
-        await scheduleService.create({ application_id: app, kind: f.kind, mode: f.mode, title: f.title.trim() || null, start_at: localToIso(f.start), duration_min: Number(f.duration), meeting_link: f.link.trim() || null, location: f.location.trim() || null, interviewers, notes: f.notes.trim() || null, send_email: mail, suggestion_id: suggestionId || null });
+        await scheduleService.create({ live_guard: guarded, application_id: app, kind: f.kind, mode: f.mode, title: f.title.trim() || null, start_at: localToIso(f.start), duration_min: Number(f.duration), meeting_link: f.link.trim() || null, location: f.location.trim() || null, interviewers, notes: f.notes.trim() || null, send_email: mail, suggestion_id: suggestionId || null });
       }
       onDone();
     } catch (x) { setErr(errorText(x)); setBusy(false); }
@@ -120,6 +124,10 @@ export function ScheduleDialog({ app, name, defaultKind = "technical", suggestio
         )}
         <div><Lbl htmlFor="sc-int">Interviewers' e-mails</Lbl><input id="sc-int" className={inputCls} value={f.interviewers} onChange={set("interviewers")} placeholder="anil@company.com, priya@company.com" /></div>
         <div><Lbl htmlFor="sc-notes">Notes for the candidate</Lbl><textarea id="sc-notes" rows={2} className={inputCls} value={f.notes} onChange={set("notes")} /></div>
+        {!existing && video && (
+          <label className="flex items-start gap-2 text-sm text-slate-700"><input type="checkbox" className="mt-1" checked={guarded} onChange={(e) => setGuard(e.target.checked)} />
+            <span>Use Live Interview Guard<span className="block text-xs text-slate-500">Watches eyes, hands and screen, records the interview, saves a report, and lets you send a CodePad test. The invitation tells the candidate.</span></span></label>
+        )}
         <label className="flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={mail} onChange={(e) => setMail(e.target.checked)} /> E-mail the invite (with a calendar file) to the candidate and interviewers</label>
         <Btns onClose={onClose} busy={busy} label={existing ? "Save" : "Schedule"} />
       </form>
@@ -366,10 +374,12 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
                   {s.meeting_link && ["scheduled", "invited"].includes(s.status) && <a className="text-xs font-semibold text-brand-700" href={s.meeting_link} target="_blank" rel="noreferrer">Link</a>}
                   {canEdit && s.status === "scheduled" && <>
                     <button data-plain type="button" className="text-xs font-semibold text-brand-700" onClick={() => setDlg({ t: "feedback", s })}>Feedback</button>
+                    {!s.live_guard_id && ["google_meet", "zoom", "teams"].includes(s.mode) && <button data-plain type="button" className="text-xs font-semibold text-teal-700" onClick={() => window.confirm("Switch on Live Guard? The candidate gets the check page link by e-mail.") && act(() => scheduleService.addLiveGuard(s.id))}>Add Live Guard</button>}
                     <button data-plain type="button" className="text-xs font-semibold text-slate-600" onClick={() => setDlg({ t: "schedule", s })}>Reschedule</button>
                     <button data-plain type="button" className="text-xs font-semibold text-rose-600" onClick={() => window.confirm("Cancel this interview? The candidate is told by e-mail.") && act(() => scheduleService.cancel(s.id, { notify_candidate: true }))}>Cancel</button>
                   </>}
                 </span>
+                {canEdit && s.live_guard_id && <LiveRound s={s} name={name} Modal={Modal} />}
               </li>
             ))}
           </ul>

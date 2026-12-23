@@ -80,6 +80,11 @@ MEET = {"event_id": "ev1", "meet_url": "https://meet.google.com/abc-defg-hij", "
 
 class LiveGuardApi(unittest.TestCase):
     def setUp(self):
+        # these tests use a stand-in database: no hiring pipeline behind the guard
+        for name, value in (("schedule_of", None), ("team_ids", [])):
+            p = mock.patch.object(lg.team, name, lambda *a, _v=value: _v)
+            p.start()
+            self.addCleanup(p.stop)
         self.me = _user()
         self.other = _user(name="Ravi")
         self.db = _Db([self.me, self.other])

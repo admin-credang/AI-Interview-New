@@ -111,7 +111,8 @@ screens are under **Dashboard → Hiring**; candidates use **My Applications**.
 
 - **Tables:** missing recruitment tables are created when the backend starts.
   To review or run the change yourself, use
-  `database/migrations/001_recruitment_tables.sql` (additive, repeatable).
+  `database/migrations/001_recruitment_tables.sql` and
+  `002_aptitude_test.sql` (additive, repeatable).
 - **New local database:** `database/schema.sql` is older than the code. Create an
   empty local database, point `DATABASE_URL` at it and run
   `python scripts/init_local_database.py` from `backend`. It refuses to run

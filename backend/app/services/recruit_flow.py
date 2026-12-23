@@ -102,7 +102,14 @@ def company_stages(db: Session, company_id) -> list[PipelineStage]:
     return rows or _create_defaults(db, company_id)
 
 
-def stages_for_job(db: Session, job: Job) -> list[PipelineStage]:
+def stages_for_job(db: Session, job: Job) -> list:
+    """The rounds a candidate goes through: the saved ones + the aptitude test when this job has it on."""
+    from app.services.aptitude import with_round
+
+    return with_round(db, saved_stages_for_job(db, job), job)
+
+
+def saved_stages_for_job(db: Session, job: Job) -> list[PipelineStage]:
     rows = (db.query(PipelineStage).filter(PipelineStage.job_id == job.id).order_by(PipelineStage.position).all())
     return rows or company_stages(db, job.company_id)
 
@@ -288,6 +295,11 @@ def on_enter(db, user, a, stage: PipelineStage, cand, job, background_tasks) -> 
     auto = stage.automation or {}
     action = auto.get("action") or "none"
     autopilot = settings_for(db, a.company_id).get("autopilot", False)
+    if action == "send_aptitude_test":
+        from app.services import aptitude
+
+        aptitude.on_enter(db, user, a, cand, autopilot)
+        return
     if action == "send_assignment":
         if autopilot or not auto.get("require_approval", True):
             send_assignment(db, user, a, stage, cand, job)
@@ -424,14 +436,16 @@ def send_ai_interview(db: Session, user: User, a: Application, interview_id, sta
 
 
 def sync_ai(db: Session, company_ids) -> int:
-    """Pull AI interview status / score from the existing interview engine into the pipeline."""
+    """Pull AI interview status / score from the existing interview engine into the pipeline,
+    and close aptitude tests whose time is over."""
+    from app.services import aptitude
     from app.models.report import Report
     from app.models.session import InterviewSession
 
     rows = (db.query(InterviewSchedule).filter(InterviewSchedule.company_id.in_(list(company_ids) or [None]),
                                                InterviewSchedule.kind == "ai_interview",
                                                InterviewSchedule.status.in_(("invited", "in_progress"))).all())
-    changed = 0
+    changed = aptitude.sync(db, company_ids)
     for r in rows:
         a = db.query(Application).filter(Application.id == r.application_id).first()
         cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first() if a else None

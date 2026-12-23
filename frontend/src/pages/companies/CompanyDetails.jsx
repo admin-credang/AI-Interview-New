@@ -2,11 +2,12 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Avatar, Card, EmptyState, Field, LineTabs, PageHeader, Table } from "../../components/ui";
-import { IconBriefcase, IconLayers, IconPlus, IconSettings, IconUsers } from "../../components/dashboard/icons";
+import { IconBriefcase, IconFileText, IconLayers, IconPlus, IconSettings, IconUsers } from "../../components/dashboard/icons";
 import { ErrorBox, JobStatusPill, Loading, SkillChips, fmtDate, inputCls } from "../../components/recruitment/common";
 import companyService, { errorText } from "../../services/companyService";
 import jobService from "../../services/jobService";
 import { RoundsEditor } from "../pipeline/PipelineSettings";
+import AptitudeEditor from "../../components/recruitment/AptitudeEditor";
 import RecruitSettingsPanel from "../../components/recruitment/RecruitSettingsPanel";
 
 export default function CompanyDetails() {
@@ -71,6 +72,7 @@ export default function CompanyDetails() {
       <LineTabs
         tabs={[
           { id: "jobs", label: `Jobs & skills (${jobs.length})`, icon: IconBriefcase }, { id: "rounds", label: "Interview rounds", icon: IconLayers },
+          { id: "aptitude", label: "Aptitude test", icon: IconFileText },
           { id: "settings", label: "Autopilot & messages", icon: IconSettings }, { id: "team", label: `Team (${members.length})`, icon: IconUsers },
           { id: "overview", label: "About", icon: IconLayers },
         ]}
@@ -80,6 +82,7 @@ export default function CompanyDetails() {
       <ErrorBox>{error}</ErrorBox>
 
       {tab === "rounds" && <RoundsEditor embeddedCompany={company.id} jobs={jobs} readOnly={!canEdit} />}
+      {tab === "aptitude" && <AptitudeEditor jobs={jobs} readOnly={!canEdit} />}
       {tab === "settings" && <RecruitSettingsPanel companyId={company.id} />}
 
       {tab === "overview" && (

@@ -15,7 +15,7 @@ import candidateService from "../../services/candidateService";
 import companyService, { errorText } from "../../services/companyService";
 import { aiInboxService, pipelineService } from "../../services/recruitFlowService";
 
-const APPROVE = { advance: "Approve move", reject: "Reject candidate", review: "Mark for review", send_ai_interview: "Send AI interview", schedule_interview: "Schedule…", create_offer: "Prepare offer…", send_assignment: "Send assignment" };
+const APPROVE = { advance: "Approve move", reject: "Reject candidate", review: "Mark for review", send_ai_interview: "Send AI interview", send_aptitude_test: "Send test", schedule_interview: "Schedule…", create_offer: "Prepare offer…", send_assignment: "Send assignment" };
 
 function AtsScore({ app, candidate }) {
   const m = app.match_details || {};

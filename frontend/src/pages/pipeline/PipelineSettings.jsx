@@ -96,7 +96,7 @@ export function RoundsEditor({ embeddedCompany = "", jobs = [], readOnly = false
       )}
       <ErrorBox>{err}</ErrorBox>
       {saved && <div className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700" role="status">{saved}</div>}
-      <Card title="Stages" description="Applied, Offer, Onboarding, Hired and Closed are fixed. Add, remove or reorder the rounds in between. Closing a candidate and sending an offer always wait for a person.">
+      <Card title="Stages" description="Applied, Offer, Onboarding, Hired and Closed are fixed. Add, remove or reorder the rounds in between. The Aptitude Test has its own tab and comes after Resume Screening. Closing a candidate and sending an offer always wait for a person.">
         <fieldset disabled={readOnly} className="contents">
         <ol className="space-y-2">
           {rows.map((r, i) => (

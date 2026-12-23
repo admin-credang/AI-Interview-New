@@ -21,6 +21,7 @@ from app.models.company import Company
 from app.models.job import Job
 from app.models.recruit_extra import AssignmentTask, ReminderLog, RoundFeedback
 from app.models.recruit_flow import InterviewSchedule, Offer, OnboardingTask, StageMove
+from app.services import aptitude
 from app.services import recruit_extra as extra
 from app.services import recruit_flow as flow
 
@@ -83,6 +84,10 @@ def compute(db: Session, company_ids) -> list[dict]:
                 o = db.query(Offer).filter(Offer.application_id == a.id, Offer.status == "sent").first()
                 if o:
                     add("offer", after("offer", flow.aware(o.sent_at)), str(o.id))
+            elif st.kind == "aptitude":
+                t = aptitude.latest(db, a.id)
+                if t and t.status == "sent":
+                    add("assessment", flow.aware(t.expires_at), str(t.id), link=aptitude.link_for(t))
             elif st.kind == "ai_interview":
                 if any(r.kind == "ai_interview" and r.status in ("invited", "in_progress") for r in scheds):
                     add("assessment", after("assessment", start), link=next((r.meeting_link for r in scheds if r.meeting_link), None))

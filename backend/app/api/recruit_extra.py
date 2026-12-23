@@ -81,7 +81,7 @@ def run_cycle(company_id: UUID | None = None, db: Session = Depends(get_db), use
             continue
         for s in db.query(AISuggestion).filter(AISuggestion.company_id == cid, AISuggestion.status == "pending",
                                                AISuggestion.kind == "advance",
-                                               AISuggestion.source.in_(("screening", "ai_interview", "assignment"))).all():
+                                               AISuggestion.source.in_(("screening", "aptitude", "ai_interview", "assignment"))).all():
             a = db.query(Application).filter(Application.id == s.application_id).first()
             nxt = flow.stage_of(flow.stages_for_app(db, a), (s.payload or {}).get("to_stage"))
             if a and flow.autopilot_advance(db, a, nxt, f"AI Autopilot: {s.reason[:300]}"):

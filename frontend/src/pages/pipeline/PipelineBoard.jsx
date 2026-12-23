@@ -13,7 +13,7 @@ import { pipelineService, settingsService } from "../../services/recruitFlowServ
 
 // who runs the round, and the colour of its column
 const WHO = {
-  applied: ["AI", "Resume received"], screening: ["AI", "Resume match"], ai_interview: ["AI", "AI Interview"], assignment: ["AI", "Take-home task"],
+  applied: ["AI", "Resume received"], screening: ["AI", "Resume match"], ai_interview: ["AI", "AI Interview"], aptitude: ["AI", "Timed test"], assignment: ["AI", "Take-home task"],
   interview: ["Human", "Interview panel"], offer: ["Human", "Approval and e-sign"], onboarding: ["Human", "Documents"], hired: ["", "Joined"], rejected: ["", "Not selected"], other: ["Human", "Manual step"],
 };
 const TOP = { slate: "border-t-violet-500", sky: "border-t-sky-500", violet: "border-t-emerald-500", indigo: "border-t-pink-500", amber: "border-t-amber-500", emerald: "border-t-teal-500", brand: "border-t-indigo-500", green: "border-t-green-600", rose: "border-t-rose-500" };
@@ -24,6 +24,7 @@ function Scores({ a }) {
   return (
     <>
       {a.match_score != null && <MatchBadge score={a.match_score} />}
+      {a.aptitude && <span className={`ui-pill ${a.aptitude.passed === false ? "bg-rose-50 text-rose-700" : "bg-violet-50 text-violet-700"}`}>Test {a.aptitude.score != null ? `${a.aptitude.score}%` : a.aptitude.status}</span>}
       {a.ai_interview && <span className="ui-pill bg-emerald-50 text-emerald-700">AI {a.ai_interview.score != null ? a.ai_interview.score : a.ai_interview.status.replace("_", " ")}</span>}
       {a.status === "needs_review" && <span className="ui-pill bg-sky-50 text-sky-700">Review</span>}
       {a.status === "on_hold" && <span className="ui-pill bg-amber-50 text-amber-700">On hold</span>}

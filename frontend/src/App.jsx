@@ -36,6 +36,7 @@ const InterviewControls = lazy(() => import("./pages/dashboard/InterviewControls
 const Scheduling = lazy(() => import("./pages/dashboard/Scheduling"));
 const Transcripts = lazy(() => import("./pages/dashboard/Transcripts"));
 const Reports = lazy(() => import("./pages/dashboard/Reports"));
+const TakeTest = lazy(() => import("./pages/TakeTest"));
 const LiveGuard = lazy(() => import("./features/live-guard")); // Live Interview Guard (separate feature)
 const CreateInterview = lazy(() => import("./pages/CreateInterview"));
 const InterviewConfiguration = lazy(() => import("./pages/InterviewConfiguration"));
@@ -239,6 +240,8 @@ function AppRoutes() {
           /invite/INV-XXXX-XXXX -> checks the ID -> opens ONLY
           that interview. Handles its own login redirect.
       ====================================================== */}
+
+      <Route path="/test/:token" element={<TakeTest />} />
 
       <Route
         path="/invite/:code"

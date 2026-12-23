@@ -41,6 +41,15 @@ export const aiInboxService = {
   aiInterviews: () => d(api.get("/api/pipeline/ai-interviews")).then((x) => x.interviews || []),
 };
 
+export const aptitudeService = {
+  test: (jobId) => d(api.get(`/api/aptitude/jobs/${jobId}`)),
+  saveTest: (jobId, body) => d(api.put(`/api/aptitude/jobs/${jobId}`, body)),
+  draft: (jobId, body) => d(api.post(`/api/aptitude/jobs/${jobId}/draft`, body, { timeout: 180000 })),
+  attempts: (appId) => d(api.get(`/api/aptitude/applications/${appId}`)),
+  send: (appId, again = false) => d(api.post(`/api/aptitude/applications/${appId}/send`, { again })),
+  cancel: (id) => d(api.post(`/api/aptitude/attempts/${id}/cancel`)),
+};
+
 export const scheduleService = {
   list: (params = {}) => d(api.get("/api/schedules", { params })),
   create: (body) => d(api.post("/api/schedules", body)),

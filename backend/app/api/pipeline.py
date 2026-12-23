@@ -30,6 +30,7 @@ from app.api.applications import application_for
 from app.api.auth.auth import get_current_user
 from app.database import get_db
 from app.models.application import Application
+from app.models.aptitude import AptitudeAttempt
 from app.models.candidate import Candidate
 from app.models.job import Job
 from app.models.recruit_flow import (STAGE_ACTIONS, STAGE_KINDS, AISuggestion, InterviewSchedule, PipelineStage,
@@ -37,6 +38,8 @@ from app.models.recruit_flow import (STAGE_ACTIONS, STAGE_KINDS, AISuggestion, I
 from app.models.user import User
 from app.services import company_access as access
 from app.services import recruit_flow as flow
+from app.services import aptitude
+from app.services.aptitude import STAGE_KEY as APTITUDE_KEY
 
 router = APIRouter(prefix="/api/pipeline", tags=["Pipeline"])
 ai_router = APIRouter(prefix="/api/ai-inbox", tags=["AI automation"])
@@ -77,7 +80,7 @@ def get_stages(company_id: UUID | None = None, job_id: UUID | None = None,
                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if job_id:
         job = _job(db, user, job_id)
-        rows, own = flow.stages_for_job(db, job), flow.job_has_own(db, job.id)
+        rows, own = flow.saved_stages_for_job(db, job), flow.job_has_own(db, job.id)
         cid = job.company_id
     elif company_id:
         cid = access.company_for(db, user, company_id).id
@@ -174,7 +177,7 @@ def save_stages(body: StagesIn, db: Session = Depends(get_db), user: User = Depe
         apps_q = db.query(Application.current_stage).filter(Application.company_id == company.id)
         if own_jobs:
             apps_q = apps_q.filter(Application.job_id.notin_(own_jobs))
-    gone = {r[0] for r in apps_q.distinct().all()} - set(keys)
+    gone = {r[0] for r in apps_q.distinct().all()} - set(keys) - {APTITUDE_KEY}
     if gone:
         raise HTTPException(400, f"Move candidates out of these stages before removing them: {', '.join(sorted(gone))}.")
 
@@ -198,7 +201,7 @@ def reset_job_stages(job_id: UUID, db: Session = Depends(get_db), user: User = D
     job = _job(db, user, job_id, "recruiter")
     company_keys = {s.key for s in flow.company_stages(db, job.company_id)}
     in_use = {r[0] for r in db.query(Application.current_stage).filter(Application.job_id == job.id).distinct()}
-    if in_use - company_keys:
+    if in_use - company_keys - {APTITUDE_KEY}:
         raise HTTPException(400, "Some candidates are in stages the company pipeline doesn't have. Move them first.")
     db.query(PipelineStage).filter(PipelineStage.job_id == job.id).delete()
     db.commit()
@@ -226,6 +229,11 @@ def board(job_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_
     scheds = {}
     for r in db.query(InterviewSchedule).filter(InterviewSchedule.application_id.in_([a.id for a in apps] or [None])).all():
         scheds.setdefault(r.application_id, []).append(r)
+    tests = {}
+    for t in (db.query(AptitudeAttempt.application_id, AptitudeAttempt.status, AptitudeAttempt.score, AptitudeAttempt.pass_mark)
+              .filter(AptitudeAttempt.application_id.in_([a.id for a in apps] or [None]), AptitudeAttempt.status != "cancelled")
+              .order_by(AptitudeAttempt.sent_at).all()):
+        tests[t.application_id] = {"status": t.status, "score": t.score, "passed": t.score >= t.pass_mark if t.score is not None else None}
     pending = {}
     for s in db.query(AISuggestion).filter(AISuggestion.application_id.in_([a.id for a in apps] or [None]),
                                            AISuggestion.status == "pending").all():
@@ -259,6 +267,7 @@ def board(job_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_
             "next_interview": flow.aware(upcoming[0].start_at).isoformat() if upcoming else None,
             "ai_interview": {"status": ai.status, "score": ai.ai_score,
                              "session_id": str(ai.session_id) if ai.session_id else None} if ai else None,
+            "aptitude": tests.get(a.id),
             "suggestions": pending.get(a.id, 0),
         }
         (cols[a.current_stage] if a.current_stage in cols else unknown).append(card)
@@ -393,6 +402,9 @@ def approve(sid: UUID, body: ApproveIn, background_tasks: BackgroundTasks,
         row = flow.send_ai_interview(db, user, a, iv, (s.payload or {}).get("stage"), background_tasks)
         close_suggestion(db, user, s)
         result["link"] = row.meeting_link
+    elif s.kind == "send_aptitude_test":
+        aptitude.send(db, user, a, again=False)
+        close_suggestion(db, user, s)
     elif s.kind == "send_assignment":
         cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first()
         st = flow.stage_of(stages, (s.payload or {}).get("stage") or a.current_stage)

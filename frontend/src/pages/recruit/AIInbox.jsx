@@ -13,11 +13,12 @@ const KIND = {
   reject: ["Weak match", "bg-rose-50 text-rose-700"],
   review: ["Needs review", "bg-sky-50 text-sky-700"],
   send_ai_interview: ["Send AI interview", "bg-violet-50 text-violet-700"],
+  send_aptitude_test: ["Send aptitude test", "bg-sky-50 text-sky-700"],
   schedule_interview: ["Schedule interview", "bg-indigo-50 text-indigo-700"],
   create_offer: ["Prepare offer", "bg-amber-50 text-amber-700"],
   send_assignment: ["Send assignment", "bg-fuchsia-50 text-fuchsia-700"],
 };
-const ACTION = { advance: "Approve move", reject: "Reject candidate", review: "Mark for review", send_ai_interview: "Send", schedule_interview: "Schedule…", create_offer: "Prepare offer…", send_assignment: "Send assignment" };
+const ACTION = { advance: "Approve move", reject: "Reject candidate", review: "Mark for review", send_ai_interview: "Send", send_aptitude_test: "Send test", schedule_interview: "Schedule…", create_offer: "Prepare offer…", send_assignment: "Send assignment" };
 
 export default function AIInbox() {
   const [status, setStatus] = useState("pending");

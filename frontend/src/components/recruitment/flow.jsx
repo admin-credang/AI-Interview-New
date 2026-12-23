@@ -1,5 +1,6 @@
 // v125: shared pipeline pieces - dialogs (move, schedule, feedback, AI interview, offer) and the
 // per-application panel used on the candidate profile.
+import AptitudeResult from "./AptitudeResult";
 import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
@@ -350,6 +351,7 @@ export function ApplicationPipeline({ app, name, canEdit, isOwner, onChanged }) 
           {!openOffer && <button data-plain type="button" className="ui-btn-ghost" onClick={() => setDlg({ t: "offer" })}>Prepare offer</button>}
         </div>
       )}
+      <AptitudeResult appId={app.id} name={name} canEdit={canEdit} refresh={`${tick}|${app.current_stage}`} onChanged={onChanged} />
       {sched.length > 0 && (
         <div>
           <p className="mb-1 text-xs font-semibold text-slate-500">Interviews</p>

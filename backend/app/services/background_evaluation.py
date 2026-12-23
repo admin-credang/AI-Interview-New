@@ -749,6 +749,12 @@ def _generate_report_job(session_id) -> None:
             session_id,
             time.perf_counter() - started,
         )
+        try:  # hiring pipeline: the score shows on the candidate's card by itself
+            from app.services.recruit_flow import sync_session
+
+            sync_session(session_id)
+        except Exception:  # noqa: BLE001 - the report is saved; the board syncs again when opened
+            logger.exception("Pipeline score sync failed session_id=%s", session_id)
     except Exception:  # noqa: BLE001
         db.rollback()
         logger.exception(

@@ -156,8 +156,7 @@ class Aptitude(_Base):
         co, job = self.base()
         self.ok(self.on(job))
         self.ok(self.c.put(f"/api/recruit-settings/{co['id']}", json={"autopilot": True}))
-        _, aid = self.add(co, job)
-        self.ok(self.c.post(f"/api/pipeline/applications/{aid}/move", json={"to_stage": "_aptitude"}))
+        _, aid = self.add(co, job)  # a strong resume goes straight to the test
         t = self.ok(self.c.get(f"/api/aptitude/applications/{aid}"))["attempts"][0]
         url = "/api/aptitude-test/" + t["link"].rsplit("/", 1)[1]
         page = self.ok(self.c.post(url + "/start"))

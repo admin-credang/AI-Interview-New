@@ -6,6 +6,7 @@ apply -> AI screening suggestion -> approve -> AI interview (existing engine, mo
 """
 import base64
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -129,7 +130,8 @@ class Pipeline(unittest.TestCase):
         # candidate finishes the AI interview in the existing engine -> synced -> suggestion
         from app.models.report import Report
         from app.models.session import InterviewSession
-        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed")
+        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed",
+                                started_at=datetime.now(timezone.utc))
         db.add(sess)
         db.flush()
         db.add(Report(id=uuid.uuid4(), session_id=sess.id, overall_score=Decimal("78")))
@@ -267,7 +269,8 @@ class Pipeline(unittest.TestCase):
             "invitations": {"arun@example.com": {"name": "Arun", "code": "C1"}, "priya@x.com": {"name": "Priya"}}}))
         db.add(InterviewConfiguration(id=uuid.uuid4(), interview_id=hidden.id, extra_config={"coding_only": True,
                                       "invitations": {"z@x.com": {"name": "Z"}}}))
-        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed")
+        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed",
+                                started_at=datetime.now(timezone.utc))
         db.add(sess)
         db.flush()
         db.add(Report(id=uuid.uuid4(), session_id=sess.id, overall_score=Decimal("71")))

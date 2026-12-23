@@ -255,10 +255,14 @@ def run_import(db: Session = Depends(get_db), user: User = Depends(get_current_u
                            actor_kind="system", action="imported",
                            message=f"Imported from {j['source']}: {job.title} · stage {stage.replace('_', ' ')}")
                 if j["interview_id"]:
-                    # status comes from the existing interview engine on the next sync
+                    from app.models.interview import Interview
+
+                    # status comes from the existing interview engine on the next sync; dated like the interview
+                    # itself, because only sessions started after an invitation count as its result
                     db.add(InterviewSchedule(company_id=co.id, application_id=a.id, stage_key=stage, kind="ai_interview",
                                              mode="ai", title=f"AI interview: {job.title}", status="invited",
-                                             interview_id=j["interview_id"], created_by=user.id, duration_min=30))
+                                             interview_id=j["interview_id"], created_by=user.id, duration_min=30,
+                                             created_at=db.query(Interview.created_at).filter(Interview.id == j["interview_id"]).scalar()))
                 elif kind == "applied":
                     flow.screen(db, a)
                 made["applications"] += 1

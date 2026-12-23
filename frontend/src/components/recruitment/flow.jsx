@@ -181,7 +181,7 @@ export function AIInterviewDialog({ app, name, suggestionId, defaultInterview, o
     <Modal title={`Send an AI interview to ${name}`} onClose={onClose}>
       <form onSubmit={submit} className="space-y-4">
         <ErrorBox>{err}</ErrorBox>
-        <p className="text-sm text-slate-600">Uses your existing AI interviews (same ID + face check, coding round, recording and report). The candidate gets the link by e-mail; the score comes back here when they finish.</p>
+        <p className="text-sm text-slate-600">Uses your existing AI interviews (same ID + face check, coding round, recording and report). The candidate gets the link by e-mail; the score comes back here when they finish. AI also asks questions from their resume when one is uploaded here.</p>
         <div><Lbl htmlFor="ai-iv">AI interview</Lbl>
           <select id="ai-iv" required className={inputCls} value={iv} onChange={(e) => setIv(e.target.value)}>
             <option value="">{list === null ? "Loading…" : list.length ? "Choose…" : "No AI interviews yet - create one first"}</option>

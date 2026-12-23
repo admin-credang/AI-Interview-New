@@ -199,6 +199,9 @@ def store_resume(db: Session, c: Candidate, filename: str, data: bytes, overwrit
     c.resume_text = text
     c.resume_parsed_by = parsed_by
     c.resume_uploaded_at = datetime.now(timezone.utc)
+    from app.services import recruit_flow
+
+    recruit_flow.refresh_resume(db, c)
     filled = []
     for field in ("phone", "location", "linkedin_url", "current_title", "experience_years", "summary"):
         v = profile.get(field)

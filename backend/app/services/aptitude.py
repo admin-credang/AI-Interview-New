@@ -216,12 +216,12 @@ def finish(db: Session, t: AptitudeAttempt, timed_out: bool = False) -> None:
     if t.score < t.pass_mark or nxt is None:
         flow.suggest(db, a, "review", source="aptitude", title=f"{cand.name} scored below the pass mark", reason=why + " Please check the answers before deciding.")
         return
-    moved, point = False, db.begin_nested()
+    db.commit()  # a failed automatic move must never lose the candidate's test
+    moved = False
     try:
         moved = flow.autopilot_advance(db, a, nxt, f"AI Autopilot: {why}")
-        point.commit()
-    except Exception as exc:  # noqa: BLE001 - a failed automatic move must never lose the candidate's test
-        point.rollback()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
         print("Aptitude autopilot move failed:", type(exc).__name__)
     if not moved:
         flow.suggest(db, a, "advance", source="aptitude", title=f"Move {cand.name} → {nxt.name}", reason=why, payload={"to_stage": nxt.key})

@@ -1206,7 +1206,10 @@ def fallback_questions(
         },
     ]
     total = expected_question_count(candidate_resume, extra_config)
-    out = main + extra
+    # resume questions only for somebody with a resume, and never cut off by a small question count
+    extra = extra if (candidate_resume or "").strip() else []
+    wanted = max(1, total - len(extra))
+    out = main[:wanted]
     additional_prompts = (
         (
             "How would you decide between competing tools or approaches for a project, "
@@ -1236,8 +1239,8 @@ def fallback_questions(
             "behavioral",
         ),
     )
-    while len(out) < total:
-        index = len(out) - len(main) - len(extra)
+    while len(out) < wanted:
+        index = len(out) - len(main)
         question, category, question_type = additional_prompts[
             index % len(additional_prompts)
         ]
@@ -1249,7 +1252,7 @@ def fallback_questions(
                 "type": question_type,
             }
         )
-    out = out[:total]
+    out = (out + extra)[:total]
     for q in out:
         q["difficulty"] = level
     return out

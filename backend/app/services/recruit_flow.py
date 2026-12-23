@@ -294,6 +294,14 @@ def on_enter(db, user, a, stage: PipelineStage, cand, job, background_tasks) -> 
 
     auto = stage.automation or {}
     action = auto.get("action") or "none"
+    if stage.kind == "screening" and action == "none" and a.match_score is not None and a.status == "active":
+        # the resume score decides this round, so the next step is ready right away
+        stages = stages_for_app(db, a, job)
+        mark, nxt = int((first_stage(stages).automation or {}).get("auto_advance_score", 70)), next_stage(stages, stage.key)
+        why = f"Resume match {a.match_score}% (shortlist mark {mark}%)."
+        if nxt and a.match_score >= mark and not autopilot_advance(db, a, nxt, f"AI Autopilot: {why}"):
+            suggest(db, a, "advance", title=f"Move {cand.name} → {nxt.name}", reason=why, payload={"to_stage": nxt.key})
+        return
     autopilot = settings_for(db, a.company_id).get("autopilot", False)
     if action == "send_aptitude_test":
         from app.services import aptitude
@@ -327,7 +335,12 @@ def on_enter(db, user, a, stage: PipelineStage, cand, job, background_tasks) -> 
 
                     owner = db.query(Interview.created_by).filter(Interview.id == _U(str(iv))).scalar()
                     sender = db.query(User).filter(User.id == owner).first() if owner else None
-                send_ai_interview(db, sender, a, iv, stage.key, background_tasks or BackgroundTasks())
+                own = BackgroundTasks() if background_tasks is None else None
+                send_ai_interview(db, sender, a, iv, stage.key, background_tasks or own)
+                if own is not None:  # nobody else runs these: without this the invitation e-mail never left
+                    db.commit()
+                    for t in own.tasks:
+                        t.func(*t.args, **t.kwargs)
             except HTTPException as exc:
                 suggest(db, a, "send_ai_interview", source="automation", stage=stage.key, payload={"interview_id": iv},
                         title=f"AI interview for {cand.name} wasn't sent", reason=str(exc.detail))
@@ -393,6 +406,40 @@ def screen(db: Session, a: Application) -> AISuggestion | None:
 
 # ---------------------------------------------------------------- AI interview (existing engine)
 
+def give_resume(cfg, cand: Candidate) -> str:
+    """Put the pipeline resume into the interview's invitation, where the engine looks for it
+    (same place as the upload in Interview Controls). Returns what the hiring team should know."""
+    email = (cand.email or "").strip().lower()
+    extra = dict((cfg.extra_config or {}) if cfg else {})
+    records = dict(extra.get("invitations") or {})
+    if email not in records:
+        return "no resume questions"
+    record = dict(records[email] or {})
+    if (cand.resume_text or "").strip():
+        record["resume"] = {"filename": cand.resume_filename or "resume", "text": cand.resume_text, "chars": len(cand.resume_text),
+                            "uploaded_at": aware(cand.resume_uploaded_at or now()).isoformat()}
+        records[email] = record
+        extra["invitations"] = records
+        cfg.extra_config = extra
+    if not (record.get("resume") or {}).get("text"):
+        return "no resume, so no resume questions"
+    if extra.get("resume_questions_enabled") is False:
+        return "resume questions are switched off in this interview"
+    return "with questions from the resume"
+
+
+def refresh_resume(db: Session, cand: Candidate) -> None:
+    """A newer resume was uploaded: interviews that were sent but not started use it too."""
+    from app.models.interview_configuration import InterviewConfiguration
+
+    for (iv,) in (db.query(InterviewSchedule.interview_id).join(Application, Application.id == InterviewSchedule.application_id)
+                  .filter(Application.candidate_id == cand.id, InterviewSchedule.kind == "ai_interview",
+                          InterviewSchedule.status == "invited", InterviewSchedule.interview_id.isnot(None)).distinct().all()):
+        cfg = db.query(InterviewConfiguration).filter(InterviewConfiguration.interview_id == iv).with_for_update().first()
+        if cfg:
+            give_resume(cfg, cand)
+
+
 def send_ai_interview(db: Session, user: User, a: Application, interview_id, stage_key: str | None,
                       background_tasks: BackgroundTasks) -> InterviewSchedule:
     from uuid import UUID
@@ -421,12 +468,17 @@ def send_ai_interview(db: Session, user: User, a: Application, interview_id, sta
     cfg = db.query(InterviewConfiguration).filter(InterviewConfiguration.interview_id == iv.id).first()
     record = ((((cfg.extra_config or {}) if cfg else {}).get("invitations") or {}).get(email)) or {}
     link = build_invite_url(_configured_frontend_base_url(), record["code"]) if record.get("code") else (result or {}).get("link")
+    # a new link replaces the old one, so an unused earlier invitation must not wait for a result
+    for old in db.query(InterviewSchedule).filter(InterviewSchedule.application_id == a.id, InterviewSchedule.interview_id == iv.id,
+                                                  InterviewSchedule.kind == "ai_interview", InterviewSchedule.status == "invited").all():
+        old.status = "cancelled"
+    resume = give_resume(cfg, cand)
     row = InterviewSchedule(company_id=a.company_id, application_id=a.id, stage_key=stage_key, kind="ai_interview",
                             mode="ai", title=f"AI interview: {iv.title}", meeting_link=link, status="invited",
                             interview_id=iv.id, invite_code=record.get("code"), created_by=user.id, duration_min=30)
     db.add(row)
     access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=user,
-               action="ai_interview_sent", message=f"AI interview \"{iv.title}\" sent to {email}")
+               action="ai_interview_sent", message=f"AI interview \"{iv.title}\" sent to {email} · {resume}")
     db.add(RecruitNotification(company_id=a.company_id, candidate_id=cand.id, kind="interview",
                                title=f"AI interview for {job.title}",
                                body="Your AI interview link was e-mailed to you. Open it from the e-mail or here.",
@@ -442,10 +494,12 @@ def sync_ai(db: Session, company_ids) -> int:
     from app.models.report import Report
     from app.models.session import InterviewSession
 
-    rows = (db.query(InterviewSchedule).filter(InterviewSchedule.company_id.in_(list(company_ids) or [None]),
-                                               InterviewSchedule.kind == "ai_interview",
-                                               InterviewSchedule.status.in_(("invited", "in_progress"))).all())
+    ids = list(company_ids) or [None]
     changed = aptitude.sync(db, company_ids)
+    # locked: the report job and an open board may sync the same interview at the same moment
+    rows = (db.query(InterviewSchedule).filter(InterviewSchedule.company_id.in_(ids), InterviewSchedule.kind == "ai_interview",
+                                               InterviewSchedule.status.in_(("invited", "in_progress")))
+            .with_for_update(skip_locked=True).all())
     for r in rows:
         a = db.query(Application).filter(Application.id == r.application_id).first()
         cand = db.query(Candidate).filter(Candidate.id == a.candidate_id).first() if a else None
@@ -454,9 +508,11 @@ def sync_ai(db: Session, company_ids) -> int:
         person = db.query(User).filter(func.lower(User.email) == (cand.email or "").lower()).first()
         if person is None:
             continue
-        sess = (db.query(InterviewSession).filter(InterviewSession.interview_id == r.interview_id,
-                                                  InterviewSession.candidate_id == person.id)
-                .order_by(InterviewSession.started_at.desc().nullslast()).first())
+        # only a session started after this invitation: an older attempt is not this round's result
+        sess = next((x for x in db.query(InterviewSession).filter(InterviewSession.interview_id == r.interview_id,
+                                                                  InterviewSession.candidate_id == person.id)
+                     .order_by(InterviewSession.started_at.desc().nullslast()).all()
+                     if x.started_at and aware(x.started_at) >= aware(r.created_at)), None)
         if sess is None:
             continue
         r.session_id = sess.id
@@ -466,34 +522,82 @@ def sync_ai(db: Session, company_ids) -> int:
             continue
         report = db.query(Report).filter(Report.session_id == sess.id).first()
         if report is None or report.overall_score is None:
-            continue  # evaluation still running - try again next time
-        r.ai_score = round(float(report.overall_score))
+            _finish_report(sess)  # still being marked, or the server restarted in between
+            continue
         r.status = "completed"
         changed += 1
-        job = db.query(Job).filter(Job.id == a.job_id).first()
-        stages = stages_for_app(db, a, job)
-        st = stage_of(stages, r.stage_key or a.current_stage)
-        pass_score = int(((st.automation or {}).get("pass_score") if st else None) or 60)
-        access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=None,
-                   actor_kind="ai", action="ai_interview_done", message=f"AI interview finished · score {r.ai_score}%")
-        notify(db, company_id=a.company_id, kind="interview", title=f"{cand.name} finished the AI interview ({r.ai_score}%)",
-               body=job.title, link=f"/dashboard/candidates/{sess.id}", user_ids=recruiter_ids(db, a.company_id))
-        if a.current_stage == (r.stage_key or a.current_stage) and a.status == "active":
-            nxt = next_stage(stages, a.current_stage)
-            why = f"AI interview score {r.ai_score}% (pass mark {pass_score}%). Open the AI report for the full details."
-            if r.ai_score >= pass_score and nxt and autopilot_advance(
-                    db, a, nxt, f"AI Autopilot: AI interview {r.ai_score}% (pass mark {pass_score}%)"):
-                pass
-            elif r.ai_score >= pass_score and nxt:
-                suggest(db, a, "advance", source="ai_interview", title=f"Move {cand.name} → {nxt.name}", reason=why,
-                        payload={"to_stage": nxt.key, "session_id": str(sess.id)})
-            else:
-                suggest(db, a, "review", source="ai_interview", title=f"{cand.name} scored below the pass mark",
-                        reason=why + " Please review the report before deciding.", payload={"session_id": str(sess.id)})
+        _ai_result(db, r, a, cand, round(float(report.overall_score)))
+    # the engine marks answers again when AI was unavailable the first time: keep the pipeline's score the same
+    for r, a, score in (db.query(InterviewSchedule, Application, Report.overall_score)
+                        .join(Application, Application.id == InterviewSchedule.application_id)
+                        .join(Report, Report.session_id == InterviewSchedule.session_id)
+                        .filter(InterviewSchedule.company_id.in_(ids), InterviewSchedule.kind == "ai_interview",
+                                InterviewSchedule.status == "completed", Report.overall_score.isnot(None)).all()):
+        if r.ai_score != round(float(score)):
+            changed += 1
+            _ai_result(db, r, a, db.query(Candidate).filter(Candidate.id == a.candidate_id).first(), round(float(score)))
     return changed
 
 
-# ---------------------------------------------------------------- scheduling helpers
+def _ai_result(db: Session, r: InterviewSchedule, a: Application, cand: Candidate, score: int) -> None:
+    """Save the AI interview score and suggest the next step. Never rejects anyone."""
+    again, r.ai_score = r.ai_score is not None, score
+    job = db.query(Job).filter(Job.id == a.job_id).first()
+    stages = stages_for_app(db, a, job)
+    st = stage_of(stages, r.stage_key or a.current_stage)
+    pass_score = int(((st.automation or {}).get("pass_score") if st else None) or 60)
+    access.log(db, company_id=a.company_id, candidate_id=cand.id, application_id=a.id, actor=None, actor_kind="ai",
+               action="ai_interview_done", message=f"AI interview {'marked again' if again else 'finished'} · score {score}%")
+    notify(db, company_id=a.company_id, kind="interview",
+           title=f"{cand.name}'s AI interview score changed to {score}%" if again else f"{cand.name} finished the AI interview ({score}%)",
+           body=job.title, link=f"/dashboard/candidates/{r.session_id}", user_ids=recruiter_ids(db, a.company_id))
+    if a.current_stage != (r.stage_key or a.current_stage) or a.status != "active":
+        return
+    if again:  # the old suggestion was based on the old score
+        for s in db.query(AISuggestion).filter(AISuggestion.application_id == a.id, AISuggestion.source == "ai_interview",
+                                               AISuggestion.status == "pending").all():
+            s.status, s.decided_at = "dismissed", now()
+    nxt = next_stage(stages, a.current_stage)
+    why = f"AI interview score {score}% (pass mark {pass_score}%). Open the AI report for the full details."
+    if score < pass_score or nxt is None:
+        suggest(db, a, "review", source="ai_interview", title=f"{cand.name} scored below the pass mark",
+                reason=why + " Please review the report before deciding.", payload={"session_id": str(r.session_id)})
+    elif not autopilot_advance(db, a, nxt, f"AI Autopilot: AI interview {score}% (pass mark {pass_score}%)"):
+        suggest(db, a, "advance", source="ai_interview", title=f"Move {cand.name} → {nxt.name}", reason=why,
+                payload={"to_stage": nxt.key, "session_id": str(r.session_id)})
+
+
+_report_asked: dict = {}
+
+
+def _finish_report(sess) -> None:
+    """An ended interview without a report: ask the engine to build it, at most every 15 minutes."""
+    ended = aware(sess.ended_at)
+    if ended is None or now() - ended < timedelta(minutes=5):
+        return
+    last = _report_asked.get(sess.id)
+    if last and now() - last < timedelta(minutes=15):
+        return
+    _report_asked[sess.id] = now()
+    from app.services.background_evaluation import schedule_report_generation
+
+    schedule_report_generation(sess.id)
+
+
+def sync_session(session_id) -> None:
+    """Called when the interview engine has saved a report: the score reaches the pipeline by itself."""
+    from app.database import SessionLocal
+    from app.models.session import InterviewSession
+
+    db = SessionLocal()
+    try:
+        iv = db.query(InterviewSession.interview_id).filter(InterviewSession.id == session_id).scalar()
+        ids = [c for (c,) in db.query(InterviewSchedule.company_id).filter(InterviewSchedule.interview_id == iv).distinct()] if iv else []
+        if ids and sync_ai(db, ids):
+            db.commit()
+    finally:
+        db.close()
+
 
 def _calendar_token(db: Session, user_id) -> str | None:
     from app.live_guard.models import LiveGuardGoogleAccount

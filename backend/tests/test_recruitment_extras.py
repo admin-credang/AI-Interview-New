@@ -101,9 +101,10 @@ class Extras(unittest.TestCase):
         self.assertFalse(s["autopilot"])
         self.assertEqual(c.put(f"/api/recruit-settings/{co['id']}", json={"autopilot": "yes"}).status_code, 400)
         self.ok(c.put(f"/api/recruit-settings/{co['id']}", json={"autopilot": True}))
-        # autopilot: a strong resume match moves to Screening by itself (no suggestion)
+        # autopilot: a strong resume match passes Applied and Screening by itself (no suggestion)
         cand, aid = self.add(co, job)
-        self.assertEqual(self.ok(c.get(f"/api/applications/{aid}"))["current_stage"], "screening")
+        self.assertEqual(self.ok(c.get(f"/api/applications/{aid}"))["current_stage"], "ai_interview")
+        self.ok(c.post(f"/api/pipeline/applications/{aid}/move", json={"to_stage": "applied"}))
         # AI interview stage with autopilot: sent without approval; a pass moves on automatically
         db = self.Session()
         from app.models.interview import Interview
@@ -120,7 +121,8 @@ class Extras(unittest.TestCase):
         self.assertFalse([x for x in self.ok(c.get("/api/ai-inbox")) if x["kind"] == "send_ai_interview"])
         from app.models.report import Report
         from app.models.session import InterviewSession
-        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed")
+        sess = InterviewSession(id=uuid.uuid4(), interview_id=iv.id, candidate_id=self.cu.id, status="completed",
+                                started_at=datetime.now(timezone.utc))
         db.add(sess)
         db.flush()
         db.add(Report(id=uuid.uuid4(), session_id=sess.id, overall_score=Decimal("75")))

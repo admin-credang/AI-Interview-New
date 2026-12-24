@@ -258,7 +258,11 @@ async def lifespan(app: FastAPI):
         check_models_in_background()
     except Exception as exc:  # noqa: BLE001
         print(f"OpenAI model check skipped: {exc}")
+    from app.services import reminder_runner
+
+    reminder_runner.start()  # hiring pipeline reminders, also when nobody has the app open
     yield
+    reminder_runner.stop()
 
 
 # =========================================================

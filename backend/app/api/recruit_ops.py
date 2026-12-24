@@ -34,6 +34,7 @@ from app.services import company_access as access
 from app.live_guard import team
 from app.live_guard.models import LiveGuardInterview
 from app.services import recruit_flow as flow
+from app.services import reminder_runner
 from app.services.uploads import DOC_TYPES, store_file
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -238,7 +239,7 @@ def create_schedule(body: ScheduleIn, db: Session = Depends(get_db), user: User 
         raise HTTPException(400, "The interview time must be in the future.")
     cand, job = _names(db, a)
     _check_slot(db, a, start, body.duration_min)
-    title = (body.title or "").strip() or f"{body.kind.replace('_', ' ').title()} interview - {job.title}"
+    title = (body.title or "").strip() or f"{'HR' if body.kind == 'hr' else body.kind.replace('_', ' ').capitalize()} interview - {job.title}"
     guard = team.create(db, user, mode=body.mode, candidate=cand, role=job.title, start=start, minutes=body.duration_min) if body.live_guard else None
     notes = (body.notes or "") + (team.check_text(guard, body.api_base) if guard else "")
     link, event_id = _link_for(db, user, body.mode, body.meeting_link, body.location, title, cand, start,
@@ -453,8 +454,11 @@ def my_notifications(unread: bool = False, db: Session = Depends(get_db), user: 
     access.require_recruiter(user)
     try:
         ids = access.my_company_ids(db, user)
-        if flow.reminders(db, ids, user) or flow.sync_ai(db, ids):
-            db.commit()
+        # the server sends reminders by itself; without that thread (Vercel) an open page still helps
+        if not reminder_runner.running():
+            flow.reminders(db, ids, user)
+        flow.sync_ai(db, ids)
+        db.commit()
     except Exception as exc:  # noqa: BLE001
         db.rollback()
         print("notifications: reminders skipped:", exc)

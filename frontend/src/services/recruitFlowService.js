@@ -157,6 +157,7 @@ export const settingsService = {
   runCycle: (company_id) => d(api.post("/api/recruit-settings/run-cycle", null, { params: company_id ? { company_id } : {} })),
 };
 export const reminderService = {
+  status: () => d(api.get("/api/reminders/status")),
   list: (params = {}) => d(api.get("/api/reminders", { params })),
   send: (key) => d(api.post("/api/reminders/send", { key })),
 };

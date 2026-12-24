@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import timedelta, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.application import Application
@@ -82,15 +83,17 @@ def compute(db: Session, company_ids) -> list[dict]:
                 add("review", after("review", start))
             elif st.kind == "offer":
                 o = db.query(Offer).filter(Offer.application_id == a.id, Offer.status == "sent").first()
-                if o:
+                if o and (o.expires_at is None or now < flow.aware(o.expires_at)):
                     add("offer", after("offer", flow.aware(o.sent_at)), str(o.id))
             elif st.kind == "aptitude":
                 t = aptitude.latest(db, a.id)
                 if t and t.status == "sent":
                     add("assessment", flow.aware(t.expires_at), str(t.id), link=aptitude.link_for(t))
             elif st.kind == "ai_interview":
-                if any(r.kind == "ai_interview" and r.status in ("invited", "in_progress") for r in scheds):
-                    add("assessment", after("assessment", start), link=next((r.meeting_link for r in scheds if r.meeting_link), None))
+                waiting = [r for r in scheds if r.kind == "ai_interview" and r.status == "invited"]
+                if waiting:  # the newest link: an older one was replaced and no longer opens
+                    r = max(waiting, key=lambda x: flow.aware(x.created_at))
+                    add("assessment", after("assessment", start), link=r.meeting_link)
             elif st.kind == "assignment":
                 t = (db.query(AssignmentTask).filter(AssignmentTask.application_id == a.id, AssignmentTask.status == "sent")
                      .order_by(AssignmentTask.sent_at.desc()).first())
@@ -137,26 +140,49 @@ def compute(db: Session, company_ids) -> list[dict]:
 def _text(it) -> tuple[str, str]:
     f = it["candidate"].split(" ")[0]
     due, label, role = _ist(it["due_at"]), it["stage"], it["job"]
+    by = "as soon as you can" if it.get("overdue") else f"by {due}"  # never "please do it by <a past date>"
     return {
-        "assessment": (f"Reminder: complete your {label}", f"Hi {f}, your {label} for {role} is still pending. Please complete it by {due}." + (f"\nLink: {it['link']}" if it.get("link") else "")),
+        "assessment": (f"Reminder: complete your {label}", f"Hi {f}, your {label} for {role} is still pending. Please complete it {by}." + (f"\nLink: {it['link']}" if it.get("link") else "")),
         "assignment": (f"Reminder: {it.get('title', label)} due {due}", f"Hi {f}, your assignment for {role} is due by {due}. Please send your work as a reply to this e-mail before the deadline."),
         "interview": (f"Reminder: {it.get('title', label)} on {due}", f"Hi {f}, your {it.get('title', label)} for {role} is on {due}." + (f"\nJoin here: {it['link']}" if it.get("link") else "")),
-        "documents": ("Reminder: joining documents pending", f"Hi {f}, please send your joining documents (ID proof, address proof, education certificates and previous employment letters) as a reply to this e-mail by {due}."),
-        "offer": ("Reminder: your offer is waiting", f"Hi {f}, your offer for {role} is waiting for your response. Please reply to accept or decline it by {due}."),
-        "review": (f"Review pending: {it['candidate']}", f"{it['candidate']} applied for {role} and is waiting for an application review. Please review by {due}."),
-        "schedule": (f"Schedule {label}: {it['candidate']}", f"{it['candidate']} ({role}) is in {label}, but no interview is scheduled yet. Please schedule it by {due}."),
-        "feedback": (f"Feedback pending: {it.get('title', label)} with {it['candidate']}", f"The {it.get('title', label)} with {it['candidate']} ({role}) has ended. Please record interviewer feedback by {due}."),
-        "advance": (f"Update status: {it['candidate']}", f"Feedback for {it['candidate']}'s {label} is recorded. Please move them to the next round or update their status by {due}."),
+        "documents": ("Reminder: joining documents pending", f"Hi {f}, please send your joining documents (ID proof, address proof, education certificates and previous employment letters) as a reply to this e-mail {by}."),
+        "offer": ("Reminder: your offer is waiting", f"Hi {f}, your offer for {role} is waiting for your response. Please reply to accept or decline it {by}."),
+        "review": (f"Review pending: {it['candidate']}", f"{it['candidate']} applied for {role} and is waiting for an application review. Please review {by}."),
+        "schedule": (f"Schedule {label}: {it['candidate']}", f"{it['candidate']} ({role}) is in {label}, but no interview is scheduled yet. Please schedule it {by}."),
+        "feedback": (f"Feedback pending: {it.get('title', label)} with {it['candidate']}", f"The {it.get('title', label)} with {it['candidate']} ({role}) has ended. Please record interviewer feedback {by}."),
+        "advance": (f"Update status: {it['candidate']}", f"Feedback for {it['candidate']}'s {label} is recorded. Please move them to the next round or update their status {by}."),
     }[it["type"]]
 
 
-def send(db: Session, it: dict, sender=None) -> None:
+def claim(db: Session, it: dict) -> bool:
+    """Reserve this reminder before sending. False when another server or an open page took it first."""
     from uuid import UUID
 
+    log = db.query(ReminderLog).filter(ReminderLog.key == it["key"]).populate_existing().with_for_update().first()
+    if (log.count or 0 if log else 0) != it["count"]:
+        db.rollback()
+        return False
+    if log is None:
+        log = ReminderLog(key=it["key"], company_id=UUID(str(it["company_id"])), count=0)
+        db.add(log)
+    log.count, log.last_sent_at = (log.count or 0) + 1, flow.now()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return False
+    return True
+
+
+def send(db: Session, it: dict, sender=None) -> bool:
+    from uuid import UUID
+
+    if not claim(db, it):
+        return False
     title, body = _text(it)
     cid = UUID(str(it["company_id"]))
-    cand = db.query(Candidate).filter(Candidate.id == UUID(str(it["candidate_id"]))).first()
     if it["audience"] == "candidate":
+        cand = db.query(Candidate).filter(Candidate.id == UUID(str(it["candidate_id"]))).first()
         flow.notify(db, company_id=cid, kind="reminder", title=title, body=body, candidate=cand,
                     email=True, sender=sender, email_subject=title, email_body=body)
     else:
@@ -165,18 +191,31 @@ def send(db: Session, it: dict, sender=None) -> None:
                     user_ids=flow.recruiter_ids(db, cid))
         for e in it.get("interviewers") or []:
             flow.send_mail(sender, e, title, body)
-    log = db.query(ReminderLog).filter(ReminderLog.key == it["key"]).first()
-    if log is None:
-        log = ReminderLog(key=it["key"], company_id=cid, count=0)
-        db.add(log)
-    log.count, log.last_sent_at = (log.count or 0) + 1, flow.now()
-    db.flush()
+    db.commit()
+    return True
 
 
-def send_due(db: Session, company_ids, sender=None) -> int:
+def good_time(it: dict, now=None) -> bool:
+    """Nobody is reminded at night (before 8:00 or after 20:00 India time), except shortly before an interview."""
+    now = flow.aware(now or flow.now())
+    if it["type"] == "interview" and it["due_at"] - now <= 3 * HOUR:
+        return True
+    return 8 <= now.astimezone(IST).hour < 20
+
+
+def send_due(db: Session, company_ids, sender=None, any_time: bool = False) -> int:
     n = 0
+    mails_on = {}
     for it in compute(db, company_ids):
-        if it["send_now"]:
-            send(db, it, sender)
-            n += 1
+        if not it["send_now"] or not (any_time or good_time(it)):
+            continue
+        if it["audience"] == "candidate":
+            cid = it["company_id"]
+            if cid not in mails_on:
+                from uuid import UUID
+
+                mails_on[cid] = bool(extra.settings_for(db, UUID(cid)).get("notify_email", True))
+            if not it["email"] or not mails_on[cid]:
+                continue  # it could not reach the candidate, so it must not count as sent
+        n += send(db, it, sender)
     return n

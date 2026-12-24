@@ -15,8 +15,9 @@ export default function Reminders() {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
+  const [auto, setAuto] = useState(null);
   const load = useCallback(() => reminderService.list().then((r) => { setRows(r); setErr(""); }).catch((x) => setErr(errorText(x))), []);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { load(); reminderService.status().then(setAuto).catch(() => {}); }, [load]);
   const send = async (r) => { try { await reminderService.send(r.key); setMsg(`Reminder sent to ${r.audience === "candidate" ? r.candidate : "the hiring team"}.`); load(); } catch (x) { setErr(errorText(x)); } };
   const runAll = async () => {
     try { const r = await settingsService.runCycle(); setMsg(`${r.reminders_sent} reminder(s) sent · ${r.ai_results} AI result(s) updated · ${r.autopilot_moves} Autopilot move(s).`); load(); }
@@ -27,9 +28,12 @@ export default function Reminders() {
   return (
     <div className="space-y-5">
       <PageHeader eyebrow="Recruitment" title="Reminders" icon={IconClock}
-        description="Pending tests, assignments, interviews, documents and offers for candidates; reviews, scheduling, feedback and status updates for your team. Timing is set per company in Hiring settings."
+        description="Pending tests, assignments, interviews, documents and offers for candidates; reviews, scheduling, feedback and status updates for your team. Timing is set per company in Client Settings."
         actions={<button type="button" className="ui-btn" onClick={runAll}>Send due reminders{due ? ` (${due})` : ""}</button>} />
       <SegTabs tabs={[{ id: "all", label: "All", count: (rows || []).length }, { id: "candidate", label: "To candidates" }, { id: "recruiter", label: "To the team" }]} value={who} onChange={setWho} />
+      {auto && <p className={`rounded-xl px-4 py-3 text-sm ${auto.automatic ? "bg-brand-50 text-slate-700" : "bg-amber-50 text-amber-800"}`}>
+        {auto.automatic ? `Reminders are sent automatically, between 8 am and 8 pm.${auto.last_check ? ` Last checked ${fmtDateTime(auto.last_check)}.` : " The first check runs shortly after the server starts."}`
+          : "Automatic sending is off on this server. Reminders only go out while somebody uses the app."}</p>}
       <ErrorBox>{err}</ErrorBox>
       {msg && <div className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700" role="status">{msg}</div>}
       {rows === null ? <Loading /> : list.length === 0 ? <EmptyState icon={IconClock} title="Nothing pending">No reminders are needed right now.</EmptyState> : (

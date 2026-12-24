@@ -15,11 +15,13 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 import re
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -36,8 +38,8 @@ from app.models.user import User
 from app.services import company_access as access
 from app.services import recruit_extra as extra
 from app.services import recruit_flow as flow
+from app.services import reminder_runner, reminders_engine
 from app.services.uploads import WORK_TYPES, store_file
-from app.services import reminders_engine
 
 router = APIRouter(tags=["Recruitment (TalentFlow extras)"])
 
@@ -87,7 +89,8 @@ def run_cycle(company_id: UUID | None = None, db: Session = Depends(get_db), use
             if a and flow.autopilot_advance(db, a, nxt, f"AI Autopilot: {s.reason[:300]}"):
                 s.status, s.decided_at = "approved", flow.now()
                 advanced += 1
-    sent = reminders_engine.send_due(db, ids, user)
+    db.commit()  # sending works in its own steps
+    sent = reminders_engine.send_due(db, ids, user, any_time=True)  # somebody pressed the button
     db.commit()
     return {"ok": True, "ai_results": synced, "autopilot_moves": advanced, "reminders_sent": sent}
 
@@ -108,6 +111,25 @@ class SendIn(BaseModel):
     key: str = Field(..., max_length=300)
 
 
+@router.get("/api/reminders/status")
+def reminder_status(user: User = Depends(get_current_user)):
+    access.require_recruiter(user)
+    at = reminder_runner.last["at"]
+    return {"automatic": reminder_runner.running() or bool(os.getenv("CRON_SECRET")), "last_check": at.isoformat() if at else None}
+
+
+@router.get("/api/cron/hiring")
+def cron(authorization: str = Header("")):
+    """For servers that cannot keep a thread (Vercel): a scheduler calls this every 10 minutes."""
+    secret = (os.getenv("CRON_SECRET") or "").strip()
+    if not secret:
+        raise HTTPException(404, "Not found.")
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(401, "Wrong secret.")
+    r = reminder_runner.run_once()
+    return {"ok": r["ok"], "reminders_sent": r["sent"]}
+
+
 @router.post("/api/reminders/send")
 def send_reminder(body: SendIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     ids = access.my_company_ids(db, user)
@@ -117,7 +139,8 @@ def send_reminder(body: SendIn, db: Session = Depends(get_db), user: User = Depe
     access.company_for(db, user, UUID(it["company_id"]), "recruiter")
     if it["count"] >= it["max"]:
         raise HTTPException(400, "The maximum number of reminders was already sent.")
-    reminders_engine.send(db, it, user)
+    if not reminders_engine.send(db, it, user):
+        raise HTTPException(409, "This reminder was sent a moment ago.")
     db.commit()
     return {"ok": True}
 

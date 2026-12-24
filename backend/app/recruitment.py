@@ -18,7 +18,7 @@ API_PREFIXES = (
     "/api/offers", "/api/onboarding", "/api/reminders", "/api/assignments",
     "/api/round-feedback", "/api/recruit-notifications", "/api/recruit-reports",
     "/api/recruit-settings", "/api/recruit-import",
-    "/api/aptitude", "/api/aptitude-test",
+    "/api/aptitude", "/api/aptitude-test", "/api/cron",
 )
 
 
